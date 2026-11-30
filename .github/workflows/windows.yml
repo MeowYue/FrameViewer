@@ -88,6 +88,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
+          $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot Fonts
           $plan = ctest --test-dir build-win -C Release --show-only=json-v1 | Out-String | ConvertFrom-Json
           foreach ($name in 'review', 'decoder_reference') {
             if ($name -notin $plan.tests.name) { throw "Missing CTest test: $name" }
