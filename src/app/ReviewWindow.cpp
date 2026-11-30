@@ -37,6 +37,9 @@ Q_LOGGING_CATEGORY(projectLog, "frameviewer.project")
 const QString videoFilter = "视频文件 (*.mov *.mp4 *.m4v *.mkv *.avi *.webm *.mpg *.mpeg *.m2ts *.mts *.ts "
                             "*.mxf *.wmv *.flv *.ogv *.vob);;所有文件 (*)";
 const QString sceneFilter = "FrameViewer 工程 (*.frameview)";
+bool isScenePath(const QString &path) {
+    return path.endsWith(".frameview", Qt::CaseInsensitive);
+}
 QString fpsText(double rate) { return QString::number(rate, 'g', 5); }
 int boundedFrame(double value) { return int(std::clamp(value, -1000000000., 1000000000.)); }
 } // namespace
@@ -60,6 +63,11 @@ const VideoSource *ReviewWindow::source(int index) const {
     return index >= 0 && size_t(index) < m_sources.size() ? m_sources[size_t(index)].media.get() : nullptr;
 }
 bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
+    if ((object == this || object == m_stack) && (event->type() == QEvent::DragEnter ||
+        event->type() == QEvent::DragMove || event->type() == QEvent::Drop)) {
+        handleFileDrag(static_cast<QDropEvent *>(event));
+        return true;
+    }
     if (object == this && (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide))
         m_canvas->releasePanKey();
     if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress &&
@@ -81,6 +89,27 @@ bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
         setPlayback(m_direction ? 0 : 1);
     return true;
 }
+void ReviewWindow::handleFileDrag(QDropEvent *drop) {
+    QStringList paths;
+    for (const auto &url : drop->mimeData()->urls())
+        if (url.isLocalFile())
+            paths.append(url.toLocalFile());
+    // Import references local files. Never tell Finder/Explorer to move the originals.
+    const auto action = drop->possibleActions().testFlag(Qt::CopyAction) ? Qt::CopyAction : Qt::LinkAction;
+    if (paths.isEmpty() || !drop->possibleActions().testFlag(action)) {
+        drop->ignore();
+        return;
+    }
+    drop->setDropAction(action);
+    drop->accept();
+    if (drop->type() == QEvent::Drop) {
+        const bool showNew = paths.size() == 1 && !isScenePath(paths.front()) &&
+                             m_scene.mode == int(CompareMode::Single);
+        openPaths(paths);
+        if (showNew)
+            select(int(m_scene.clips.size()) - 1);
+    }
+}
 void ReviewWindow::openDialog() {
     auto files = QFileDialog::getOpenFileNames(this, "导入视频", QSettings().value("lastFolder").toString(),
                                                videoFilter);
@@ -98,7 +127,7 @@ void ReviewWindow::openPaths(const QStringList &paths) {
         return;
     QStringList videos;
     for (const auto &path : paths) {
-        if (QFileInfo(path).suffix().compare("frameview", Qt::CaseInsensitive) == 0) {
+        if (isScenePath(path)) {
             if (!allowReplace())
                 return;
             QString error;
@@ -230,20 +259,6 @@ void ReviewWindow::closeEvent(QCloseEvent *event) {
         event->accept();
     } else
         event->ignore();
-}
-void ReviewWindow::dragEnterEvent(QDragEnterEvent *e) {
-    if (e->mimeData()->hasUrls())
-        e->acceptProposedAction();
-}
-void ReviewWindow::dropEvent(QDropEvent *e) {
-    QStringList paths;
-    for (const auto &url : e->mimeData()->urls())
-        if (url.isLocalFile())
-            paths.append(url.toLocalFile());
-    if (!paths.isEmpty()) {
-        e->acceptProposedAction();
-        openPaths(paths);
-    }
 }
 void ReviewWindow::markDirty() {
     if (!m_dirty) {

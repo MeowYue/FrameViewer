@@ -5,6 +5,8 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -13,6 +15,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMouseEvent>
+#include <QMimeData>
 #include <QOpenGLWidget>
 #include <QPushButton>
 #include <QSettings>
@@ -22,6 +25,7 @@
 #include <QTest>
 #include <QThread>
 #include <QToolTip>
+#include <QWindow>
 
 #include <algorithm>
 #include <array>
@@ -687,6 +691,26 @@ void checkInvalidInput(ReviewWindow &window, QTemporaryDir &temp) {
     require(window.source(0) == first && first->info().ready, "Broken media interrupted valid source tracks");
 }
 
+void dropVideoFiles(ReviewWindow &window, QWidget *viewport, const QStringList &paths,
+                    Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+    QList<QUrl> urls;
+    for (const auto &path : paths) urls.append(QUrl::fromLocalFile(path));
+    QMimeData files;
+    files.setUrls(urls);
+    // Start at the native window, so Qt must resolve the drop site beneath the cursor.
+    const auto point = viewport->mapTo(&window, viewport->rect().center());
+    const auto actions = Qt::CopyAction | Qt::MoveAction;
+    QDragEnterEvent enter(point, actions, &files, Qt::LeftButton, modifiers);
+    QGuiApplication::sendEvent(window.windowHandle(), &enter);
+    require(enter.isAccepted() && enter.dropAction() == Qt::CopyAction, "Viewport rejected the file drag");
+    QDragMoveEvent move(point, actions, &files, Qt::LeftButton, modifiers);
+    QGuiApplication::sendEvent(window.windowHandle(), &move);
+    require(move.isAccepted() && move.dropAction() == Qt::CopyAction, "Viewport lost the active file drag");
+    QDropEvent drop(point, actions, &files, Qt::LeftButton, modifiers);
+    QGuiApplication::sendEvent(window.windowHandle(), &drop);
+    require(drop.isAccepted() && drop.dropAction() == Qt::CopyAction, "Viewport did not import a copy");
+}
+
 void review(ReviewWindow &window, const QString &root) {
     QDir media(QDir(root).filePath("ExampleVideos"));
     QStringList paths;
@@ -701,7 +725,17 @@ void review(ReviewWindow &window, const QString &root) {
     window.resize(1240, 760);
     window.show();
     QElapsedTimer open; open.start();
-    window.openPaths(paths.mid(0,2));
+    dropVideoFiles(window, control<QWidget>(window, "empty"), {paths[0]});
+    require(window.scene().clips.size() == 1 && window.scene().clips[0].path == paths[0],
+            "Dropping a video onto the empty viewport did not open it immediately");
+    auto *canvas = control<VideoCanvas>(window, "videoCanvas");
+    const auto *first = window.source(0);
+    window.setMode(CompareMode::Single);
+    dropVideoFiles(window, canvas, {paths[1]}, Qt::ControlModifier);
+    require(window.source(0) == first && window.scene().clips.size() == 2 &&
+            window.scene().clips[1].path == paths[1] && window.scene().primary == 1,
+            "Single view did not show the newly dropped video alongside the preserved project sources");
+    control<QListWidget>(window, "sources")->setCurrentRow(0);
     awaitMedia(window, 2);
     waitFor([&] { return window.presentedFrame() == 0; }, "first frame");
     std::printf("Two-source open to first committed frame: %.1f ms\n", open.nsecsElapsed()/1e6);
@@ -731,7 +765,14 @@ void review(ReviewWindow &window, const QString &root) {
     benchmarkPlayback(window, monitor, 2, 24, -1);
     setProjectRate(window, 24);
 
-    window.addMedia(paths.mid(2));
+    window.setMode(CompareMode::Wipe);
+    const auto pair = window.scene();
+    dropVideoFiles(window, canvas, paths.mid(2));
+    require(window.scene().clips.size() == 4 && window.scene().clips[2].path == paths[2] &&
+            window.scene().clips[3].path == paths[3] && window.source(0) == first &&
+            window.scene().mode == pair.mode && window.scene().primary == pair.primary &&
+            window.scene().reference == pair.reference && window.currentFrame() == pair.frame,
+            "A multi-file viewport drop changed the comparison or the playhead");
     awaitMedia(window, 4);
     require(window.source(2)->info().frameCount == 124 && window.source(3)->info().frameCount == 495,
             "Unexpected reference clip frame counts");

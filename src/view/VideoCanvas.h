@@ -15,6 +15,13 @@ struct VideoFrame;
 
 enum class CompareMode { Single, Tiles, Wipe, Overlay };
 enum class ViewportTool { Scrub, Transform };
+enum class GraphicsBackend { Pending, OpenGL, Software };
+
+struct GraphicsInfo {
+    GraphicsBackend backend = GraphicsBackend::Pending;
+    QString vendor, renderer, version; // Driver strings from the initialized viewport.
+    QString reason;                   // Reason for choosing the software path.
+};
 
 struct CanvasSource {
     QString label;
@@ -43,6 +50,7 @@ public:
     // Zero fits the cell. Positive values are backing pixels per source pixel.
     void setZoom(double factor);
     double zoom() const;
+    GraphicsInfo graphicsInfo() const;
     void pressPanKey();
     bool panKeyDown() const;
     bool releasePanKey(); // True for a tap without a canvas gesture.
@@ -50,6 +58,7 @@ public:
     double mix() const;
 
 signals:
+    void graphicsInfoChanged();
     void scrubStarted();
     void scrubOffsetChanged(int framesFromPress);
     void sourcePicked(int projectIndex);
@@ -75,7 +84,7 @@ private:
     void updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifiers);
     void updateMixFromMouse(double x);
     void repaintSurfaces(bool geometryChanged);
-    void switchToSoftware();
+    void switchToSoftware(const QString &reason);
 };
 
 } // namespace fv

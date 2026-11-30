@@ -43,8 +43,6 @@ class ReviewWindow final : public QMainWindow {
   protected:
     bool eventFilter(QObject *object, QEvent *event) override;
     void closeEvent(QCloseEvent *) override;
-    void dragEnterEvent(QDragEnterEvent *) override;
-    void dropEvent(QDropEvent *) override;
 
   private:
     struct Source {
@@ -88,7 +86,9 @@ class ReviewWindow final : public QMainWindow {
     bool m_audioNeedsSeek = false;
     void buildUi();
     void buildMenus();
+    void showAbout();
     void openDialog();
+    void handleFileDrag(QDropEvent *event);
     void projectDialog();
     bool saveDialog(bool as = false);
     bool allowReplace();

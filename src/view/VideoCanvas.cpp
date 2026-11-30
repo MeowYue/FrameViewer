@@ -140,20 +140,24 @@ struct TextureFrame {
 
 class GpuSurface final : public QOpenGLWidget, protected QOpenGLExtraFunctions {
 public:
-    GpuSurface(CanvasScene &scene, std::function<void()> fallback, QWidget *parent)
-        : QOpenGLWidget(parent), scene_(scene), fallback_(std::move(fallback)) {
+    GpuSurface(CanvasScene &scene, std::function<void(const QString &)> fallback, VideoCanvas *parent)
+        : QOpenGLWidget(parent), scene_(scene), fallback_(std::move(fallback)), canvas_(parent) {
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setFocusPolicy(Qt::NoFocus);
         setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
     }
 
     ~GpuSurface() override { releaseResources(); }
+    GraphicsInfo graphicsInfo() const { return info_; }
 
 protected:
     void initializeGL() override {
         initializeOpenGLFunctions();
-        cleanupConnection_ = connect(context(), &QOpenGLContext::aboutToBeDestroyed,
-                                     this, [this] { releaseResources(); }, Qt::DirectConnection);
+        cleanupConnection_ = connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this] {
+            releaseResources();
+            info_ = {};
+            emit canvas_->graphicsInfoChanged();
+        }, Qt::DirectConnection);
         static const char *vertexBody = R"(
             uniform vec2 origin;
             uniform vec4 axes;
@@ -204,10 +208,14 @@ protected:
             !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, glsl + fragmentBody) ||
             !program_->link() || !program_->bind()) {
             qCWarning(renderLog) << "Video shader compilation or bind failed:" << program_->log();
-            QTimer::singleShot(0, this, fallback_);
+            QTimer::singleShot(0, this, [this] { fallback_("OpenGL 视频着色器初始化失败"); });
             return;
         }
         glGenVertexArrays(1, &vao_);
+        if (!vao_) {
+            QTimer::singleShot(0, this, [this] { fallback_("OpenGL 顶点数组初始化失败"); });
+            return;
+        }
         program_->setUniformValue("plane0", 0);
         program_->setUniformValue("plane1", 1);
         program_->setUniformValue("plane2", 2);
@@ -220,6 +228,13 @@ protected:
         yuvScale_ = program_->uniformLocation("yuvScale");
         opacity_ = program_->uniformLocation("opacity");
         program_->release();
+        const auto driverString = [this](GLenum name) {
+            const auto *value = glGetString(name);
+            return value ? QString::fromUtf8(reinterpret_cast<const char *>(value)) : QString{};
+        };
+        info_ = {GraphicsBackend::OpenGL, driverString(GL_VENDOR), driverString(GL_RENDERER),
+                 driverString(GL_VERSION), {}};
+        emit canvas_->graphicsInfoChanged();
     }
 
     void paintGL() override {
@@ -356,7 +371,9 @@ private:
     }
 
     CanvasScene &scene_;
-    std::function<void()> fallback_;
+    std::function<void(const QString &)> fallback_;
+    VideoCanvas *canvas_;
+    GraphicsInfo info_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
     std::vector<TextureFrame> frames_;
     GLuint vao_ = 0;
@@ -549,29 +566,36 @@ private:
     CanvasScene &scene_;
 };
 
-bool hasGraphicsContext() {
+QString softwareReason() {
     const QString platform = QGuiApplication::platformName();
-    if (platform == QStringLiteral("offscreen") || platform == QStringLiteral("minimal") ||
-        qEnvironmentVariableIntValue("FRAMEVIEWER_SOFTWARE_RENDER") != 0) return false;
+    if (qEnvironmentVariableIntValue("FRAMEVIEWER_SOFTWARE_RENDER") != 0)
+        return "已通过 FRAMEVIEWER_SOFTWARE_RENDER 指定软件渲染";
+    if (platform == QStringLiteral("offscreen") || platform == QStringLiteral("minimal"))
+        return QString("当前 Qt 平台使用软件渲染（%1）").arg(platform);
     QOpenGLContext probe;
     probe.setFormat(QSurfaceFormat::defaultFormat());
     if (!probe.create()) {
         qCWarning(renderLog) << "OpenGL context unavailable, using software rendering";
-        return false;
+        return "无法创建 OpenGL 上下文";
     }
     const auto format = probe.format();
     const bool supported = format.majorVersion() > 3 || (format.majorVersion() == 3 &&
                            (probe.isOpenGLES() || format.minorVersion() >= 2));
-    if (!supported)
+    if (!supported) {
         qCWarning(renderLog) << "Unsupported OpenGL version, using software rendering:"
                              << format.majorVersion() << format.minorVersion();
-    return supported;
+        return QString("%1 %2.%3 未达到视口要求")
+                .arg(probe.isOpenGLES() ? "OpenGL ES" : "OpenGL")
+                .arg(format.majorVersion()).arg(format.minorVersion());
+    }
+    return {};
 }
 
 } // namespace
 
 struct VideoCanvas::Impl {
     CanvasScene scene;
+    QString softwareReason;
     GpuSurface *gpu = nullptr;
     CanvasOverlay *overlay = nullptr;
     std::vector<RasterFrame> raster;
@@ -600,8 +624,9 @@ VideoCanvas::VideoCanvas(QWidget *parent) : QWidget(parent), d(std::make_unique<
     setFocusPolicy(Qt::ClickFocus);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setAttribute(Qt::WA_OpaquePaintEvent);
-    if (hasGraphicsContext())
-        d->gpu = new GpuSurface(d->scene, [this] { switchToSoftware(); }, this);
+    d->softwareReason = softwareReason();
+    if (d->softwareReason.isEmpty())
+        d->gpu = new GpuSurface(d->scene, [this](const QString &reason) { switchToSoftware(reason); }, this);
     d->overlay = new CanvasOverlay(d->scene, this);
 }
 
@@ -691,6 +716,11 @@ void VideoCanvas::setSourceTransform(int projectIndex, const ClipTransform &tran
 
 double VideoCanvas::zoom() const { return d->scene.zoom; }
 
+GraphicsInfo VideoCanvas::graphicsInfo() const {
+    if (d->gpu) return d->gpu->graphicsInfo();
+    return {GraphicsBackend::Software, {}, {}, {}, d->softwareReason};
+}
+
 bool VideoCanvas::panKeyDown() const { return d->spaceDown; }
 
 void VideoCanvas::pressPanKey() {
@@ -719,13 +749,15 @@ void VideoCanvas::repaintSurfaces(bool geometryChanged) {
     if (geometryChanged) d->overlay->update();
 }
 
-void VideoCanvas::switchToSoftware() {
+void VideoCanvas::switchToSoftware(const QString &reason) {
     auto *gpu = std::exchange(d->gpu, nullptr);
     if (!gpu) return;
-    qCWarning(renderLog) << "GPU surface initialization failed; switched to software rendering";
+    d->softwareReason = reason;
+    qCWarning(renderLog) << "Switched to software rendering:" << reason;
     gpu->hide();
     gpu->deleteLater();
     update();
+    emit graphicsInfoChanged();
 }
 
 void VideoCanvas::paintEvent(QPaintEvent *) {
@@ -765,7 +797,7 @@ void VideoCanvas::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
     if (d->gpu) QTimer::singleShot(0, this, [this] {
         if (d->gpu && d->gpu->isVisible() && !d->gpu->isValid())
-            switchToSoftware();
+            switchToSoftware("视口 OpenGL 上下文初始化失败");
     });
 }
 

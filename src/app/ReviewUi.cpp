@@ -177,6 +177,7 @@ void ReviewWindow::buildUi() {
     work->addWidget(monitor);
     line(work);
     m_stack = new QStackedWidget;
+    m_stack->setAcceptDrops(true);
     work->addWidget(m_stack, 1);
     auto *empty = new QWidget;
     empty->setObjectName("empty");
@@ -632,6 +633,11 @@ void ReviewWindow::buildMenus() {
             setPlayback(0);
     });
     auto *help = menuBar()->addMenu("帮助");
+    auto *about = new QAction("关于 FrameViewer", this);
+    about->setObjectName("aboutFrameViewer");
+    about->setMenuRole(QAction::AboutRole);
+    help->addAction(about);
+    connect(about, &QAction::triggered, this, &ReviewWindow::showAbout);
     help->addAction("打开日志文件夹", this, [this] {
         const auto directory = logDirectory();
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(directory))) {
