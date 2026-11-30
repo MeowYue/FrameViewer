@@ -40,6 +40,10 @@ QIcon icon(Glyph kind, QColor color, int size) {
     case Glyph::Select:
         poly({{5, 3}, {19, 13}, {13, 14}, {16, 20}, {13, 21}, {10, 15}, {6, 19}, {5, 3}}, false);
         break;
+    case Glyph::Pencil:
+        poly({{4, 20}, {5, 15}, {16, 4}, {20, 8}, {9, 19}, {4, 20}}, false);
+        line(13, 7, 17, 11);
+        break;
     case Glyph::Brand:
         p.setPen(QPen(color, 2.4, Qt::SolidLine, Qt::SquareCap));
         poly({{3, 17}, {3, 5}, {17, 5}}, false);

@@ -68,6 +68,9 @@ QVector<int> ReviewWindow::visibleIndices() const {
 bool ReviewWindow::present() {
     if (m_sources.empty()) {
         m_canvas->setSources({});
+        m_annotationFrame.reset();
+        m_canvas->setAnnotationFrame(std::nullopt);
+        updatePencilUndo();
         m_renderDirty = false;
         m_presented = 0;
         m_status->setText("就绪");
@@ -108,6 +111,11 @@ bool ReviewWindow::present() {
     }
     m_canvas->setSources(std::move(frames));
     m_presented = m_scene.frame;
+    if (m_annotationFrame != m_presented) {
+        m_annotationFrame = m_presented;
+        m_canvas->setAnnotationFrame(m_annotationFrame);
+        updatePencilUndo();
+    }
     m_renderDirty = false;
     const int edited = editorIndex();
     if (m_sources[edited].info.ready)

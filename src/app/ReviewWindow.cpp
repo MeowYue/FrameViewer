@@ -57,6 +57,27 @@ ReviewWindow::ReviewWindow(QWidget *parent) : QMainWindow(parent) {
         m_budget = 2;
     m_budget <<= 30;
     buildUi();
+    connect(m_canvas, &VideoCanvas::pencilPressed, this, [this] {
+        // Freeze the image under the pointer, even if a newer seek is still decoding.
+        if (!m_annotationFrame)
+            return;
+        if (m_scene.frame != *m_annotationFrame)
+            seek(*m_annotationFrame);
+        else
+            setPlayback(0);
+    });
+    connect(m_canvas, &VideoCanvas::strokeFinished, this,
+            [this](int frame, const QSizeF &referenceSize, const PencilStroke &stroke) {
+        if (m_annotationFrame != frame || stroke.points.isEmpty())
+            return;
+        auto &annotations = m_scene.annotations;
+        annotations.referenceSize = referenceSize;
+        annotations.frames[frame].append(stroke);
+        m_canvas->setAnnotations(annotations);
+        updatePencilUndo();
+        markDirty();
+    });
+    syncPencilControls();
     qApp->installEventFilter(this);
     m_clock.start();
     m_timer.setTimerType(Qt::PreciseTimer);
@@ -183,6 +204,10 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_canvas->setSources({});
     m_sources.clear();
     m_scene = std::move(scene);
+    m_annotationFrame.reset();
+    m_canvas->setAnnotationFrame(std::nullopt);
+    m_canvas->setAnnotations(m_scene.annotations);
+    syncPencilControls();
     m_editReference = false;
     m_path = QFileInfo(path).absoluteFilePath();
     m_dirty = false;
@@ -249,6 +274,10 @@ void ReviewWindow::newProject() {
     m_canvas->setSources({});
     m_sources.clear();
     m_scene = {};
+    m_annotationFrame.reset();
+    m_canvas->setAnnotationFrame(std::nullopt);
+    m_canvas->setAnnotations(m_scene.annotations);
+    syncPencilControls();
     m_editReference = false;
     m_path.clear();
     m_dirty = false;
@@ -306,6 +335,11 @@ void ReviewWindow::setTool(ViewportTool tool) {
     m_canvas->setTool(tool);
     m_transformTool->setChecked(tool == ViewportTool::Transform);
     m_scrubTool->setChecked(tool == ViewportTool::Scrub);
+    m_pencilTool->setChecked(tool == ViewportTool::Pencil);
+    m_inspectorPages->setCurrentIndex(tool == ViewportTool::Pencil ? 1 : 0);
+    updatePencilUndo();
+    if (m_canvas->isVisible())
+        m_canvas->setFocus(Qt::ShortcutFocusReason);
     m_editReference = false;
     updateEditor();
     updateRange();
@@ -526,7 +560,10 @@ void ReviewWindow::setRate(double rate) {
         m_status->setText(message);
         qCWarning(projectLog) << message;
     };
-    if (std::abs(frame) > 1000000000. || timelineStart < -100000000.) {
+    const auto &marks = m_scene.annotations.frames;
+    if (std::abs(frame) > 1000000000. || timelineStart < -100000000. ||
+        (!marks.isEmpty() && (std::abs(std::round(marks.firstKey() * scale)) > 1000000000. ||
+                              std::abs(std::round(marks.lastKey() * scale)) > 1000000000.))) {
         reportRangeError();
         return;
     }
@@ -555,6 +592,11 @@ void ReviewWindow::setRate(double rate) {
     }
     setPlayback(0);
     m_scene.clips = std::move(clips);
+    m_scene.annotations.retime(m_scene.fps, rate);
+    m_canvas->setAnnotationFrame(std::nullopt);
+    m_annotationFrame.reset();
+    m_canvas->setAnnotations(m_scene.annotations);
+    updatePencilUndo();
     m_scene.frame = int(frame);
     m_scene.timelineStart = int(timelineStart);
     m_scene.fps = rate;

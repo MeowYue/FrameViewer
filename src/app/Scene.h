@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Annotations.h"
 #include "ClipTransform.h"
 
 #include <QMargins>
@@ -20,6 +21,7 @@ struct ClipSettings {
 
 struct Scene {
     QVector<ClipSettings> clips;
+    Annotations annotations;
     double fps = 24.0;
     int frame = 0;
     int primary = 0;

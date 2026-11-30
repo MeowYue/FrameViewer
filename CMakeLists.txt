@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.23)
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(FrameViewer VERSION 0.1.0 LANGUAGES CXX)
+project(FrameViewer VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,6 +51,13 @@ endif()
 
 qt_add_executable(FrameViewer WIN32 MACOSX_BUNDLE src/main.cpp)
 target_link_libraries(FrameViewer PRIVATE review_core)
+if(MSVC)
+    # Keep optimized release builds debuggable with their matching private PDB.
+    foreach(target IN ITEMS review_core FrameViewer)
+        target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:/Z7>")
+    endforeach()
+    target_link_options(FrameViewer PRIVATE "$<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF>")
+endif()
 set_target_properties(FrameViewer PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Info.plist.in"
     MACOSX_BUNDLE_GUI_IDENTIFIER "local.frameviewer.player"
@@ -70,6 +77,12 @@ if(BUILD_TESTING)
     add_executable(about_test tests/about_test.cpp)
     target_link_libraries(about_test PRIVATE review_core Qt6::Test)
     add_test(NAME about COMMAND about_test "${CMAKE_CURRENT_SOURCE_DIR}/ExampleVideos/frame24.mp4")
+    add_executable(pencil_test tests/pencil_test.cpp)
+    target_link_libraries(pencil_test PRIVATE review_core Qt6::Test)
+    add_test(NAME pencil COMMAND pencil_test "${CMAKE_CURRENT_SOURCE_DIR}/ExampleVideos/frame24.mp4")
+    add_executable(pencil_scene tests/pencil_scene_test.cpp)
+    target_link_libraries(pencil_scene PRIVATE review_core Qt6::Test)
+    add_test(NAME pencil_scene COMMAND pencil_scene)
     if(WIN32)
         # Exercise the native Windows tooltip, even when other GUI tests run offscreen.
         set_tests_properties(tooltip PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows;FRAMEVIEWER_SOFTWARE_RENDER=1")

@@ -25,6 +25,8 @@ extern "C" {
 #include <array>
 #include <cmath>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <numbers>
 #include <utility>
 
@@ -42,6 +44,12 @@ struct Layer {
     float opacity;
 };
 
+struct PencilGesture {
+    int frame;
+    QSizeF referenceSize;
+    PencilStroke stroke;
+};
+
 struct CanvasScene {
     std::vector<CanvasSource> sources;
     ViewportTool tool = ViewportTool::Scrub;
@@ -51,6 +59,18 @@ struct CanvasScene {
     double zoom = 0.0;
     QPointF pan; // Inspection pan within each layout cell.
     QPointF canvasOffset; // Space-drag moves the entire composition.
+    Annotations annotations;
+    std::optional<int> annotationFrame;
+    std::optional<PencilGesture> drawing;
+
+    QTransform pencilTransform(QSizeF reference, QSize viewport) const {
+        if (reference.isEmpty() || viewport.isEmpty()) return {};
+        const double scale = std::min(viewport.width() / reference.width(),
+                                      viewport.height() / reference.height());
+        const QPointF origin = canvasOffset + QPointF((viewport.width() - reference.width() * scale) / 2,
+                                                       (viewport.height() - reference.height() * scale) / 2);
+        return QTransform(scale, 0, 0, scale, origin.x(), origin.y());
+    }
 
     std::vector<Layer> layers(QSize size) const {
         if (sources.empty() || size.isEmpty()) return {};
@@ -422,7 +442,7 @@ private:
     QImage image_;
 };
 
-enum class Drag { None, Scrub, Pan, CanvasPan, Wipe, Move, Scale, Rotate, ScaleCorner, RotateHandle };
+enum class Drag { None, Scrub, Pencil, Pan, CanvasPan, Wipe, Move, Scale, Rotate, ScaleCorner, RotateHandle };
 
 QRectF wipeGrip(const CanvasScene &scene, QSize size) {
     if (scene.mode != CompareMode::Wipe || scene.sources.size() < 2) return {};
@@ -497,6 +517,48 @@ void drawSelection(QPainter &p, const QPolygonF &corners, const QRectF &clip) {
     p.restore();
 }
 
+void drawStroke(QPainter &p, const PencilStroke &stroke) {
+    p.setPen(QPen(stroke.color, stroke.width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    if (stroke.points.size() == 1)
+        p.drawPoint(stroke.points.front());
+    else
+        p.drawPolyline(stroke.points.constData(), int(stroke.points.size()));
+}
+
+void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
+    if (!scene.annotationFrame) return;
+    const auto &notes = scene.annotations;
+    const auto &settings = notes.settings;
+    const qint64 frame = *scene.annotationFrame;
+    const int before = settings.ghosting ? settings.before : 0;
+    const int after = settings.ghosting ? settings.after : 0;
+    auto first = notes.frames.lowerBound(int(std::max<qint64>(std::numeric_limits<int>::min(), frame - before)));
+    auto end = notes.frames.upperBound(int(std::min<qint64>(std::numeric_limits<int>::max(), frame + after)));
+    if (first == end && !scene.drawing) return;
+
+    p.save();
+    const QSizeF reference = scene.drawing ? scene.drawing->referenceSize : notes.referenceSize;
+    p.setWorldTransform(scene.pencilTransform(reference, viewport), true);
+    // Walk from both ends so we only visit annotated frames, painting the nearest last.
+    while (first != end) {
+        const auto last = std::prev(end);
+        auto it = first;
+        if (frame - first.key() >= last.key() - frame)
+            ++first;
+        else
+            it = --end;
+        const qint64 distance = std::abs(qint64(it.key()) - frame);
+        const int range = it.key() < frame ? before : after;
+        p.setOpacity(settings.fade ? 1. - distance / (1. + range) : 1.);
+        for (const auto &stroke : it.value()) drawStroke(p, stroke);
+    }
+    if (scene.drawing) {
+        p.setOpacity(1.);
+        drawStroke(p, scene.drawing->stroke);
+    }
+    p.restore();
+}
+
 class CanvasOverlay final : public QWidget {
 public:
     CanvasOverlay(CanvasScene &scene, QWidget *parent) : QWidget(parent), scene_(scene) {
@@ -508,9 +570,12 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         const bool labels = scene_.sources.size() >= 2 && scene_.mode != CompareMode::Single;
-        if (!labels && scene_.tool != ViewportTool::Transform) return;
+        const bool controls = labels || scene_.tool == ViewportTool::Transform;
+        if (!controls && scene_.annotations.frames.isEmpty() && !scene_.drawing) return;
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
+        drawAnnotations(p, scene_, size());
+        if (!controls) return;
         QFont labelFont = font();
         labelFont.setPixelSize(11);
         labelFont.setWeight(QFont::Medium);
@@ -663,6 +728,18 @@ void VideoCanvas::setSources(std::vector<CanvasSource> sources) {
     repaintSurfaces(sourcesChanged || overlayChanged);
 }
 
+void VideoCanvas::setAnnotations(const Annotations &annotations) {
+    d->scene.annotations = annotations;
+    d->overlay->update();
+}
+
+void VideoCanvas::setAnnotationFrame(std::optional<int> frame) {
+    if (frame == d->scene.annotationFrame) return;
+    if (d->scene.drawing) cancelGesture();
+    d->scene.annotationFrame = frame;
+    if (!d->scene.annotations.frames.isEmpty()) d->overlay->update();
+}
+
 void VideoCanvas::setMode(CompareMode mode) {
     if (mode == d->scene.mode) return;
     d->scene.mode = mode;
@@ -789,6 +866,7 @@ void VideoCanvas::paintEvent(QPaintEvent *) {
 
 void VideoCanvas::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
+    if (d->scene.drawing) cancelGesture();
     if (d->gpu) d->gpu->setGeometry(rect());
     d->overlay->setGeometry(rect());
 }
@@ -808,6 +886,10 @@ void VideoCanvas::updateMixFromMouse(double x) {
 }
 
 void VideoCanvas::cancelGesture() {
+    if (d->scene.drawing) {
+        d->scene.drawing.reset();
+        d->overlay->update();
+    }
     d->drag = Drag::None;
     d->button = Qt::NoButton;
     d->picked = {};
@@ -816,7 +898,7 @@ void VideoCanvas::cancelGesture() {
 
 bool VideoCanvas::event(QEvent *event) {
     if (d && (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
-              event->type() == QEvent::Hide))
+              event->type() == QEvent::Hide || (event->type() == QEvent::FocusOut && d->scene.drawing)))
         cancelGesture();
     return QWidget::event(event);
 }
@@ -825,6 +907,7 @@ void VideoCanvas::updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifie
     if (d->scene.sources.empty()) { unsetCursor(); return; }
     if (d->spaceDown) { setCursor(Qt::OpenHandCursor); return; }
     if (zoom() > 0 && modifiers.testFlag(Qt::AltModifier)) { setCursor(Qt::OpenHandCursor); return; }
+    if (tool() == ViewportTool::Pencil) { setCursor(Qt::CrossCursor); return; }
     if (wipeGrip(d->scene, size()).contains(point)) { setCursor(Qt::SplitHCursor); return; }
     if (tool() == ViewportTool::Scrub) { setCursor(Qt::SizeHorCursor); return; }
     const Pick hit = pickSource(d->scene, size(), devicePixelRatioF(), point);
@@ -855,6 +938,17 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
     } else if (event->button() != Qt::LeftButton || d->scene.sources.empty() || pan) {
         QWidget::mousePressEvent(event);
         return;
+    } else if (tool() == ViewportTool::Pencil) {
+        emit pencilPressed();
+        if (!d->scene.annotationFrame) { event->accept(); return; }
+        const auto &notes = d->scene.annotations;
+        const QSizeF reference = notes.referenceSize.isEmpty() ? QSizeF(size()) : notes.referenceSize;
+        const QPointF first = d->scene.pencilTransform(reference, size()).inverted().map(point);
+        d->scene.drawing = PencilGesture{*d->scene.annotationFrame, reference,
+                                         {notes.settings.color, notes.settings.width, {first}}};
+        d->drag = Drag::Pencil;
+        d->overlay->update();
+        setCursor(Qt::CrossCursor);
     } else if (wipeGrip(d->scene, size()).contains(point)) {
         d->drag = Drag::Wipe;
         setCursor(Qt::SplitHCursor);
@@ -889,6 +983,18 @@ void VideoCanvas::updateGesture(QPointF point) {
     if (!delta.isNull()) d->picked.next = -1;
     switch (d->drag) {
     case Drag::None: return;
+    case Drag::Pencil: {
+        auto &drawing = *d->scene.drawing;
+        const auto transform = d->scene.pencilTransform(drawing.referenceSize, size());
+        const QPointF previous = drawing.stroke.points.back();
+        const QPointF next = transform.inverted().map(point);
+        if (previous == next) return;
+        drawing.stroke.points.append(next);
+        const double margin = drawing.stroke.width * transform.m11() / 2 + 2;
+        const QRectF segment = QRectF(transform.map(previous), point).normalized();
+        d->overlay->update(segment.adjusted(-margin, -margin, margin, margin).toAlignedRect());
+        return;
+    }
     case Drag::Scrub: {
         // Coordinates are device-independent and measured from the original press
         // so slow movement, skipped mouse events and direction changes agree.
@@ -962,8 +1068,12 @@ void VideoCanvas::mouseReleaseEvent(QMouseEvent *event) {
     }
     updateGesture(event->position());
     const int next = d->drag == Drag::Move ? d->picked.next : -1;
+    const auto drawing = std::exchange(d->scene.drawing, std::nullopt);
     cancelGesture();
-    if (next >= 0) {
+    if (drawing) {
+        emit strokeFinished(drawing->frame, drawing->referenceSize, drawing->stroke);
+        d->overlay->update();
+    } else if (next >= 0) {
         setSelectedSource(next);
         emit sourcePicked(next);
     }
@@ -972,7 +1082,7 @@ void VideoCanvas::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void VideoCanvas::mouseDoubleClickEvent(QMouseEvent *event) {
-    if (event->button() == Qt::LeftButton && !d->spaceDown &&
+    if (event->button() == Qt::LeftButton && tool() != ViewportTool::Pencil && !d->spaceDown &&
         (zoom() != 0 || !d->scene.canvasOffset.isNull())) {
         cancelGesture();
         setZoom(0);

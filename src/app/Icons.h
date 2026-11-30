@@ -30,6 +30,7 @@ enum class Glyph {
     Expand,
     Scrub,
     Select,
+    Pencil,
     Sidebar
 };
 QIcon icon(Glyph kind, QColor color = QColor("#c6ced0"), int size = 20);

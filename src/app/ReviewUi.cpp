@@ -6,6 +6,8 @@
 
 #include <QApplication>
 #include <QButtonGroup>
+#include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
@@ -24,6 +26,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScopedValueRollback>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -31,6 +34,7 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStyleFactory>
+#include <QStylePainter>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -38,8 +42,28 @@
 
 namespace fv {
 namespace {
+// Keep every tool reachable when the inspector takes up part of a small display.
+class MonitorButton final : public QPushButton {
+public:
+    MonitorButton(const QIcon &icon, const QString &name) : QPushButton(icon, name) {
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    }
+    QSize minimumSizeHint() const override { return {30, sizeHint().height()}; }
+protected:
+    void paintEvent(QPaintEvent *event) override {
+        if (width() >= sizeHint().width()) {
+            QPushButton::paintEvent(event);
+            return;
+        }
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.text.clear();
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_PushButton, option);
+    }
+};
 QPushButton *button(const QString &name, Glyph glyph, const QString &tip = {}, const QString &role = {}) {
-    auto *b = new QPushButton(icon(glyph), name);
+    auto *b = role == "mode" ? new MonitorButton(icon(glyph), name) : new QPushButton(icon(glyph), name);
     b->setProperty("role", role);
     b->setToolTip(tip.isEmpty() ? name : tip);
     b->setAccessibleName(tip.isEmpty() ? name : tip);
@@ -140,9 +164,11 @@ void ReviewWindow::buildUi() {
     auto *tools = new QButtonGroup(this);
     m_scrubTool = button("逐帧", Glyph::Scrub, "逐帧工具 (A) · 在画面上左右拖动，每 8 像素步进一帧", "mode");
     m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · 点选素材，拖动平移，拖角点缩放，拖圆点旋转", "mode");
+    m_pencilTool = button("画笔", Glyph::Pencil, "画笔工具 (B) · 在当前工程帧上绘制笔迹", "mode");
     m_scrubTool->setObjectName("scrubTool");
     m_transformTool->setObjectName("transformTool");
-    for (auto *b : {m_scrubTool, m_transformTool}) {
+    m_pencilTool->setObjectName("pencilTool");
+    for (auto *b : {m_scrubTool, m_transformTool, m_pencilTool}) {
         b->setCheckable(true);
         tools->addButton(b);
         mh->addWidget(b);
@@ -150,6 +176,7 @@ void ReviewWindow::buildUi() {
     m_scrubTool->setChecked(true);
     connect(m_scrubTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Scrub); });
     connect(m_transformTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Transform); });
+    connect(m_pencilTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Pencil); });
     mh->addStretch();
     auto *zoom = new QComboBox;
     zoom->setObjectName("zoom");
@@ -560,7 +587,10 @@ void ReviewWindow::buildUi() {
     edit->addWidget(m_sizing);
     edit->addStretch();
     scroll->setWidget(m_inspector);
-    side->addWidget(scroll, 1);
+    m_inspectorPages = new QStackedWidget;
+    m_inspectorPages->addWidget(scroll);
+    m_inspectorPages->addWidget(buildPencilInspector());
+    side->addWidget(m_inspectorPages, 1);
     line(outer);
     auto *footer = new QWidget;
     footer->setObjectName("footer");
@@ -590,6 +620,153 @@ void ReviewWindow::buildUi() {
     auto screen = QApplication::primaryScreen();
     QSize available = screen ? screen->availableGeometry().size() : QSize(1280, 800);
     resize(qMin(1380, int(available.width() * .88)), qMin(880, int(available.height() * .86)));
+}
+
+QWidget *ReviewWindow::buildPencilInspector() {
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *panel = new QWidget;
+    panel->setObjectName("pencilInspector");
+    auto *layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(14, 14, 14, 14);
+    layout->setSpacing(9);
+    layout->addWidget(label("画笔 · Grease Pencil", "heading"));
+    auto *brush = new QGridLayout;
+    brush->addWidget(label("颜色", "muted"), 0, 0);
+    brush->addWidget(label("粗细", "muted"), 0, 1);
+    m_pencilColor = new QPushButton;
+    m_pencilColor->setObjectName("pencilColor");
+    m_pencilColor->setAccessibleName("画笔颜色");
+    m_pencilColor->setToolTip("选择下一笔的颜色");
+    brush->addWidget(m_pencilColor, 1, 0);
+    m_pencilWidth = new DragSpinBox<QDoubleSpinBox>;
+    m_pencilWidth->setObjectName("pencilWidth");
+    m_pencilWidth->setAccessibleName("画笔粗细");
+    m_pencilWidth->setToolTip("按工程画布的像素设置下一笔的粗细");
+    m_pencilWidth->setRange(PencilSettings::minWidth, PencilSettings::maxWidth);
+    m_pencilWidth->setSingleStep(0.5);
+    m_pencilWidth->setDecimals(2);
+    m_pencilWidth->setSuffix(" px");
+    m_pencilWidth->setKeyboardTracking(false);
+    m_pencilWidth->setAlignment(Qt::AlignRight);
+    brush->addWidget(m_pencilWidth, 1, 1);
+    brush->setColumnStretch(0, 1);
+    brush->setColumnStretch(1, 1);
+    layout->addLayout(brush);
+    m_pencilUndo = new QPushButton("撤销本帧上一笔");
+    m_pencilUndo->setObjectName("pencilUndo");
+    m_pencilUndo->setToolTip("撤销当前画面最后绘制的一笔 · " +
+                             QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText));
+    layout->addWidget(m_pencilUndo);
+    connect(m_pencilUndo, &QPushButton::clicked, this, &ReviewWindow::undoPencilStroke);
+    line(layout);
+    m_ghosting = new QCheckBox("显示前后帧残影");
+    m_ghosting->setObjectName("pencilGhosting");
+    m_ghosting->setToolTip("在当前画面上叠加附近工程帧的笔迹");
+    layout->addWidget(m_ghosting);
+    auto *options = new QWidget;
+    auto *ghost = new QGridLayout(options);
+    ghost->setContentsMargins(0, 0, 0, 0);
+    ghost->setSpacing(5);
+    ghost->addWidget(label("当前帧之前", "muted"), 0, 0);
+    ghost->addWidget(label("当前帧之后", "muted"), 0, 1);
+    m_ghostBefore = spin("pencilBefore", 0, PencilSettings::maxGhostFrames);
+    m_ghostAfter = spin("pencilAfter", 0, PencilSettings::maxGhostFrames);
+    m_ghostBefore->setAccessibleName("显示当前帧之前的帧数");
+    m_ghostAfter->setAccessibleName("显示当前帧之后的帧数");
+    m_ghostBefore->setToolTip("显示前几帧的笔迹，填 0 关闭这一侧");
+    m_ghostAfter->setToolTip("显示后几帧的笔迹，填 0 关闭这一侧");
+    m_ghostBefore->setSuffix(" 帧");
+    m_ghostAfter->setSuffix(" 帧");
+    ghost->addWidget(m_ghostBefore, 1, 0);
+    ghost->addWidget(m_ghostAfter, 1, 1);
+    ghost->addWidget(label("残影显示", "muted"), 2, 0, 1, 2);
+    m_ghostStyle = new QComboBox;
+    m_ghostStyle->setObjectName("pencilGhostStyle");
+    m_ghostStyle->setAccessibleName("残影显示方式");
+    m_ghostStyle->addItems({"随距离渐淡", "实心"});
+    ghost->addWidget(m_ghostStyle, 3, 0, 1, 2);
+    ghost->setColumnStretch(0, 1);
+    ghost->setColumnStretch(1, 1);
+    layout->addWidget(options);
+    layout->addStretch();
+    scroll->setWidget(panel);
+
+    auto change = [this](auto member, auto value) {
+        auto &settings = m_scene.annotations.settings;
+        if (m_updating || settings.*member == value)
+            return;
+        settings.*member = value;
+        m_canvas->setAnnotations(m_scene.annotations);
+        markDirty();
+    };
+    connect(m_pencilColor, &QPushButton::clicked, this, [this, change] {
+        const QColor color = QColorDialog::getColor(m_scene.annotations.settings.color, this, "画笔颜色");
+        if (color.isValid()) {
+            change(&PencilSettings::color, color);
+            syncPencilControls();
+        }
+    });
+    connect(m_pencilWidth, &QDoubleSpinBox::valueChanged, this,
+            [change](double width) { change(&PencilSettings::width, width); });
+    connect(m_ghosting, &QCheckBox::toggled, this, [change, options](bool on) {
+        options->setEnabled(on);
+        change(&PencilSettings::ghosting, on);
+    });
+    options->setEnabled(false);
+    connect(m_ghostBefore, &QSpinBox::valueChanged, this,
+            [change](int count) { change(&PencilSettings::before, count); });
+    connect(m_ghostAfter, &QSpinBox::valueChanged, this,
+            [change](int count) { change(&PencilSettings::after, count); });
+    connect(m_ghostStyle, &QComboBox::currentIndexChanged, this,
+            [change](int i) { change(&PencilSettings::fade, i == 0); });
+    return scroll;
+}
+
+void ReviewWindow::syncPencilControls() {
+    QScopedValueRollback guard(m_updating, true);
+    const auto &settings = m_scene.annotations.settings;
+    QPixmap swatch(16, 16);
+    swatch.fill(QColor("#86908f"));
+    {
+        QPainter painter(&swatch);
+        painter.fillRect(1, 1, 14, 14, settings.color);
+    }
+    m_pencilColor->setIcon(QIcon(swatch));
+    m_pencilColor->setText(settings.color.name().toUpper());
+    m_pencilWidth->setValue(settings.width);
+    m_ghosting->setChecked(settings.ghosting);
+    m_ghostBefore->setValue(settings.before);
+    m_ghostAfter->setValue(settings.after);
+    m_ghostStyle->setCurrentIndex(settings.fade ? 0 : 1);
+    updatePencilUndo();
+}
+
+void ReviewWindow::updatePencilUndo() {
+    const auto &frames = m_scene.annotations.frames;
+    const auto it = m_annotationFrame ? frames.constFind(*m_annotationFrame) : frames.cend();
+    const bool available = m_canvas->tool() == ViewportTool::Pencil && it != frames.cend() && !it->isEmpty();
+    m_pencilUndo->setEnabled(available);
+    m_pencilUndoAction->setEnabled(available);
+}
+
+void ReviewWindow::undoPencilStroke() {
+    if (!m_annotationFrame || m_canvas->tool() != ViewportTool::Pencil)
+        return;
+    const int frame = *m_annotationFrame;
+    seek(frame);
+    auto &frames = m_scene.annotations.frames;
+    auto it = frames.find(frame);
+    if (it == frames.end() || it->isEmpty())
+        return;
+    it->removeLast();
+    if (it->isEmpty())
+        frames.erase(it);
+    m_canvas->setAnnotations(m_scene.annotations);
+    updatePencilUndo();
+    markDirty();
 }
 
 void ReviewWindow::customRateDialog() {
@@ -661,6 +838,13 @@ void ReviewWindow::buildMenus() {
     auto *view = menuBar()->addMenu("视图");
     view->addAction("逐帧工具", QKeySequence("A"), this, [this] { setTool(ViewportTool::Scrub); });
     view->addAction("选取与变换工具", QKeySequence("V"), this, [this] { setTool(ViewportTool::Transform); });
+    view->addAction("画笔工具", QKeySequence("B"), this, [this] { setTool(ViewportTool::Pencil); });
+    m_pencilUndoAction = new QAction("撤销本帧上一笔", this);
+    m_pencilUndoAction->setShortcut(QKeySequence::Undo);
+    m_pencilUndoAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    m_canvas->addAction(m_pencilUndoAction);
+    view->addAction(m_pencilUndoAction);
+    connect(m_pencilUndoAction, &QAction::triggered, this, &ReviewWindow::undoPencilStroke);
     view->addSeparator();
     QStringList modes = {"单画面", "并排", "擦除", "叠化"};
     for (int i = 0; i < 4; i++) {
@@ -704,6 +888,8 @@ void ReviewWindow::buildMenus() {
             "V 变换工具：点选并拖动素材，拖角点等比缩放，拖圆点旋转。画面重叠时可从右侧素材列表点选。"
             "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"
             "工具栏最右侧的按钮可收起或展开检查器。\n\n"
+            "B 画笔工具　在当前工程帧上拖动绘制。检查器可设置笔色、粗细和前后帧残影。"
+            "在画布上按 ⌘Z / Ctrl+Z 撤销本帧上一笔。笔迹随工程保存。\n\n"
             "入点与出点均包含该素材帧。「距起点 Offset」指定从时间线起点到素材起播的工程帧数。起播前保持入点帧且静音。"
             "也可切到「起始工程帧」输入绝对帧号。指定素材帧后点击「对齐到播放头」，即可对"
             "齐两个动作。\n\n"

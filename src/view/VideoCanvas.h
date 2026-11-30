@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/Annotations.h"
 #include "app/ClipTransform.h"
 
 #include <QRectF>
@@ -7,6 +8,7 @@
 #include <QWidget>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace fv {
@@ -14,7 +16,7 @@ namespace fv {
 struct VideoFrame;
 
 enum class CompareMode { Single, Tiles, Wipe, Overlay };
-enum class ViewportTool { Scrub, Transform };
+enum class ViewportTool { Scrub, Transform, Pencil };
 enum class GraphicsBackend { Pending, OpenGL, Software };
 
 struct GraphicsInfo {
@@ -41,6 +43,8 @@ public:
     ~VideoCanvas() override;
 
     void setSources(std::vector<CanvasSource> sources);
+    void setAnnotations(const Annotations &annotations);
+    void setAnnotationFrame(std::optional<int> frame);
     void setTool(ViewportTool tool);
     ViewportTool tool() const;
     void setSelectedSource(int projectIndex);
@@ -61,6 +65,8 @@ signals:
     void graphicsInfoChanged();
     void scrubStarted();
     void scrubOffsetChanged(int framesFromPress);
+    void pencilPressed();
+    void strokeFinished(int frame, const QSizeF &referenceSize, const PencilStroke &stroke);
     void sourcePicked(int projectIndex);
     void sourceTransformChanged(int projectIndex, const ClipTransform &transform);
     void mixChanged(double mix);

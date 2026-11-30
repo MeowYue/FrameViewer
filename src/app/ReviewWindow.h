@@ -7,11 +7,13 @@
 #include <QTimer>
 #include <array>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class QAudioOutput;
 class QMediaPlayer;
 class QComboBox;
+class QCheckBox;
 class QSpinBox;
 class QDoubleSpinBox;
 class QPushButton;
@@ -56,6 +58,7 @@ class ReviewWindow final : public QMainWindow {
     bool m_editReference = false;
     int m_scrubStartFrame = 0;
     int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
+    std::optional<int> m_annotationFrame;
     qint64 m_budget = 2ll << 30;
     double m_next = 0;
     QElapsedTimer m_clock;
@@ -63,7 +66,7 @@ class ReviewWindow final : public QMainWindow {
     QTimer m_timer;
     VideoCanvas *m_canvas{};
     Timeline *m_timeline{};
-    QStackedWidget *m_stack{};
+    QStackedWidget *m_stack{}, *m_inspectorPages{};
     QWidget *m_inspector{}, *m_pairPanel{}, *m_sizing{}, *m_errorPanel{};
     QLabel *m_project{}, *m_trackCount{}, *m_spec{}, *m_srcFrame{}, *m_status{}, *m_cache{}, *m_range{},
         *m_mixText{}, *m_error{};
@@ -74,7 +77,13 @@ class ReviewWindow final : public QMainWindow {
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
     QPushButton *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
-    QPushButton *m_scrubTool{}, *m_transformTool{}, *m_resetTransform{};
+    QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
+    QPushButton *m_pencilColor{}, *m_pencilUndo{};
+    QDoubleSpinBox *m_pencilWidth{};
+    QCheckBox *m_ghosting{};
+    QSpinBox *m_ghostBefore{}, *m_ghostAfter{};
+    QComboBox *m_ghostStyle{};
+    QAction *m_pencilUndoAction{};
     QDoubleSpinBox *m_transformX{}, *m_transformY{}, *m_rotation{}, *m_scale{};
     QSlider *m_mix{};
     QMenu *m_fileMenu{};
@@ -96,6 +105,10 @@ class ReviewWindow final : public QMainWindow {
     void select(int index);
     int editorIndex() const { return m_editReference ? m_scene.reference : m_scene.primary; }
     void setTool(ViewportTool tool);
+    QWidget *buildPencilInspector();
+    void syncPencilControls();
+    void updatePencilUndo();
+    void undoPencilStroke();
     void updateTransformFields();
     void applyTransform(int index, const ClipTransform &transform);
     void removeSelected();
