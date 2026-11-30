@@ -1,6 +1,7 @@
 #include "VideoSource.h"
 
 #include <QFileInfo>
+#include <QLoggingCategory>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -26,6 +27,7 @@ extern "C" {
 
 namespace fv {
 namespace {
+Q_LOGGING_CATEGORY(decodeLog, "frameviewer.decoder")
 
 void check(int result, const char *operation)
 {
@@ -555,6 +557,7 @@ struct VideoSource::Impl {
             try {
                 serve(reader);
             } catch (IndexMismatch &) {
+                qCWarning(decodeLog) << "Container index mismatch, rebuilding from decoded frames:" << path;
                 // Field-coded streams or nonstandard edit lists may diverge from
                 // the container sample count. Index the actual decoded output.
                 {
@@ -570,10 +573,12 @@ struct VideoSource::Impl {
                 serve(reader);
             }
         } catch (const std::exception &error) {
-            std::lock_guard lock(mutex);
             if (!stopped) {
+                const auto message = QString::fromUtf8(error.what());
+                qCCritical(decodeLog) << "Video open/index/decode failed:" << path << message;
+                std::lock_guard lock(mutex);
                 info.ready = false;
-                info.error = QString::fromUtf8(error.what());
+                info.error = message;
             }
         }
     }

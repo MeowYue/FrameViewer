@@ -1,3 +1,4 @@
+#include "app/Diagnostics.h"
 #include "app/ReviewWindow.h"
 #include "app/Theme.h"
 
@@ -7,7 +8,9 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHelpEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMouseEvent>
 #include <QOpenGLWidget>
@@ -18,6 +21,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
+#include <QToolTip>
 
 #include <algorithm>
 #include <array>
@@ -267,6 +271,57 @@ void leftDrag(VideoCanvas &canvas, QPointF from, QPointF to, Qt::KeyboardModifie
     canvasMouse(canvas, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, modifiers);
 }
 
+void dragNumber(QAbstractSpinBox *spin, QPoint delta) {
+    auto *editor = spin->findChild<QLineEdit *>();
+    require(editor, "Numeric control has no text field");
+    const auto from = editor->rect().center();
+    auto send = [&](QEvent::Type type, QPoint position, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, QPointF(position), QPointF(editor->mapToGlobal(position)), button, buttons, {});
+        QApplication::sendEvent(editor, &event);
+    };
+    send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+    send(QEvent::MouseMove, from + delta, Qt::NoButton, Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, from + delta, Qt::LeftButton, Qt::NoButton);
+}
+
+void checkInspectorNumbers(ReviewWindow &window) {
+    auto *in = control<QSpinBox>(window, "clipIn");
+    auto *out = control<QSpinBox>(window, "clipOut");
+    const int originalOut = out->value();
+    dragNumber(in, {0, -18});
+    dragNumber(out, {0, 12});
+    require(window.scene().clips[0].in == 3 && window.scene().clips[0].out == originalOut - 2,
+            "Vertical numeric dragging did not edit both trim points");
+    dragNumber(in, {25, -1});
+    require(in->value() == 3, "Horizontal text selection altered the number");
+    in->setValue(0);
+    out->setValue(originalOut);
+
+    auto *x = control<QDoubleSpinBox>(window, "transformX");
+    auto *y = control<QDoubleSpinBox>(window, "transformY");
+    auto *rotation = control<QDoubleSpinBox>(window, "transformRotation");
+    auto *scale = control<QDoubleSpinBox>(window, "transformScale");
+    require(x->isVisible() && control<QPushButton>(window, "scrubTool")->isChecked(),
+            "Inspector Transform fields should be available with the scrub tool");
+    x->setValue(12.5);
+    y->setValue(-7.75);
+    rotation->setValue(-45.5);
+    dragNumber(scale, {0, -30});
+    const auto &t = window.scene().clips[0].transform;
+    require(t.translation == QPointF(.125, -.0775) && t.rotation == -45.5 && t.scale == 1.05,
+            "Numeric transform fields did not update the selected clip");
+    auto *list = control<QListWidget>(window, "sources");
+    list->setCurrentRow(1);
+    require(x->value() == 0. && y->value() == 0. && rotation->value() == 0. && scale->value() == 100.,
+            "Inspector showed another clip's transform");
+    list->setCurrentRow(0);
+    require(x->value() == 12.5 && y->value() == -7.75 && scale->value() == 105.,
+            "Reselecting the clip lost its numeric transform");
+    control<QPushButton>(window, "resetTransform")->click();
+    require(t == ClipTransform{} && x->value() == 0. && rotation->value() == 0. && scale->value() == 100.,
+            "Reset did not update the clip and its transform fields together");
+}
+
 void checkViewportScrub(ReviewWindow &window) {
     auto *canvas = control<VideoCanvas>(window, "videoCanvas");
     auto *offset = control<QSpinBox>(window, "clipOffset");
@@ -315,6 +370,10 @@ void checkViewportTransform(ReviewWindow &window) {
     leftDrag(*canvas, moved, moved - QPointF(160, 0), Qt::ShiftModifier);
     leftDrag(*canvas, moved, moved + QPointF(31, 0), Qt::ControlModifier);
     const auto &transform = window.scene().clips[3].transform;
+    require(control<QDoubleSpinBox>(window, "transformRotation")->value() == 31. &&
+            control<QDoubleSpinBox>(window, "transformScale")->value() == 50. &&
+            std::abs(control<QDoubleSpinBox>(window, "transformX")->value() - transform.translation.x() * 100.) <= .0051,
+            "Viewport transform did not synchronize the Inspector fields");
     require(std::abs(transform.translation.x() * canvas->width() - delta.x()) < 1e-6 &&
             std::abs(transform.translation.y() * canvas->height() - delta.y()) < 1e-6 &&
             std::abs(transform.scale - .5) < 1e-6 && std::abs(transform.rotation - 31) < 1e-6,
@@ -419,6 +478,47 @@ void checkTransformedPixels() {
             "Dragging the rotation handle clockwise did not turn the image around its center");
 }
 
+void checkTooltip(ReviewWindow &window) {
+    window.show();
+    QApplication::processEvents();
+    auto *button = control<QPushButton>(window, "transformTool");
+    const QPoint pos = button->rect().center();
+    QHelpEvent hover(QEvent::ToolTip, pos, button->mapToGlobal(pos));
+    QApplication::sendEvent(button, &hover);
+    waitFor([] { return QToolTip::isVisible(); }, "opening the hover tooltip");
+    require(QToolTip::text() == button->toolTip(), "Tooltip text did not match the hovered tool");
+    for (auto *widget : QApplication::topLevelWidgets()) {
+        if (widget->windowType() != Qt::ToolTip || !widget->isVisible()) continue;
+        const QImage image = widget->grab().toImage().convertToFormat(QImage::Format_RGB32);
+        const int margin = qCeil(3 * widget->devicePixelRatioF());
+        int bright = 0, dark = 0;
+        for (int y = margin; y < image.height() - margin; ++y) {
+            const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+            for (int x = margin; x < image.width() - margin; ++x) {
+                const int luma = qGray(row[x]);
+                bright += luma >= 170;
+                dark += luma < 90;
+            }
+        }
+        require(bright > 40 && dark > bright, "Tooltip did not paint light text on its dark background");
+        return;
+    }
+    require(false, "Tooltip surface was missing");
+}
+
+void checkInspectorToggle(ReviewWindow &window) {
+    auto *toggle = control<QPushButton>(window, "toggleInspector");
+    auto *side = control<QWidget>(window, "sidebar");
+    auto *canvas = control<VideoCanvas>(window, "videoCanvas");
+    const int original = canvas->width(), frame = window.currentFrame();
+    toggle->click();
+    waitFor([&] { return !side->isVisible() && canvas->width() > original; }, "collapsing the Inspector");
+    require(toggle->isVisible(), "Inspector toggle disappeared with the panel");
+    toggle->click();
+    waitFor([&] { return side->isVisible() && canvas->width() == original; }, "restoring the Inspector");
+    require(window.currentFrame() == frame, "Inspector toggle moved the playhead");
+}
+
 void inspectZoom(ReviewWindow &window, Monitor &monitor) {
     auto *canvas = control<VideoCanvas>(window, "videoCanvas");
     const std::vector<int> ordinals{28,50,20,20};
@@ -442,6 +542,20 @@ void inspectZoom(ReviewWindow &window, Monitor &monitor) {
     canvasMouse(*canvas, QEvent::MouseButtonDblClick, canvas->rect().center(), Qt::LeftButton, Qt::LeftButton);
     require(canvas->zoom() == 0 && zoom->currentData().toDouble() == 0, "Double click did not reset inspection zoom");
     verifyTiles(window, monitor, 20, ordinals);
+    canvas->setFocus();
+    QApplication::processEvents();
+    QTest::keyPress(canvas, Qt::Key_Space);
+    require(canvas->panKeyDown(), "Holding Space did not enable the hand tool");
+    drag(Qt::LeftButton, Qt::NoModifier, {24, 16});
+    QTest::keyRelease(canvas, Qt::Key_Space);
+    require(!canvas->panKeyDown() && window.currentFrame() == 20, "Space-drag interfered with scrubbing");
+    verifyTiles(window, monitor, 20, ordinals, 0., {24,16});
+    canvasMouse(*canvas, QEvent::MouseButtonDblClick, canvas->rect().center(), Qt::LeftButton, Qt::LeftButton);
+    verifyTiles(window, monitor, 20, ordinals);
+    QTest::keyClick(canvas, Qt::Key_Space);
+    waitFor([&] { return window.currentFrame() > 20; }, "tapping Space for playback");
+    QTest::keyClick(canvas, Qt::Key_Space);
+    monitor.seek(20);
 }
 
 int selectedSourceOrdinal(ReviewWindow &window) {
@@ -463,6 +577,7 @@ void checkIntervalsAndShortcuts(ReviewWindow &window) {
     list->setCurrentRow(0);
     selectMode(window, CompareMode::Tiles, "并排");
     auto *offset = control<QSpinBox>(window, "clipOffset");
+    control<QComboBox>(window, "offsetMode")->setCurrentIndex(1);
     const int originalOffset = offset->value();
     window.raise();
     window.activateWindow();
@@ -480,6 +595,7 @@ void checkIntervalsAndShortcuts(ReviewWindow &window) {
     list->setFocus();
 
     Monitor monitor(window);
+    checkInspectorToggle(window);
     monitor.seek(46);
     QTest::keyClick(window.windowHandle(), Qt::Key_I);
     require(window.scene().clips[0].in == 55 && window.scene().clips[0].offset == 46,
@@ -519,6 +635,36 @@ void checkIntervalsAndShortcuts(ReviewWindow &window) {
     window.setPlayback(1);
     require(window.currentFrame() == before && hasStatus(window, "当前素材没有公共播放区间"),
             "Empty overlap did not leave the transport stopped");
+}
+
+void checkRelativeOffset(ReviewWindow &window, const QString &projectPath) {
+    auto *position = control<QSpinBox>(window, "clipOffset");
+    auto *mode = control<QComboBox>(window, "offsetMode");
+    mode->setCurrentIndex(1);
+    position->setValue(-10);
+    mode->setCurrentIndex(0);
+    require(position->value() == 0, "Earliest negative clip must start at relative zero");
+    position->setValue(6);
+    require(position->value() == 6 && window.scene().clips[0].offset == -4 &&
+            window.scene().timelineStart == -10, "Moving the earliest clip shifted its timeline origin");
+    window.seek(-9);
+    waitFor([&] { return window.presentedFrame() == -9; }, "presenting a held frame on a negative timeline");
+    const auto before = window.scene().clips[0];
+    auto *list = control<QListWidget>(window, "sources");
+    list->setFocus();
+    QTest::keyClick(window.windowHandle(), Qt::Key_I);
+    QTest::keyClick(window.windowHandle(), Qt::Key_O);
+    const auto &after = window.scene().clips[0];
+    require(after.in == before.in && after.out == before.out && after.offset == before.offset,
+            "A held frame was treated as a playing frame during trim");
+    QString error;
+    Scene reopened;
+    require(window.writeProject(projectPath, error) && loadScene(projectPath, reopened, error), error);
+    require(reopened.timelineStart == -10 && reopened.clips[0].offset == -4,
+            "A saved project lost its lead-in before the earliest clip");
+    setProjectRate(window, window.scene().fps * 2);
+    require(window.scene().timelineStart == -20 && position->value() == 12,
+            "Frame-rate change did not preserve the duration of the lead-in");
 }
 
 void checkInvalidInput(ReviewWindow &window, QTemporaryDir &temp) {
@@ -562,9 +708,21 @@ void review(ReviewWindow &window, const QString &root) {
     Monitor monitor(window);
     selectMode(window, CompareMode::Tiles, "并排");
     setProjectRate(window, 24);
+    checkInspectorNumbers(window);
     checkViewportScrub(window);
     require(window.source(0)->info().frameCount == 124 && window.source(1)->info().frameCount == 311,
             "Unexpected 24/60 fps sample frame counts");
+    auto *start = control<QSpinBox>(window, "clipOffset");
+    auto *inPoint = control<QSpinBox>(window, "clipIn");
+    require(control<QComboBox>(window, "offsetMode")->currentIndex() == 0, "Expected a timeline-relative offset");
+    inPoint->setValue(5);
+    start->setValue(12);
+    verifyTiles(window, monitor, 0, {5, 0});
+    verifyTiles(window, monitor, 11, {5, 27});
+    verifyTiles(window, monitor, 12, {5, 30});
+    verifyTiles(window, monitor, 13, {6, 32});
+    start->setValue(0);
+    inPoint->setValue(0);
     verifyTiles(window, monitor, 17, {17, 42});
     verifyTiles(window, monitor, 42, {42, 105});
     benchmarkSeeks(window, monitor, 2);
@@ -589,6 +747,7 @@ void review(ReviewWindow &window, const QString &root) {
     list->setCurrentRow(0);
     control<QSpinBox>(window, "clipIn")->setValue(5);
     control<QSpinBox>(window, "clipOut")->setValue(69);
+    control<QComboBox>(window, "offsetMode")->setCurrentIndex(1);
     control<QSpinBox>(window, "clipOffset")->setValue(-3);
     control<QSpinBox>(window, "crop0")->setValue(150);
     control<QSpinBox>(window, "crop1")->setValue(24);
@@ -650,6 +809,7 @@ void review(ReviewWindow &window, const QString &root) {
             reopened.scene().clips[0].crop == saved.clips[0].crop, "Inspector reset did not restore the default tile");
     control<QPushButton>(reopened, "scrubTool")->click();
     checkIntervalsAndShortcuts(reopened);
+    checkRelativeOffset(reopened, temp.filePath("negative-start.frameview"));
     checkInvalidInput(reopened, temp);
 }
 
@@ -668,9 +828,29 @@ int main(int argc, char **argv) {
         app.setApplicationName("ReviewIntegration");
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+        QFile oldLog(settingsDir.filePath("FrameViewer.log"));
+        require(oldLog.open(QIODevice::WriteOnly) && oldLog.write("previous session") == 16 &&
+                oldLog.resize(2 * 1024 * 1024), "Could not prepare log rotation fixture");
+        oldLog.close();
+        Diagnostics logging(settingsDir.path());
+        qWarning("review log smoke check");
         ReviewWindow window;
+        if (args[1] == "--tooltip") {
+            checkTooltip(window);
+            return 0;
+        }
         checkTransformedPixels();
         review(window, args.at(1));
+        QFile currentLog(settingsDir.filePath("FrameViewer.log"));
+        require(currentLog.open(QIODevice::ReadOnly), "Missing current diagnostic log");
+        const auto entries = currentLog.readAll();
+        require(entries.contains("[WARN]") && entries.contains("review log smoke check") &&
+                entries.contains("[ERROR] [frameviewer.project]") && entries.contains("invalid.frameview") &&
+                entries.contains("[ERROR] [frameviewer.decoder]") && entries.contains("missing.mp4"),
+                "Diagnostic log did not capture Qt and project/media failures");
+        QFile rotatedLog(settingsDir.filePath("FrameViewer.log.1"));
+        require(rotatedLog.open(QIODevice::ReadOnly) && rotatedLog.read(16) == "previous session",
+                "Previous diagnostic log lost on rotation");
         std::puts("FrameViewer review integration checks passed.");
         return 0;
     } catch (const std::exception &ex) {

@@ -13,6 +13,7 @@ class QAudioOutput;
 class QMediaPlayer;
 class QComboBox;
 class QSpinBox;
+class QDoubleSpinBox;
 class QPushButton;
 class QLabel;
 class QListWidget;
@@ -40,6 +41,7 @@ class ReviewWindow final : public QMainWindow {
     void setPlayback(int direction);
 
   protected:
+    bool eventFilter(QObject *object, QEvent *event) override;
     void closeEvent(QCloseEvent *) override;
     void dragEnterEvent(QDragEnterEvent *) override;
     void dropEvent(QDropEvent *) override;
@@ -70,12 +72,12 @@ class ReviewWindow final : public QMainWindow {
     QListWidget *m_list{};
     QComboBox *m_reference{}, *m_fps{}, *m_budgetBox{};
     QSpinBox *m_frame{}, *m_in{}, *m_out{}, *m_offset{}, *m_anchor{};
+    QComboBox *m_offsetMode{};
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
     QPushButton *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_resetTransform{};
-    QWidget *m_transformPanel{};
-    QLabel *m_transformInfo{};
+    QDoubleSpinBox *m_transformX{}, *m_transformY{}, *m_rotation{}, *m_scale{};
     QSlider *m_mix{};
     QMenu *m_fileMenu{};
     QAction *m_overlapAction{};
@@ -94,7 +96,7 @@ class ReviewWindow final : public QMainWindow {
     void select(int index);
     int editorIndex() const { return m_editReference ? m_scene.reference : m_scene.primary; }
     void setTool(ViewportTool tool);
-    void updateTransformInfo();
+    void updateTransformFields();
     void applyTransform(int index, const ClipTransform &transform);
     void removeSelected();
     void relink();
@@ -108,6 +110,8 @@ class ReviewWindow final : public QMainWindow {
     void setOverlap(bool enabled);
     void setBudget(qint64 bytes);
     void editClip(int field);
+    void setClipStart(int frame, bool preserveTimelineStart);
+    void nudgeClip(int frames);
     void trimAtPlayhead(bool inPoint);
     void applyAnchor();
     void pump();
@@ -120,6 +124,8 @@ class ReviewWindow final : public QMainWindow {
     void invalidate();
     QVector<int> visibleIndices() const;
     int sourceFrame(int index, int frame) const;
+    int displayFrame(int index, int frame) const;
+    void updateSourceFrameLabel(int index);
     int endFrame(int index) const;
     int outPoint(int index) const;
 };

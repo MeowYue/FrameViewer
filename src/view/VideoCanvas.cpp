@@ -4,6 +4,7 @@
 
 #include <QGuiApplication>
 #include <QLineF>
+#include <QLoggingCategory>
 #include <QMouseEvent>
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
@@ -29,6 +30,7 @@ extern "C" {
 
 namespace fv {
 namespace {
+Q_LOGGING_CATEGORY(renderLog, "frameviewer.renderer")
 
 const QColor background(15, 17, 20);
 const QRectF unitRect(0.0, 0.0, 1.0, 1.0);
@@ -47,19 +49,20 @@ struct CanvasScene {
     CompareMode mode = CompareMode::Single;
     double mix = 0.5;
     double zoom = 0.0;
-    QPointF pan;
+    QPointF pan; // Inspection pan within each layout cell.
+    QPointF canvasOffset; // Space-drag moves the entire composition.
 
     std::vector<Layer> layers(QSize size) const {
         if (sources.empty() || size.isEmpty()) return {};
-        const QRectF area(QPointF(0, 0), QSizeF(size));
+        const QRectF area(canvasOffset, QSizeF(size));
         if (mode == CompareMode::Single || sources.size() == 1)
             return {{0, area, area, 1.f}};
         if (mode == CompareMode::Overlay)
             return {{0, area, area, 1.f}, {1, area, area, float(mix)}};
         if (mode == CompareMode::Wipe) {
             const double split = area.width() * mix;
-            return {{0, area, QRectF(0, 0, split, area.height()), 1.f},
-                    {1, area, QRectF(split, 0, area.width() - split, area.height()), 1.f}};
+            return {{0, area, QRectF(area.left(), area.top(), split, area.height()), 1.f},
+                    {1, area, QRectF(area.left() + split, area.top(), area.width() - split, area.height()), 1.f}};
         }
         const size_t columns = size_t(std::ceil(std::sqrt(double(sources.size()))));
         const size_t rows = (sources.size() + columns - 1) / columns;
@@ -71,8 +74,8 @@ struct CanvasScene {
             const auto row = i / columns;
             const auto rowLength = std::min(columns, sources.size() - row * columns);
             const double offset = double(columns - rowLength) * (cellWidth + 1) * 0.5;
-            QRectF cell(offset + double(i % columns) * (cellWidth + 1),
-                        double(row) * (cellHeight + 1), cellWidth, cellHeight);
+            QRectF cell(area.left() + offset + double(i % columns) * (cellWidth + 1),
+                        area.top() + double(row) * (cellHeight + 1), cellWidth, cellHeight);
             // Unmodified tiles clip inspection zoom to their cell. A placed tile
             // can extend anywhere on the canvas and overlaps in source order.
             const QRectF clip = sources[i].transform == ClipTransform{} ? cell : area;
@@ -200,7 +203,7 @@ protected:
         if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, glsl + vertexBody) ||
             !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, glsl + fragmentBody) ||
             !program_->link() || !program_->bind()) {
-            qWarning() << "FrameViewer video shader:" << program_->log();
+            qCWarning(renderLog) << "Video shader compilation or bind failed:" << program_->log();
             QTimer::singleShot(0, this, fallback_);
             return;
         }
@@ -402,11 +405,11 @@ private:
     QImage image_;
 };
 
-enum class Drag { None, Scrub, Pan, Wipe, Move, Scale, Rotate, ScaleCorner, RotateHandle };
+enum class Drag { None, Scrub, Pan, CanvasPan, Wipe, Move, Scale, Rotate, ScaleCorner, RotateHandle };
 
 QRectF wipeGrip(const CanvasScene &scene, QSize size) {
     if (scene.mode != CompareMode::Wipe || scene.sources.size() < 2) return {};
-    return QRectF(size.width() * scene.mix - 8, size.height() / 2.0 - 14, 16, 28);
+    return QRectF(size.width() * scene.mix - 8, size.height() / 2.0 - 14, 16, 28).translated(scene.canvasOffset);
 }
 
 QPointF rotationHandle(const QPolygonF &corners) {
@@ -509,7 +512,7 @@ protected:
                 placement = layerPolygon(scene_, layer, size(), devicePixelRatioF()).boundingRect().intersected(layer.clip);
             if (sharedCell) {
                 placement.setWidth(placement.width() / 2);
-                if (layer.source == 1) placement.moveRight(width());
+                if (layer.source == 1) placement.moveRight(layer.clip.right());
             }
             const QString &name = scene_.sources[layer.source].label;
             if (name.isEmpty() || placement.width() < 60) continue;
@@ -527,11 +530,12 @@ protected:
         }
 
         if (scene_.mode == CompareMode::Wipe) {
-            const double x = width() * scene_.mix;
+            const double x = width() * scene_.mix + scene_.canvasOffset.x();
+            const double y = scene_.canvasOffset.y();
             p.setPen(QPen(QColor(12, 16, 19, 150), 3));
-            p.drawLine(QPointF(x, 0), QPointF(x, height()));
+            p.drawLine(QPointF(x, y), QPointF(x, y + height()));
             p.setPen(QPen(QColor(237, 239, 242, 220), 1));
-            p.drawLine(QPointF(x, 0), QPointF(x, height()));
+            p.drawLine(QPointF(x, y), QPointF(x, y + height()));
             const QRectF handle = wipeGrip(scene_, size());
             p.setBrush(QColor(33, 37, 42, 235));
             p.setPen(QPen(QColor(215, 221, 226, 200), 1));
@@ -551,10 +555,17 @@ bool hasGraphicsContext() {
         qEnvironmentVariableIntValue("FRAMEVIEWER_SOFTWARE_RENDER") != 0) return false;
     QOpenGLContext probe;
     probe.setFormat(QSurfaceFormat::defaultFormat());
-    if (!probe.create()) return false;
+    if (!probe.create()) {
+        qCWarning(renderLog) << "OpenGL context unavailable, using software rendering";
+        return false;
+    }
     const auto format = probe.format();
-    return format.majorVersion() > 3 || (format.majorVersion() == 3 &&
-           (probe.isOpenGLES() || format.minorVersion() >= 2));
+    const bool supported = format.majorVersion() > 3 || (format.majorVersion() == 3 &&
+                           (probe.isOpenGLES() || format.minorVersion() >= 2));
+    if (!supported)
+        qCWarning(renderLog) << "Unsupported OpenGL version, using software rendering:"
+                             << format.majorVersion() << format.minorVersion();
+    return supported;
 }
 
 } // namespace
@@ -565,6 +576,7 @@ struct VideoCanvas::Impl {
     CanvasOverlay *overlay = nullptr;
     std::vector<RasterFrame> raster;
     Drag drag = Drag::None;
+    bool spaceDown = false, spaceUsed = false;
     Qt::MouseButton button = Qt::NoButton;
     QPointF pressed, initialPan;
     int scrubOffset = 0;
@@ -621,6 +633,7 @@ void VideoCanvas::setSources(std::vector<CanvasSource> sources) {
     }
     if (!sourcesChanged && !overlayChanged && !framesChanged) return;
     if (sourcesChanged) cancelGesture();
+    if (sources.empty()) d->scene.canvasOffset = {};
     d->scene.sources = std::move(sources);
     repaintSurfaces(sourcesChanged || overlayChanged);
 }
@@ -641,9 +654,11 @@ void VideoCanvas::setMix(double mix) {
 }
 
 void VideoCanvas::setZoom(double factor) {
-    if (!std::isfinite(factor) || factor < 0 || (factor == d->scene.zoom && d->scene.pan.isNull())) return;
+    if (!std::isfinite(factor) || factor < 0 ||
+        (factor == d->scene.zoom && d->scene.pan.isNull() && d->scene.canvasOffset.isNull())) return;
     d->scene.zoom = factor;
     d->scene.pan = {};
+    d->scene.canvasOffset = {};
     cancelGesture();
     repaintSurfaces(true);
 }
@@ -676,6 +691,25 @@ void VideoCanvas::setSourceTransform(int projectIndex, const ClipTransform &tran
 
 double VideoCanvas::zoom() const { return d->scene.zoom; }
 
+bool VideoCanvas::panKeyDown() const { return d->spaceDown; }
+
+void VideoCanvas::pressPanKey() {
+    if (d->spaceDown) return;
+    d->spaceDown = true;
+    d->spaceUsed = d->drag != Drag::None;
+    if (d->drag == Drag::None)
+        updateHoverCursor(mapFromGlobal(QCursor::pos()), Qt::NoModifier);
+}
+
+bool VideoCanvas::releasePanKey() {
+    if (!d->spaceDown) return false;
+    d->spaceDown = false;
+    if (d->drag == Drag::CanvasPan) cancelGesture();
+    if (d->drag == Drag::None)
+        updateHoverCursor(mapFromGlobal(QCursor::pos()), Qt::NoModifier);
+    return !d->spaceUsed;
+}
+
 CompareMode VideoCanvas::mode() const { return d->scene.mode; }
 double VideoCanvas::mix() const { return d->scene.mix; }
 
@@ -688,6 +722,7 @@ void VideoCanvas::repaintSurfaces(bool geometryChanged) {
 void VideoCanvas::switchToSoftware() {
     auto *gpu = std::exchange(d->gpu, nullptr);
     if (!gpu) return;
+    qCWarning(renderLog) << "GPU surface initialization failed; switched to software rendering";
     gpu->hide();
     gpu->deleteLater();
     update();
@@ -736,7 +771,7 @@ void VideoCanvas::showEvent(QShowEvent *event) {
 
 void VideoCanvas::updateMixFromMouse(double x) {
     const double previous = mix();
-    setMix(x / std::max(1, width()));
+    setMix((x - d->scene.canvasOffset.x()) / std::max(1, width()));
     if (mix() != previous) emit mixChanged(mix());
 }
 
@@ -756,6 +791,7 @@ bool VideoCanvas::event(QEvent *event) {
 
 void VideoCanvas::updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifiers) {
     if (d->scene.sources.empty()) { unsetCursor(); return; }
+    if (d->spaceDown) { setCursor(Qt::OpenHandCursor); return; }
     if (zoom() > 0 && modifiers.testFlag(Qt::AltModifier)) { setCursor(Qt::OpenHandCursor); return; }
     if (wipeGrip(d->scene, size()).contains(point)) { setCursor(Qt::SplitHCursor); return; }
     if (tool() == ViewportTool::Scrub) { setCursor(Qt::SizeHorCursor); return; }
@@ -775,7 +811,12 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
     const auto mods = event->modifiers();
     const bool pan = event->button() == Qt::MiddleButton ||
                      (event->button() == Qt::LeftButton && mods.testFlag(Qt::AltModifier));
-    if (pan && zoom() > 0) {
+    if (event->button() == Qt::LeftButton && d->spaceDown && !d->scene.sources.empty()) {
+        d->spaceUsed = true;
+        d->drag = Drag::CanvasPan;
+        d->initialPan = d->scene.canvasOffset;
+        setCursor(Qt::ClosedHandCursor);
+    } else if (pan && zoom() > 0) {
         d->drag = Drag::Pan;
         d->initialPan = d->scene.pan;
         setCursor(Qt::ClosedHandCursor);
@@ -832,6 +873,10 @@ void VideoCanvas::updateGesture(QPointF point) {
         return;
     case Drag::Pan:
         d->scene.pan = d->initialPan + delta;
+        repaintSurfaces(true);
+        return;
+    case Drag::CanvasPan:
+        d->scene.canvasOffset = d->initialPan + delta;
         repaintSurfaces(true);
         return;
     default: break;
@@ -895,7 +940,8 @@ void VideoCanvas::mouseReleaseEvent(QMouseEvent *event) {
 }
 
 void VideoCanvas::mouseDoubleClickEvent(QMouseEvent *event) {
-    if (event->button() == Qt::LeftButton && zoom() != 0) {
+    if (event->button() == Qt::LeftButton && !d->spaceDown &&
+        (zoom() != 0 || !d->scene.canvasOffset.isNull())) {
         cancelGesture();
         setZoom(0);
         emit zoomChanged(0);

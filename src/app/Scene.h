@@ -29,6 +29,8 @@ struct Scene {
     bool loop = true;
     bool sound = true;
     bool overlapOnly = false;
+    // Preserve the visible origin when a relative offset moves the earliest clip.
+    int timelineStart = 0;
 };
 
 bool loadScene(const QString &path, Scene &scene, QString &error);

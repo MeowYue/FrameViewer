@@ -1,3 +1,5 @@
+#include "DragSpinBox.h"
+#include "Diagnostics.h"
 #include "Icons.h"
 #include "ReviewWindow.h"
 #include "Timeline.h"
@@ -5,6 +7,7 @@
 #include <QApplication>
 #include <QButtonGroup>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QFrame>
@@ -17,13 +20,16 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSettings>
 #include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStyleFactory>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
+#include <cmath>
 
 namespace fv {
 namespace {
@@ -52,7 +58,7 @@ QHBoxLayout *hbox(QWidget *w, int side, int vert, int spacing = 8) {
     return l;
 }
 QSpinBox *spin(const char *id, int min = 0, int max = 100000000) {
-    auto *s = new QSpinBox;
+    auto *s = new DragSpinBox<QSpinBox>;
     s->setObjectName(id);
     s->setRange(min, max);
     s->setKeyboardTracking(false);
@@ -142,7 +148,7 @@ void ReviewWindow::buildUi() {
     mh->addStretch();
     auto *zoom = new QComboBox;
     zoom->setObjectName("zoom");
-    zoom->setToolTip("监看倍率 · Alt / Option + 拖动平移");
+    zoom->setToolTip("监看倍率 · 按住空格并拖动画布，双击视口恢复适应");
     zoom->addItem("适应", 0.);
     zoom->addItem("50%", .5);
     zoom->addItem("100%", 1.);
@@ -164,6 +170,10 @@ void ReviewWindow::buildUi() {
     auto *full = button("", Glyph::Expand, "全屏 / 退出全屏 (F)");
     mh->addWidget(full);
     connect(full, &QPushButton::clicked, this, [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+    auto *inspectorToggle = button("", Glyph::Sidebar, "收起或展开素材检查器");
+    inspectorToggle->setObjectName("toggleInspector");
+    inspectorToggle->setCheckable(true);
+    mh->addWidget(inspectorToggle);
     work->addWidget(monitor);
     line(work);
     m_stack = new QStackedWidget;
@@ -334,6 +344,20 @@ void ReviewWindow::buildUi() {
     sidebar->setObjectName("sidebar");
     sidebar->setFixedWidth(281);
     bodyRow->addWidget(sidebar);
+    auto showInspector = [sidebar, inspectorToggle](bool show) {
+        sidebar->setVisible(show);
+        const QString text = show ? "收起素材检查器" : "展开素材检查器";
+        inspectorToggle->setToolTip(text);
+        inspectorToggle->setAccessibleName(text);
+    };
+    inspectorToggle->setChecked(QSettings().value("inspectorVisible", true).toBool());
+    showInspector(inspectorToggle->isChecked());
+    connect(inspectorToggle, &QPushButton::toggled, this, [this, showInspector](bool show) {
+        showInspector(show);
+        if (m_canvas->isVisible())
+            m_canvas->setFocus(Qt::OtherFocusReason);
+        QSettings().setValue("inspectorVisible", show);
+    });
     auto *side = new QVBoxLayout(sidebar);
     side->setContentsMargins(1, 0, 0, 0);
     side->setSpacing(0);
@@ -403,12 +427,23 @@ void ReviewWindow::buildUi() {
     trim->addWidget(m_out, 1, 1);
     fields->addLayout(trim);
     auto *off = new QHBoxLayout;
-    off->addWidget(label("起始工程帧", "muted"));
+    m_offsetMode = new QComboBox;
+    m_offsetMode->setObjectName("offsetMode");
+    m_offsetMode->addItems({"距起点 Offset", "起始工程帧"});
+    m_offsetMode->setAccessibleName("素材起播位置的坐标方式");
+    m_offsetMode->setToolTip("按距时间线起点的帧数，或按绝对工程帧设置素材的起播位置");
+    off->addWidget(m_offsetMode);
     off->addStretch();
     m_offset = spin("clipOffset", -100000000, 100000000);
     off->addWidget(m_offset);
     fields->addLayout(off);
-    m_offset->setToolTip("素材入点所在的工程帧，可输入负值");
+    connect(m_offsetMode, &QComboBox::currentIndexChanged, this, [this] { updateEditor(); });
+    connect(m_offset, &QSpinBox::valueChanged, this, [this](int value) {
+        if (m_updating)
+            return;
+        const bool relative = m_offsetMode->currentIndex() == 0;
+        setClipStart(relative ? m_first + value : value, relative);
+    });
     auto *anchor = new QHBoxLayout;
     anchor->addWidget(label("源帧", "muted"));
     m_anchor = spin("anchorFrame");
@@ -419,22 +454,66 @@ void ReviewWindow::buildUi() {
     anchor->addWidget(align, 1);
     fields->addLayout(anchor);
     connect(align, &QPushButton::clicked, this, &ReviewWindow::applyAnchor);
-    for (auto [w, i] : {std::pair{m_in, 0}, std::pair{m_out, 1}, std::pair{m_offset, 2}})
+    for (auto [w, i] : {std::pair{m_in, 0}, std::pair{m_out, 1}})
         connect(w, &QSpinBox::valueChanged, this, [this, i] {
             if (!m_updating)
                 editClip(i);
         });
     line(fields);
-    m_transformPanel = new QWidget;
-    auto *transformRow = hbox(m_transformPanel, 0, 0, 6);
-    m_transformInfo = label("", "mono");
-    transformRow->addWidget(m_transformInfo, 1);
+    auto *transformHeader = new QHBoxLayout;
+    transformHeader->addWidget(label("画面变换", "heading"), 1);
     m_resetTransform = new QPushButton("重置变换");
     m_resetTransform->setObjectName("resetTransform");
     m_resetTransform->setToolTip("恢复所选素材的默认位置、角度和大小");
-    transformRow->addWidget(m_resetTransform);
-    fields->addWidget(m_transformPanel);
+    transformHeader->addWidget(m_resetTransform);
+    fields->addLayout(transformHeader);
     connect(m_resetTransform, &QPushButton::clicked, this, [this] { applyTransform(editorIndex(), {}); });
+    auto *transformGrid = new QGridLayout;
+    transformGrid->setSpacing(5);
+    auto transformField = [this, transformGrid](int row, int col, const char *id, const QString &name,
+                                                const QString &unit, double low, double high, double step,
+                                                const QString &tip, auto editValue) {
+        auto *field = new DragSpinBox<QDoubleSpinBox>;
+        field->setObjectName(id);
+        field->setAccessibleName(name);
+        field->setToolTip(tip);
+        field->setRange(low, high);
+        field->setSingleStep(step);
+        field->setSuffix(unit);
+        field->setKeyboardTracking(false);
+        field->setAlignment(Qt::AlignRight);
+        field->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        auto *title = label(name, "muted");
+        title->setBuddy(field);
+        transformGrid->addWidget(title, row * 2, col);
+        transformGrid->addWidget(field, row * 2 + 1, col);
+        connect(field, &QDoubleSpinBox::valueChanged, this, [this, editValue](double value) {
+            const int index = editorIndex();
+            if (m_updating || !source(index))
+                return;
+            setPlayback(0);
+            auto t = m_scene.clips[index].transform;
+            editValue(t, value);
+            applyTransform(index, t);
+        });
+        return field;
+    };
+    m_transformX = transformField(0, 0, "transformX", "位置 X", "%", -1.e6, 1.e6, .1,
+                                  "相对于默认位置，占视口宽度的百分比，向右为正",
+                                  [](ClipTransform &t, double v) { t.translation.setX(v / 100.); });
+    m_transformY = transformField(0, 1, "transformY", "位置 Y", "%", -1.e6, 1.e6, .1,
+                                  "相对于默认位置，占视口高度的百分比，向下为正",
+                                  [](ClipTransform &t, double v) { t.translation.setY(v / 100.); });
+    m_rotation = transformField(1, 0, "transformRotation", "旋转", "°", -360., 360., 1.,
+                                "绕裁剪后的画面中心旋转，顺时针为正",
+                                [](ClipTransform &t, double v) { t.rotation = std::fmod(v, 360.); });
+    m_scale = transformField(1, 1, "transformScale", "缩放", "%", 100. * ClipTransform::minScale,
+                             100. * ClipTransform::maxScale, 1., "相对于原有画面大小等比缩放",
+                             [](ClipTransform &t, double v) { t.scale = v / 100.; });
+    transformGrid->setColumnStretch(0, 1);
+    transformGrid->setColumnStretch(1, 1);
+    fields->addLayout(transformGrid);
+    line(fields);
     auto *crop = new QPushButton("▸  画面裁剪（像素）");
     crop->setProperty("role", "disclosure");
     crop->setCheckable(true);
@@ -484,6 +563,10 @@ void ReviewWindow::buildUi() {
         if (!m_updating && i >= 0)
             setBudget(m_budgetBox->itemData(i).toLongLong());
     });
+    for (auto *field : root->findChildren<QAbstractSpinBox *>()) {
+        const auto tip = field->toolTip();
+        field->setToolTip((tip.isEmpty() ? QString{} : tip + "\n") + field->accessibleDescription());
+    }
     buildMenus();
     setMinimumSize(805, 495);
     auto screen = QApplication::primaryScreen();
@@ -524,14 +607,8 @@ void ReviewWindow::buildMenus() {
     clip->addAction("当前素材帧设为入点", QKeySequence("I"), this, [this] { trimAtPlayhead(true); });
     clip->addAction("当前素材帧设为出点", QKeySequence("O"), this, [this] { trimAtPlayhead(false); });
     clip->addSeparator();
-    clip->addAction("向前移动一工程帧", QKeySequence("["), this, [this] {
-        if (m_sizing->isVisible())
-            m_offset->stepDown();
-    });
-    clip->addAction("向后移动一工程帧", QKeySequence("]"), this, [this] {
-        if (m_sizing->isVisible())
-            m_offset->stepUp();
-    });
+    clip->addAction("向前移动一工程帧", QKeySequence("["), this, [this] { nudgeClip(-1); });
+    clip->addAction("向后移动一工程帧", QKeySequence("]"), this, [this] { nudgeClip(1); });
     auto *view = menuBar()->addMenu("视图");
     view->addAction("逐帧工具", QKeySequence("A"), this, [this] { setTool(ViewportTool::Scrub); });
     view->addAction("选取与变换工具", QKeySequence("V"), this, [this] { setTool(ViewportTool::Transform); });
@@ -555,6 +632,13 @@ void ReviewWindow::buildMenus() {
             setPlayback(0);
     });
     auto *help = menuBar()->addMenu("帮助");
+    help->addAction("打开日志文件夹", this, [this] {
+        const auto directory = logDirectory();
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(directory))) {
+            qWarning() << "Could not open diagnostic directory:" << directory;
+            QMessageBox::warning(this, "日志", "无法打开日志文件夹。\n" + QDir::toNativeSeparators(directory));
+        }
+    });
     help->addAction("操作说明", this, [this] {
         QMessageBox::information(
             this, "FrameViewer 操作说明",
@@ -562,10 +646,13 @@ void ReviewWindow::buildMenus() {
             "点击素材切换主画面。在擦除或叠化模式下，使用画面下方的菜单选择第二路素材。\n\n"
             "A 逐帧工具：在视口按住左键，每向左或向右拖动 8 像素移动一帧。\n"
             "V 变换工具：点选并拖动素材，拖角点等比缩放，拖圆点旋转。画面重叠时可从右侧素材列表点选。"
-            "在素材设置中可以重置变换，也可以按原始像素裁去四边。\n\n"
-            "入点与出点均包含该素材帧。「起始工程帧」决定入点的位置。指定素材帧后点击「对齐到播放头」，即可对"
+            "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"
+            "工具栏最右侧的按钮可收起或展开检查器。\n\n"
+            "入点与出点均包含该素材帧。「距起点 Offset」指定从时间线起点到素材起播的工程帧数。起播前保持入点帧且静音。"
+            "也可切到「起始工程帧」输入绝对帧号。指定素材帧后点击「对齐到播放头」，即可对"
             "齐两个动作。\n\n"
-            "空格 播放或暂停　 J / K / L 倒放、暂停、正放\n← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
+            "轻按空格 播放或暂停　 按住空格并用左键拖动 平移整个画布\n"
+            "J / K / L 倒放、暂停、正放　 ← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
             "/ O 设素材入点或出点　 [ / ] 微调素材偏移\n"
             "时间线支持拖动定位、滚轮逐帧、⌘ / Ctrl + "
             "滚轮缩放；双击显示全长。\n\n播放头旁的「全段」可切换为公共区间。监看倍率 100% 对应原始像素，Alt "

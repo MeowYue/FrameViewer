@@ -13,7 +13,9 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QKeyEvent>
 #include <QListWidget>
+#include <QLoggingCategory>
 #include <QMediaPlayer>
 #include <QMessageBox>
 #include <QMimeData>
@@ -31,6 +33,7 @@
 
 namespace fv {
 namespace {
+Q_LOGGING_CATEGORY(projectLog, "frameviewer.project")
 const QString videoFilter = "视频文件 (*.mov *.mp4 *.m4v *.mkv *.avi *.webm *.mpg *.mpeg *.m2ts *.mts *.ts "
                             "*.mxf *.wmv *.flv *.ogv *.vob);;所有文件 (*)";
 const QString sceneFilter = "FrameViewer 工程 (*.frameview)";
@@ -44,6 +47,7 @@ ReviewWindow::ReviewWindow(QWidget *parent) : QMainWindow(parent) {
         m_budget = 2;
     m_budget <<= 30;
     buildUi();
+    qApp->installEventFilter(this);
     m_clock.start();
     m_timer.setTimerType(Qt::PreciseTimer);
     connect(&m_timer, &QTimer::timeout, this, &ReviewWindow::pump);
@@ -54,6 +58,28 @@ ReviewWindow::ReviewWindow(QWidget *parent) : QMainWindow(parent) {
 }
 const VideoSource *ReviewWindow::source(int index) const {
     return index >= 0 && size_t(index) < m_sources.size() ? m_sources[size_t(index)].media.get() : nullptr;
+}
+bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
+    if (object == this && (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide))
+        m_canvas->releasePanKey();
+    if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress &&
+        event->type() != QEvent::KeyRelease)
+        return false;
+    const auto *target = qobject_cast<QWidget *>(object);
+    if (!target || target->window() != this)
+        return false;
+    auto *key = static_cast<QKeyEvent *>(event);
+    if (key->key() != Qt::Key_Space || (key->modifiers() != Qt::NoModifier && !m_canvas->panKeyDown()))
+        return false;
+    // A tap toggles transport on release, once we know it wasn't a pan.
+    event->accept();
+    if (event->type() == QEvent::ShortcutOverride || key->isAutoRepeat())
+        return true;
+    if (event->type() == QEvent::KeyPress)
+        m_canvas->pressPanKey();
+    else if (m_canvas->releasePanKey())
+        setPlayback(m_direction ? 0 : 1);
+    return true;
 }
 void ReviewWindow::openDialog() {
     auto files = QFileDialog::getOpenFileNames(this, "导入视频", QSettings().value("lastFolder").toString(),
@@ -112,8 +138,10 @@ void ReviewWindow::addMedia(const QStringList &paths) {
 }
 bool ReviewWindow::openProject(const QString &path, QString &error) {
     Scene scene;
-    if (!loadScene(path, scene, error))
+    if (!loadScene(path, scene, error)) {
+        qCCritical(projectLog) << "Open failed:" << path << error;
         return false;
+    }
     setPlayback(0);
     stopAudio();
     m_canvas->setSources({});
@@ -139,8 +167,10 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     return true;
 }
 bool ReviewWindow::writeProject(const QString &path, QString &error) {
-    if (!saveScene(path, m_scene, error))
+    if (!saveScene(path, m_scene, error)) {
+        qCCritical(projectLog) << "Save failed:" << path << error;
         return false;
+    }
     m_path = QFileInfo(path).absoluteFilePath();
     m_dirty = false;
     updateTitle();
@@ -224,7 +254,7 @@ void ReviewWindow::markDirty() {
 void ReviewWindow::updateTitle() {
     const auto name = m_path.isEmpty() ? QString("未命名工程") : QFileInfo(m_path).completeBaseName();
     m_project->setText(name + (m_dirty ? "  •" : ""));
-    setWindowTitle(name + " — FrameViewer");
+    setWindowTitle(name + "[*] — FrameViewer");
     setWindowModified(m_dirty);
 }
 void ReviewWindow::select(int index) {
@@ -259,19 +289,23 @@ void ReviewWindow::setTool(ViewportTool tool) {
     updateRange();
 }
 void ReviewWindow::applyTransform(int index, const ClipTransform &transform) {
-    if (!source(index) || m_scene.clips[index].transform == transform)
+    if (!source(index))
         return;
-    m_scene.clips[index].transform = transform;
-    m_canvas->setSourceTransform(index, transform);
+    if (m_scene.clips[index].transform != transform) {
+        m_scene.clips[index].transform = transform;
+        m_canvas->setSourceTransform(index, transform);
+        markDirty();
+    }
     if (index == editorIndex())
-        updateTransformInfo();
-    markDirty();
+        updateTransformFields();
 }
-void ReviewWindow::updateTransformInfo() {
+void ReviewWindow::updateTransformFields() {
+    QScopedValueRollback guard(m_updating, true);
     const auto &t = m_scene.clips[editorIndex()].transform;
-    m_transformInfo->setText(QString("%1%   ·   %2°")
-                                 .arg(t.scale * 100., 0, 'f', 1)
-                                 .arg(t.rotation, 0, 'f', 1));
+    m_transformX->setValue(t.translation.x() * 100.);
+    m_transformY->setValue(t.translation.y() * 100.);
+    m_rotation->setValue(t.rotation);
+    m_scale->setValue(t.scale * 100.);
     m_resetTransform->setEnabled(t != ClipTransform{});
 }
 void ReviewWindow::removeSelected() {
@@ -290,8 +324,10 @@ void ReviewWindow::removeSelected() {
     m_scene.reference = qMax(0, m_scene.reference - (m_scene.reference >= index));
     if (m_scene.reference == m_scene.primary && m_sources.size() > 1)
         m_scene.reference = m_scene.primary ? 0 : 1;
-    if (m_sources.empty())
+    if (m_sources.empty()) {
         m_followRate = true;
+        m_scene.timelineStart = 0;
+    }
     for (auto &s : m_sources)
         s.media->setCacheBudget(m_budget / m_sources.size());
     m_canvas->setSources({});
@@ -389,8 +425,23 @@ int ReviewWindow::sourceFrame(int index, int frame) const {
                                            (double(frame) - c.offset) / m_scene.fps),
                       c.in, outPoint(index));
 }
+int ReviewWindow::displayFrame(int index, int frame) const {
+    const auto &clip = m_scene.clips[index];
+    if (m_sources[index].info.ready && frame < clip.offset)
+        return clip.in;
+    return sourceFrame(index, frame);
+}
+void ReviewWindow::updateSourceFrameLabel(int index) {
+    const int frame = displayFrame(index, m_scene.frame);
+    if (frame < 0)
+        m_srcFrame->setText("当前播放头在素材范围外");
+    else if (m_scene.frame < m_scene.clips[index].offset)
+        m_srcFrame->setText(QString("入点定格   ·   素材帧 %1").arg(frame));
+    else
+        m_srcFrame->setText(QString("当前素材帧   %1").arg(frame));
+}
 void ReviewWindow::updateRange(bool clamp) {
-    m_first = 0;
+    m_first = m_scene.timelineStart;
     m_last = 0;
     QVector<Lane> lanes;
     bool loading = false;
@@ -443,6 +494,7 @@ void ReviewWindow::setRate(double rate) {
     setPlayback(0);
     double scale = rate / m_scene.fps;
     m_scene.frame = boundedFrame(std::round(m_scene.frame * scale));
+    m_scene.timelineStart = std::max(-100000000, boundedFrame(std::floor(m_scene.timelineStart * scale + 1e-8)));
     for (auto &c : m_scene.clips) {
         const double start = double(c.offset) / m_scene.fps - c.phaseSeconds;
         c.offset = qBound(-100000000, boundedFrame(std::ceil(start * rate - 1e-8)), 100000000);
@@ -487,7 +539,6 @@ void ReviewWindow::updateEditor() {
     m_canvas->setMode(CompareMode(m_scene.mode));
     m_canvas->setMix(m_scene.mix);
     m_canvas->setSelectedSource(exists ? index : -1);
-    m_transformPanel->setVisible(m_canvas->tool() == ViewportTool::Transform);
     bool pair = m_scene.mode >= 2 && m_sources.size() >= 2;
     m_pairPanel->setVisible(pair);
     m_reference->clear();
@@ -523,7 +574,7 @@ void ReviewWindow::updateEditor() {
     m_overlapAction->setChecked(m_scene.overlapOnly);
     if (!exists)
         return;
-    updateTransformInfo();
+    updateTransformFields();
     const auto &s = m_sources[index];
     const auto &c = m_scene.clips[index];
     m_sizing->setVisible(s.info.ready);
@@ -542,7 +593,13 @@ void ReviewWindow::updateEditor() {
     m_in->setValue(c.in);
     m_out->setRange(c.in, s.info.frameCount - 1);
     m_out->setValue(outPoint(index));
-    m_offset->setValue(c.offset);
+    const bool relative = m_offsetMode->currentIndex() == 0;
+    m_offset->setRange(relative ? 0 : -100000000, relative ? 100000000 - m_first : 100000000);
+    m_offset->setValue(relative ? c.offset - m_first : c.offset);
+    m_offset->setAccessibleName(m_offsetMode->currentText());
+    m_offset->setToolTip(QString("时间线起点 %1，素材从工程帧 %2 开始播放。起播前显示入点帧，音频静音。")
+                             .arg(m_first).arg(c.offset));
+    updateSourceFrameLabel(index);
     m_anchor->setRange(c.in, outPoint(index));
     int f = sourceFrame(index, m_scene.frame);
     m_anchor->setValue(f < 0 ? c.in : f);
@@ -564,14 +621,34 @@ void ReviewWindow::editClip(int field) {
     }
     if (field == 1)
         c.out = m_out->value();
-    if (field == 2)
-        c.offset = m_offset->value();
     if (field >= 3)
         c.crop = QMargins(m_crop[0]->value(), m_crop[1]->value(), m_crop[2]->value(), m_crop[3]->value());
     markDirty();
     updateRange();
     updateEditor();
     invalidate();
+}
+void ReviewWindow::setClipStart(int frame, bool preserveTimelineStart) {
+    const int index = editorIndex();
+    if (!source(index) || !m_sources[index].info.ready)
+        return;
+    frame = qBound(-100000000, frame, 100000000);
+    auto &clip = m_scene.clips[index];
+    if (clip.offset == frame)
+        return;
+    setPlayback(0);
+    if (preserveTimelineStart && clip.offset == m_first && frame > m_first)
+        m_scene.timelineStart = m_first;
+    clip.offset = frame;
+    markDirty();
+    updateRange();
+    updateEditor();
+    invalidate();
+}
+void ReviewWindow::nudgeClip(int frames) {
+    const int index = editorIndex();
+    if (source(index))
+        setClipStart(m_scene.clips[index].offset + frames, m_offsetMode->currentIndex() == 0);
 }
 void ReviewWindow::trimAtPlayhead(bool inPoint) {
     const int index = editorIndex();

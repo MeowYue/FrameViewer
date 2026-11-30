@@ -1,3 +1,4 @@
+#include "app/Diagnostics.h"
 #include "app/Icons.h"
 #include "app/ReviewWindow.h"
 #include "app/Theme.h"
@@ -30,22 +31,28 @@ int main(int argc, char **argv) {
     if (qEnvironmentVariableIsEmpty("QT_MEDIA_BACKEND"))
         qputenv("QT_MEDIA_BACKEND", "darwin");
 #endif
+    QCoreApplication::setApplicationName("FrameViewer");
+    QCoreApplication::setOrganizationName("FrameViewer");
+    fv::Diagnostics diagnostics(fv::logDirectory());
     fv::VideoCanvas::configureGraphics();
     FrameViewerApp app(argc, argv);
-    app.setApplicationName("FrameViewer");
-    app.setOrganizationName("FrameViewer");
     fv::applyTheme(app);
     auto args = app.arguments();
     args.removeFirst();
-    if (args.size() == 2 && args.first() == "--export-icon")
-        return fv::brandIcon().pixmap(512, 512).save(args.last()) ? 0 : 1;
+    if (args.size() == 2 && args.first() == "--export-icon") {
+        if (fv::brandIcon().pixmap(512, 512).save(args.last())) return 0;
+        qCritical() << "Icon export failed:" << args.last();
+        return 1;
+    }
     fv::ReviewWindow window;
     app.window = &window;
     app.setWindowIcon(fv::brandIcon());
     QStringList files = app.pending;
-    for (const auto &arg : args)
-        if (!arg.startsWith("-") && QFileInfo::exists(arg) && !files.contains(arg))
-            files.append(arg);
+    for (const auto &arg : args) {
+        if (arg.startsWith("-") || files.contains(arg)) continue;
+        if (QFileInfo::exists(arg)) files.append(arg);
+        else qWarning() << "File supplied at startup does not exist:" << arg;
+    }
     window.show();
     if (!files.isEmpty())
         QTimer::singleShot(0, &window, [&window, files] { window.openPaths(files); });

@@ -84,13 +84,13 @@ jobs:
       - name: Build Release
         run: cmake --build build-win --config Release --parallel
 
-      - name: Run review and decoder reference tests
+      - name: Test review controls, native tooltips and decoder output
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
           $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot Fonts
           $plan = ctest --test-dir build-win -C Release --show-only=json-v1 | Out-String | ConvertFrom-Json
-          foreach ($name in 'review', 'decoder_reference') {
+          foreach ($name in 'review', 'tooltip', 'decoder_reference') {
             if ($name -notin $plan.tests.name) { throw "Missing CTest test: $name" }
           }
           ctest --test-dir build-win -C Release --output-on-failure --timeout 300

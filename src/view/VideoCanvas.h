@@ -43,6 +43,9 @@ public:
     // Zero fits the cell. Positive values are backing pixels per source pixel.
     void setZoom(double factor);
     double zoom() const;
+    void pressPanKey();
+    bool panKeyDown() const;
+    bool releasePanKey(); // True for a tap without a canvas gesture.
     CompareMode mode() const;
     double mix() const;
 

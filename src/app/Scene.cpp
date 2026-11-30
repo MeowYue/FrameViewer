@@ -39,6 +39,7 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
                              {"clips", clips},
                              {"fps", scene.fps},
                              {"frame", scene.frame},
+                             {"timelineStart", scene.timelineStart},
                              {"primary", scene.primary},
                              {"reference", scene.reference},
                              {"mode", scene.mode},
@@ -104,6 +105,7 @@ bool loadScene(const QString &path, Scene &scene, QString &error) {
     for (auto &clip : result.clips)
         clip.phaseSeconds = std::min(clip.phaseSeconds, std::nextafter(1.0 / result.fps, 0.0));
     result.frame = object["frame"].toInt();
+    result.timelineStart = qBound(-100000000, object["timelineStart"].toInt(), 0);
     result.primary = qBound(0, object["primary"].toInt(), qMax(0, int(result.clips.size()) - 1));
     result.reference = qBound(0, object["reference"].toInt(1), qMax(0, int(result.clips.size()) - 1));
     result.mode = qBound(0, object["mode"].toInt(1), 3);

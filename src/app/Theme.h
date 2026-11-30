@@ -3,6 +3,7 @@
 #include <QFontDatabase>
 #include <QPalette>
 #include <QStyleFactory>
+#include <QToolTip>
 namespace fv {
 inline void applyTheme(QApplication &app) {
     app.setStyle(QStyleFactory::create("Fusion"));
@@ -19,6 +20,11 @@ inline void applyTheme(QApplication &app) {
     p.setColor(QPalette::ToolTipBase, QColor("#333c41"));
     p.setColor(QPalette::ToolTipText, QColor("#edf1ef"));
     app.setPalette(p);
+    QToolTip::setPalette(p);
+#ifdef Q_OS_WIN
+    QApplication::setEffectEnabled(Qt::UI_FadeTooltip, false);
+    QApplication::setEffectEnabled(Qt::UI_AnimateTooltip, false);
+#endif
     app.setStyleSheet(QStringLiteral(R"(
 QWidget {font-size:13px;}
 QWidget#root, QWidget#sidebar {background:#1c2126;}
@@ -44,9 +50,9 @@ QPushButton[role="mode"] {padding:4px 8px;color:#a5b1b6;}
 QPushButton[role="mode"]:checked {color:#bef2d4;background:#2a3e36;border:1px solid #3c594a;}
 QPushButton[role="mode"]:hover,QPushButton[role="flat"]:hover {background:#2b343a;}
 QPushButton[role="disclosure"] {text-align:left;padding-left:0;color:#d0d9da;}
-QPushButton:focus,QComboBox:focus,QSpinBox:focus {border-color:#79bda1;}
-QComboBox,QSpinBox {border:1px solid #394248;border-radius:4px;background:#171c21;color:#e1e7e5;padding:4px 6px;min-height:17px;}
-QSpinBox {font-family:"%1";font-size:12px;}
+QPushButton:focus,QComboBox:focus,QAbstractSpinBox:focus {border-color:#79bda1;}
+QComboBox,QAbstractSpinBox {border:1px solid #394248;border-radius:4px;background:#171c21;color:#e1e7e5;padding:4px 6px;min-height:17px;}
+QAbstractSpinBox {font-family:"%1";font-size:12px;}
 QSpinBox[role="counter"] {font-weight:bold;font-size:16px;color:#b6f0ce;background:#222b2a;}
 QListWidget#sources {background:#1c2126;border:0;outline:0;}
 QListWidget#sources::item {border-left:3px solid transparent;}
@@ -57,7 +63,7 @@ QSlider::groove:horizontal {height:3px;background:#435047;}
 QSlider::sub-page:horizontal {background:#8cc8a3;}
 QSlider::handle:horizontal {background:#b2e7c8;width:9px;margin:-4px 0;border-radius:4px;}
 QMenu {background:#252c32;color:#e2e8e6;} QMenu::item:selected {background:#345044;}
-QToolTip {border:1px solid #535e62;padding:4px;}
+QToolTip {color:#edf1ef;background-color:#263138;border:1px solid #62726e;padding:4px 6px;opacity:255;}
 )").arg(QFontDatabase::systemFont(QFontDatabase::FixedFont).family()));
 }
 } // namespace fv

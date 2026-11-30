@@ -4,6 +4,7 @@
 #include <QAudioOutput>
 #include <QFileInfo>
 #include <QLabel>
+#include <QLoggingCategory>
 #include <QMediaPlayer>
 #include <QPushButton>
 #include <QScopedValueRollback>
@@ -13,6 +14,7 @@
 #include <cmath>
 
 namespace fv {
+Q_LOGGING_CATEGORY(audioLog, "frameviewer.audio")
 
 bool ReviewWindow::updateMetadata() {
     bool changed = false;
@@ -78,7 +80,7 @@ bool ReviewWindow::present() {
     for (int i : visible) {
         auto &s = m_sources[i];
         const auto &c = m_scene.clips[i];
-        int frame = sourceFrame(i, m_scene.frame);
+        int frame = displayFrame(i, m_scene.frame);
         CanvasSource entry;
         entry.label = sourceTag(i) + "   " + QFileInfo(c.path).completeBaseName();
         entry.projectIndex = i;
@@ -108,9 +110,8 @@ bool ReviewWindow::present() {
     m_presented = m_scene.frame;
     m_renderDirty = false;
     const int edited = editorIndex();
-    int sf = sourceFrame(edited, m_scene.frame);
     if (m_sources[edited].info.ready)
-        m_srcFrame->setText(sf < 0 ? "当前播放头在素材范围外" : QString("当前素材帧   %1").arg(sf));
+        updateSourceFrameLabel(edited);
     const auto [first, last] = playbackRange();
     m_status->setText(first > last      ? "当前素材没有公共播放区间"
                       : m_direction > 0 ? "正向播放"
@@ -235,6 +236,10 @@ void ReviewWindow::syncAudio(bool force) {
     }
     if (!m_player) {
         m_player = new QMediaPlayer(this);
+        connect(m_player, &QMediaPlayer::errorOccurred, this,
+                [this](QMediaPlayer::Error code, const QString &message) {
+            qCCritical(audioLog) << "Audio playback failed:" << m_player->source().toLocalFile() << code << message;
+        });
         m_audio = new QAudioOutput(this);
         m_player->setAudioOutput(m_audio);
     }
