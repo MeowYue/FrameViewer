@@ -3,12 +3,14 @@
 #include "media/VideoSource.h"
 
 #include <QGuiApplication>
+#include <QLineF>
 #include <QMouseEvent>
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLWidget>
 #include <QPainter>
+#include <QPolygonF>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVector4D>
@@ -22,6 +24,7 @@ extern "C" {
 #include <array>
 #include <cmath>
 #include <functional>
+#include <numbers>
 #include <utility>
 
 namespace fv {
@@ -39,6 +42,8 @@ struct Layer {
 
 struct CanvasScene {
     std::vector<CanvasSource> sources;
+    ViewportTool tool = ViewportTool::Scrub;
+    int selected = -1;
     CompareMode mode = CompareMode::Single;
     double mix = 0.5;
     double zoom = 0.0;
@@ -68,7 +73,10 @@ struct CanvasScene {
             const double offset = double(columns - rowLength) * (cellWidth + 1) * 0.5;
             QRectF cell(offset + double(i % columns) * (cellWidth + 1),
                         double(row) * (cellHeight + 1), cellWidth, cellHeight);
-            result.push_back({i, cell, cell, 1.f});
+            // Unmodified tiles clip inspection zoom to their cell. A placed tile
+            // can extend anywhere on the canvas and overlaps in source order.
+            const QRectF clip = sources[i].transform == ClipTransform{} ? cell : area;
+            result.push_back({i, cell, clip, 1.f});
         }
         return result;
     }
@@ -96,6 +104,30 @@ QRectF imageBounds(const VideoFrame &frame, const QRectF &crop, const QRectF &ce
     return {origin, image};
 }
 
+// Maps the displayed image's unit square (after file rotation and crop) into
+// logical canvas coordinates. GPU rendering, software rendering and hit tests
+// all use this mapping, including the backing-pixel alignment for 1:1 zoom.
+QTransform imageTransform(const QRectF &box, const ClipTransform &placement, QSize viewport) {
+    const QPointF center = box.center() + QPointF(placement.translation.x() * viewport.width(),
+                                                  placement.translation.y() * viewport.height());
+    QTransform transform;
+    transform.translate(center.x(), center.y());
+    transform.rotate(placement.rotation);
+    transform.scale(box.width() * placement.scale, box.height() * placement.scale);
+    transform.translate(-0.5, -0.5);
+    return transform;
+}
+
+QPolygonF layerPolygon(const CanvasScene &scene, const Layer &layer, QSize size, qreal backingScale) {
+    const auto &source = scene.sources[layer.source];
+    if (!source.frame) return {};
+    const auto box = imageBounds(*source.frame, source.crop, layer.cell, scene, backingScale);
+    if (box.isEmpty()) return {};
+    const auto transform = imageTransform(box, source.transform, size);
+    return {transform.map(QPointF(0, 0)), transform.map(QPointF(1, 0)),
+            transform.map(QPointF(1, 1)), transform.map(QPointF(0, 1))};
+}
+
 struct TextureFrame {
     std::weak_ptr<const VideoFrame> uploaded;
     std::array<GLuint, 3> textures{};
@@ -120,13 +152,14 @@ protected:
         cleanupConnection_ = connect(context(), &QOpenGLContext::aboutToBeDestroyed,
                                      this, [this] { releaseResources(); }, Qt::DirectConnection);
         static const char *vertexBody = R"(
-            uniform vec4 destination;
+            uniform vec2 origin;
+            uniform vec4 axes;
             uniform vec4 crop;
             uniform int turns;
             out vec2 uv;
             void main() {
                 vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-                gl_Position = vec4(destination.xy + p * destination.zw, 0.0, 1.0);
+                gl_Position = vec4(origin + p.x * axes.xy + p.y * axes.zw, 0.0, 1.0);
                 vec2 t = p;
                 if (turns == 1) t = vec2(p.y, 1.0 - p.x);
                 if (turns == 2) t = 1.0 - p;
@@ -175,7 +208,8 @@ protected:
         program_->setUniformValue("plane0", 0);
         program_->setUniformValue("plane1", 1);
         program_->setUniformValue("plane2", 2);
-        destination_ = program_->uniformLocation("destination");
+        origin_ = program_->uniformLocation("origin");
+        axes_ = program_->uniformLocation("axes");
         crop_ = program_->uniformLocation("crop");
         turns_ = program_->uniformLocation("turns");
         layoutId_ = program_->uniformLocation("layoutId");
@@ -231,9 +265,12 @@ protected:
             const int y1 = qRound(layer.clip.bottom() * scale);
             glScissor(x0, pixelHeight - y1, x1 - x0, y1 - y0);
             if (layer.opacity < 1.f) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-            program_->setUniformValue(destination_, QVector4D(2 * box.left() / width() - 1,
-                                      1 - 2 * box.top() / height(), 2 * box.width() / width(),
-                                      -2 * box.height() / height()));
+            const auto transform = imageTransform(box, source.transform, size());
+            const double toGlX = 2.0 / width(), toGlY = -2.0 / height();
+            program_->setUniformValue(origin_, QVector2D(transform.dx() * toGlX - 1,
+                                                         transform.dy() * toGlY + 1));
+            program_->setUniformValue(axes_, QVector4D(transform.m11() * toGlX, transform.m12() * toGlY,
+                                                        transform.m21() * toGlX, transform.m22() * toGlY));
             const auto &c = source.crop;
             program_->setUniformValue(crop_, QVector4D(c.x(), c.y(), c.width(), c.height()));
             program_->setUniformValue(turns_, quarterTurns(frame));
@@ -320,7 +357,7 @@ private:
     std::unique_ptr<QOpenGLShaderProgram> program_;
     std::vector<TextureFrame> frames_;
     GLuint vao_ = 0;
-    int destination_, crop_, turns_, layoutId_, coefficients_, yuvScale_, opacity_;
+    int origin_, axes_, crop_, turns_, layoutId_, coefficients_, yuvScale_, opacity_;
     QMetaObject::Connection cleanupConnection_;
 };
 
@@ -365,6 +402,81 @@ private:
     QImage image_;
 };
 
+enum class Drag { None, Scrub, Pan, Wipe, Move, Scale, Rotate, ScaleCorner, RotateHandle };
+
+QRectF wipeGrip(const CanvasScene &scene, QSize size) {
+    if (scene.mode != CompareMode::Wipe || scene.sources.size() < 2) return {};
+    return QRectF(size.width() * scene.mix - 8, size.height() / 2.0 - 14, 16, 28);
+}
+
+QPointF rotationHandle(const QPolygonF &corners) {
+    const QPointF top = (corners[0] + corners[1]) / 2;
+    const QPointF inward = (corners[3] - corners[0]);
+    const double height = std::hypot(inward.x(), inward.y());
+    // Inset the handle so it remains reachable when the image fills the viewport.
+    return top + inward * std::min(0.25, 20.0 / std::max(1.0, height));
+}
+
+struct Pick {
+    int projectIndex = -1;
+    ClipTransform transform;
+    QPointF center;
+    Drag action = Drag::Move;
+    int next = -1;
+};
+
+Pick pickSource(const CanvasScene &scene, QSize size, qreal ratio, QPointF point) {
+    std::vector<Pick> hits;
+    const auto layers = scene.layers(size);
+    for (auto layer = layers.rbegin(); layer != layers.rend(); ++layer) {
+        const auto &source = scene.sources[layer->source];
+        if (source.projectIndex < 0 || layer->opacity <= 0 || !layer->clip.contains(point)) continue;
+        const auto corners = layerPolygon(scene, *layer, size, ratio);
+        if (corners.isEmpty()) continue;
+        Pick hit{source.projectIndex, source.transform, (corners[0] + corners[2]) / 2};
+        if (source.projectIndex == scene.selected) {
+            if (QLineF(point, rotationHandle(corners)).length() <= 8) {
+                hit.action = Drag::RotateHandle;
+                return hit;
+            }
+            for (const QPointF &corner : corners) {
+                if (QLineF(point, corner).length() <= 8) {
+                    hit.action = Drag::ScaleCorner;
+                    return hit;
+                }
+            }
+        }
+        if (corners.containsPoint(point, Qt::OddEvenFill)) hits.push_back(hit);
+    }
+    if (hits.empty()) return {};
+    for (size_t i = 0; i < hits.size(); ++i) {
+        if (hits[i].projectIndex == scene.selected) {
+            // A drag edits the selected layer even beneath another image. A stationary
+            // click cycles the stack so both layers remain accessible in the viewport.
+            if (hits.size() > 1) hits[i].next = hits[(i + 1) % hits.size()].projectIndex;
+            return hits[i];
+        }
+    }
+    return hits.front();
+}
+
+void drawSelection(QPainter &p, const QPolygonF &corners, const QRectF &clip) {
+    if (corners.isEmpty() || clip.isEmpty()) return;
+    p.save();
+    p.setClipRect(clip);
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QColor(19, 31, 27, 210), 3));
+    p.drawPolygon(corners);
+    p.setPen(QPen(QColor(163, 237, 196), 1.25));
+    p.drawPolygon(corners);
+    const auto knob = rotationHandle(corners);
+    p.drawLine((corners[0] + corners[1]) / 2, knob);
+    p.setBrush(QColor(34, 63, 50));
+    p.drawEllipse(knob, 4.5, 4.5);
+    for (const auto &corner : corners) p.drawRect(QRectF(corner - QPointF(3, 3), QSizeF(6, 6)));
+    p.restore();
+}
+
 class CanvasOverlay final : public QWidget {
 public:
     CanvasOverlay(CanvasScene &scene, QWidget *parent) : QWidget(parent), scene_(scene) {
@@ -375,7 +487,8 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *) override {
-        if (scene_.sources.size() < 2 || scene_.mode == CompareMode::Single) return;
+        const bool labels = scene_.sources.size() >= 2 && scene_.mode != CompareMode::Single;
+        if (!labels && scene_.tool != ViewportTool::Transform) return;
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         QFont labelFont = font();
@@ -384,9 +497,16 @@ protected:
         p.setFont(labelFont);
 
         for (const auto &layer : scene_.layers(size())) {
+            const auto &source = scene_.sources[layer.source];
+            if (scene_.tool == ViewportTool::Transform && source.projectIndex == scene_.selected &&
+                source.projectIndex >= 0 && layer.opacity > 0)
+                drawSelection(p, layerPolygon(scene_, layer, size(), devicePixelRatioF()), layer.clip);
+            if (!labels) continue;
             const bool right = scene_.mode == CompareMode::Wipe && layer.source == 1;
             const bool sharedCell = scene_.mode == CompareMode::Overlay;
             QRectF placement = layer.clip;
+            if (scene_.mode == CompareMode::Tiles && source.transform != ClipTransform{})
+                placement = layerPolygon(scene_, layer, size(), devicePixelRatioF()).boundingRect().intersected(layer.clip);
             if (sharedCell) {
                 placement.setWidth(placement.width() / 2);
                 if (layer.source == 1) placement.moveRight(width());
@@ -412,7 +532,7 @@ protected:
             p.drawLine(QPointF(x, 0), QPointF(x, height()));
             p.setPen(QPen(QColor(237, 239, 242, 220), 1));
             p.drawLine(QPointF(x, 0), QPointF(x, height()));
-            const QRectF handle(x - 8, height() / 2.0 - 14, 16, 28);
+            const QRectF handle = wipeGrip(scene_, size());
             p.setBrush(QColor(33, 37, 42, 235));
             p.setPen(QPen(QColor(215, 221, 226, 200), 1));
             p.drawRoundedRect(handle, 6, 6);
@@ -444,9 +564,12 @@ struct VideoCanvas::Impl {
     GpuSurface *gpu = nullptr;
     CanvasOverlay *overlay = nullptr;
     std::vector<RasterFrame> raster;
-    bool draggingWipe = false;
-    Qt::MouseButton panButton = Qt::NoButton;
-    QPointF lastPanPoint;
+    Drag drag = Drag::None;
+    Qt::MouseButton button = Qt::NoButton;
+    QPointF pressed, initialPan;
+    int scrubOffset = 0;
+    Pick picked;
+    ClipTransform lastTransform;
 };
 
 void VideoCanvas::configureGraphics() {
@@ -462,7 +585,7 @@ void VideoCanvas::configureGraphics() {
 
 VideoCanvas::VideoCanvas(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>()) {
     setMouseTracking(true);
-    setFocusPolicy(Qt::NoFocus);
+    setFocusPolicy(Qt::ClickFocus);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setAttribute(Qt::WA_OpaquePaintEvent);
     if (hasGraphicsContext())
@@ -476,28 +599,36 @@ VideoCanvas::~VideoCanvas() {
 }
 
 void VideoCanvas::setSources(std::vector<CanvasSource> sources) {
-    bool labelsChanged = sources.size() != d->scene.sources.size();
-    bool framesChanged = labelsChanged;
+    bool sourcesChanged = sources.size() != d->scene.sources.size();
+    bool overlayChanged = sourcesChanged;
+    bool framesChanged = sourcesChanged;
     for (size_t i = 0; i < sources.size(); ++i) {
         auto &source = sources[i];
         source.crop = source.crop.intersected(unitRect);
         if (source.crop.isEmpty()) source.crop = unitRect;
         if (i >= d->scene.sources.size()) continue;
         const auto &before = d->scene.sources[i];
-        labelsChanged |= source.label != before.label;
-        framesChanged |= source.frame != before.frame || source.crop != before.crop;
+        sourcesChanged |= source.projectIndex != before.projectIndex;
+        overlayChanged |= source.label != before.label || source.crop != before.crop ||
+                          source.transform != before.transform;
+        if (source.frame != before.frame) {
+            framesChanged = true;
+            overlayChanged |= !source.frame || !before.frame || source.frame->width != before.frame->width ||
+                              source.frame->height != before.frame->height ||
+                              source.frame->pixelAspect != before.frame->pixelAspect ||
+                              source.frame->rotation != before.frame->rotation;
+        }
     }
-    if (!labelsChanged && !framesChanged) return;
+    if (!sourcesChanged && !overlayChanged && !framesChanged) return;
+    if (sourcesChanged) cancelGesture();
     d->scene.sources = std::move(sources);
-    repaintSurfaces(labelsChanged);
+    repaintSurfaces(sourcesChanged || overlayChanged);
 }
 
 void VideoCanvas::setMode(CompareMode mode) {
     if (mode == d->scene.mode) return;
     d->scene.mode = mode;
-    d->draggingWipe = false;
-    d->panButton = Qt::NoButton;
-    unsetCursor();
+    cancelGesture();
     repaintSurfaces(true);
 }
 
@@ -506,16 +637,41 @@ void VideoCanvas::setMix(double mix) {
     mix = std::clamp(mix, 0.0, 1.0);
     if (mix == d->scene.mix) return;
     d->scene.mix = mix;
-    repaintSurfaces(d->scene.mode == CompareMode::Wipe);
+    repaintSurfaces(true);
 }
 
 void VideoCanvas::setZoom(double factor) {
     if (!std::isfinite(factor) || factor < 0 || (factor == d->scene.zoom && d->scene.pan.isNull())) return;
     d->scene.zoom = factor;
     d->scene.pan = {};
-    d->panButton = Qt::NoButton;
-    unsetCursor();
-    repaintSurfaces(false);
+    cancelGesture();
+    repaintSurfaces(true);
+}
+
+ViewportTool VideoCanvas::tool() const { return d->scene.tool; }
+
+void VideoCanvas::setTool(ViewportTool tool) {
+    if (tool == d->scene.tool) return;
+    cancelGesture();
+    d->scene.tool = tool;
+    d->overlay->update();
+    updateHoverCursor(mapFromGlobal(QCursor::pos()), Qt::NoModifier);
+}
+
+void VideoCanvas::setSelectedSource(int projectIndex) {
+    if (d->scene.selected == projectIndex) return;
+    d->scene.selected = projectIndex;
+    d->overlay->update();
+}
+
+void VideoCanvas::setSourceTransform(int projectIndex, const ClipTransform &transform) {
+    for (auto &source : d->scene.sources) {
+        if (source.projectIndex == projectIndex && source.transform != transform) {
+            source.transform = transform;
+            repaintSurfaces(true);
+            return;
+        }
+    }
 }
 
 double VideoCanvas::zoom() const { return d->scene.zoom; }
@@ -555,13 +711,11 @@ void VideoCanvas::paintEvent(QPaintEvent *) {
         p.save();
         p.setClipRect(layer.clip);
         p.setOpacity(layer.opacity);
-        p.translate(box.center());
+        p.setTransform(imageTransform(box, source.transform, size()), true);
+        p.translate(0.5, 0.5);
         const int turns = quarterTurns(frame);
         p.rotate(turns * 90);
-        QSizeF unrotated = box.size();
-        if (turns % 2) unrotated.transpose();
-        p.drawImage(QRectF(-unrotated.width() / 2, -unrotated.height() / 2,
-                           unrotated.width(), unrotated.height()), image, crop);
+        p.drawImage(QRectF(-0.5, -0.5, 1, 1), image, crop);
         p.restore();
     }
 }
@@ -586,77 +740,169 @@ void VideoCanvas::updateMixFromMouse(double x) {
     if (mix() != previous) emit mixChanged(mix());
 }
 
+void VideoCanvas::cancelGesture() {
+    d->drag = Drag::None;
+    d->button = Qt::NoButton;
+    d->picked = {};
+    unsetCursor();
+}
+
+bool VideoCanvas::event(QEvent *event) {
+    if (d && (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
+              event->type() == QEvent::Hide))
+        cancelGesture();
+    return QWidget::event(event);
+}
+
+void VideoCanvas::updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifiers) {
+    if (d->scene.sources.empty()) { unsetCursor(); return; }
+    if (zoom() > 0 && modifiers.testFlag(Qt::AltModifier)) { setCursor(Qt::OpenHandCursor); return; }
+    if (wipeGrip(d->scene, size()).contains(point)) { setCursor(Qt::SplitHCursor); return; }
+    if (tool() == ViewportTool::Scrub) { setCursor(Qt::SizeHorCursor); return; }
+    const Pick hit = pickSource(d->scene, size(), devicePixelRatioF(), point);
+    if (hit.projectIndex < 0) { unsetCursor(); return; }
+    if (hit.action == Drag::RotateHandle || modifiers.testFlag(Qt::ControlModifier))
+        setCursor(Qt::CrossCursor);
+    else if (hit.action == Drag::ScaleCorner || modifiers.testFlag(Qt::ShiftModifier))
+        setCursor(Qt::SizeFDiagCursor);
+    else
+        setCursor(Qt::OpenHandCursor);
+}
+
 void VideoCanvas::mousePressEvent(QMouseEvent *event) {
+    if (d->drag != Drag::None) { event->ignore(); return; }
+    const auto point = event->position();
+    const auto mods = event->modifiers();
     const bool pan = event->button() == Qt::MiddleButton ||
-                     (event->button() == Qt::LeftButton && event->modifiers().testFlag(Qt::AltModifier));
+                     (event->button() == Qt::LeftButton && mods.testFlag(Qt::AltModifier));
     if (pan && zoom() > 0) {
-        d->panButton = event->button();
-        d->lastPanPoint = event->position();
+        d->drag = Drag::Pan;
+        d->initialPan = d->scene.pan;
         setCursor(Qt::ClosedHandCursor);
-        event->accept();
+    } else if (event->button() != Qt::LeftButton || d->scene.sources.empty() || pan) {
+        QWidget::mousePressEvent(event);
         return;
-    }
-    if (!pan && event->button() == Qt::LeftButton && mode() == CompareMode::Wipe &&
-        d->scene.sources.size() >= 2 && std::abs(event->position().x() - width() * mix()) < 10) {
-        d->draggingWipe = true;
+    } else if (wipeGrip(d->scene, size()).contains(point)) {
+        d->drag = Drag::Wipe;
         setCursor(Qt::SplitHCursor);
-        event->accept();
+    } else if (tool() == ViewportTool::Scrub) {
+        d->drag = Drag::Scrub;
+        d->scrubOffset = 0;
+        setCursor(Qt::SizeHorCursor);
+    } else {
+        d->picked = pickSource(d->scene, size(), devicePixelRatioF(), point);
+        if (d->picked.projectIndex < 0) { event->accept(); return; }
+        d->lastTransform = d->picked.transform;
+        if (mods.testFlag(Qt::ControlModifier)) d->drag = Drag::Rotate;
+        else if (mods.testFlag(Qt::ShiftModifier)) d->drag = Drag::Scale;
+        else d->drag = d->picked.action;
+        if (d->drag == Drag::Move) setCursor(Qt::ClosedHandCursor);
+        else if (d->drag == Drag::Rotate || d->drag == Drag::RotateHandle) setCursor(Qt::CrossCursor);
+        else setCursor(Qt::SizeFDiagCursor);
+    }
+    d->pressed = point;
+    d->button = event->button();
+    event->accept();
+    if (d->drag == Drag::Scrub) emit scrubStarted();
+    else if (d->picked.projectIndex >= 0) {
+        const int index = d->picked.projectIndex;
+        setSelectedSource(index);
+        emit sourcePicked(index);
+    }
+}
+
+void VideoCanvas::updateGesture(QPointF point) {
+    const QPointF delta = point - d->pressed;
+    if (!delta.isNull()) d->picked.next = -1;
+    switch (d->drag) {
+    case Drag::None: return;
+    case Drag::Scrub: {
+        // Coordinates are device-independent and measured from the original press
+        // so slow movement, skipped mouse events and direction changes agree.
+        constexpr double pixelsPerFrame = 8.0;
+        const int offset = int(delta.x() / pixelsPerFrame);
+        if (offset != d->scrubOffset) {
+            d->scrubOffset = offset;
+            emit scrubOffsetChanged(offset);
+        }
         return;
     }
-    QWidget::mousePressEvent(event);
+    case Drag::Wipe:
+        updateMixFromMouse(point.x());
+        return;
+    case Drag::Pan:
+        d->scene.pan = d->initialPan + delta;
+        repaintSurfaces(true);
+        return;
+    default: break;
+    }
+
+    const auto &pick = d->picked;
+    ClipTransform transform = pick.transform;
+    if (d->drag == Drag::Move) {
+        transform.translation += QPointF(delta.x() / std::max(1, width()), delta.y() / std::max(1, height()));
+    } else if (d->drag == Drag::Scale || d->drag == Drag::ScaleCorner) {
+        double factor;
+        if (d->drag == Drag::Scale) factor = std::exp2(delta.x() / 160.0);
+        else {
+            const double radius = QLineF(pick.center, d->pressed).length();
+            if (radius < 1) return;
+            factor = QLineF(pick.center, point).length() / radius;
+        }
+        transform.scale = std::clamp(pick.transform.scale * factor, ClipTransform::minScale, ClipTransform::maxScale);
+    } else {
+        double degrees = delta.x();
+        if (d->drag == Drag::RotateHandle) {
+            const auto start = d->pressed - pick.center;
+            const auto end = point - pick.center;
+            if (std::hypot(end.x(), end.y()) < 1) return;
+            degrees = (std::atan2(end.y(), end.x()) - std::atan2(start.y(), start.x())) * 180 / std::numbers::pi;
+        }
+        transform.rotation = std::remainder(pick.transform.rotation + degrees, 360.0);
+    }
+    if (transform == d->lastTransform) return;
+    d->lastTransform = transform;
+    const int index = pick.projectIndex;
+    setSourceTransform(index, transform);
+    emit sourceTransformChanged(index, transform);
 }
 
 void VideoCanvas::mouseMoveEvent(QMouseEvent *event) {
-    if (d->panButton != Qt::NoButton) {
-        d->scene.pan += event->position() - d->lastPanPoint;
-        d->lastPanPoint = event->position();
-        repaintSurfaces(false);
+    if (d->drag != Drag::None && event->buttons().testFlag(d->button)) {
+        updateGesture(event->position());
         event->accept();
         return;
     }
-    if (d->draggingWipe) {
-        updateMixFromMouse(event->position().x());
-        event->accept();
-        return;
-    }
-    if (zoom() > 0 && event->modifiers().testFlag(Qt::AltModifier))
-        setCursor(Qt::OpenHandCursor);
-    else if (mode() == CompareMode::Wipe && d->scene.sources.size() >= 2 &&
-             std::abs(event->position().x() - width() * mix()) < 9)
-        setCursor(Qt::SplitHCursor);
-    else
-        unsetCursor();
+    if (d->drag != Drag::None) cancelGesture();
+    updateHoverCursor(event->position(), event->modifiers());
     QWidget::mouseMoveEvent(event);
 }
 
 void VideoCanvas::mouseReleaseEvent(QMouseEvent *event) {
-    if (d->panButton != Qt::NoButton && event->button() == d->panButton) {
-        d->scene.pan += event->position() - d->lastPanPoint;
-        d->panButton = Qt::NoButton;
-        unsetCursor();
-        repaintSurfaces(false);
-        event->accept();
+    if (d->drag == Drag::None || event->button() != d->button) {
+        QWidget::mouseReleaseEvent(event);
         return;
     }
-    if (d->draggingWipe && event->button() == Qt::LeftButton) {
-        d->draggingWipe = false;
-        updateMixFromMouse(event->position().x());
-        event->accept();
-        return;
+    updateGesture(event->position());
+    const int next = d->drag == Drag::Move ? d->picked.next : -1;
+    cancelGesture();
+    if (next >= 0) {
+        setSelectedSource(next);
+        emit sourcePicked(next);
     }
-    QWidget::mouseReleaseEvent(event);
+    updateHoverCursor(event->position(), event->modifiers());
+    event->accept();
 }
 
 void VideoCanvas::mouseDoubleClickEvent(QMouseEvent *event) {
-    if (event->button() == Qt::LeftButton) {
-        const bool changed = zoom() != 0.0;
-        d->draggingWipe = false;
+    if (event->button() == Qt::LeftButton && zoom() != 0) {
+        cancelGesture();
         setZoom(0);
-        if (changed) emit zoomChanged(0);
+        emit zoomChanged(0);
         event->accept();
         return;
     }
-    QWidget::mouseDoubleClickEvent(event);
+    mousePressEvent(event);
 }
 
 } // namespace fv

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ClipTransform.h"
+
 #include <QMargins>
 #include <QString>
 #include <QVector>
@@ -13,6 +15,7 @@ struct ClipSettings {
     int offset = 0; // Project frame at which the source in-point appears.
     QMargins crop;
     double phaseSeconds = 0; // Source time between the in-point and the first project tick.
+    ClipTransform transform;
 };
 
 struct Scene {

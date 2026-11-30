@@ -81,6 +81,8 @@ bool ReviewWindow::present() {
         int frame = sourceFrame(i, m_scene.frame);
         CanvasSource entry;
         entry.label = sourceTag(i) + "   " + QFileInfo(c.path).completeBaseName();
+        entry.projectIndex = i;
+        entry.transform = c.transform;
         if (frame >= 0 && s.info.error.isEmpty()) {
             if (!m_direction)
                 entry.label += QString("   ·   帧 %1").arg(frame);
@@ -105,8 +107,9 @@ bool ReviewWindow::present() {
     m_canvas->setSources(std::move(frames));
     m_presented = m_scene.frame;
     m_renderDirty = false;
-    int sf = sourceFrame(m_scene.primary, m_scene.frame);
-    if (m_sources[m_scene.primary].info.ready)
+    const int edited = editorIndex();
+    int sf = sourceFrame(edited, m_scene.frame);
+    if (m_sources[edited].info.ready)
         m_srcFrame->setText(sf < 0 ? "当前播放头在素材范围外" : QString("当前素材帧   %1").arg(sf));
     const auto [first, last] = playbackRange();
     m_status->setText(first > last      ? "当前素材没有公共播放区间"

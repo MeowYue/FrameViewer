@@ -26,6 +26,16 @@ QIcon icon(Glyph kind, QColor color, int size) {
             p.drawPolyline(pointsList);
     };
     switch (kind) {
+    case Glyph::Scrub:
+        line(3, 12, 21, 12);
+        poly({{7, 8}, {3, 12}, {7, 16}}, false);
+        poly({{17, 8}, {21, 12}, {17, 16}}, false);
+        line(12, 4, 12, 8);
+        line(12, 16, 12, 20);
+        break;
+    case Glyph::Select:
+        poly({{5, 3}, {19, 13}, {13, 14}, {16, 20}, {13, 21}, {10, 15}, {6, 19}, {5, 3}}, false);
+        break;
     case Glyph::Brand:
         p.setPen(QPen(color, 2.4, Qt::SolidLine, Qt::SquareCap));
         poly({{3, 17}, {3, 5}, {17, 5}}, false);

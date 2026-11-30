@@ -119,6 +119,7 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_canvas->setSources({});
     m_sources.clear();
     m_scene = std::move(scene);
+    m_editReference = false;
     m_path = QFileInfo(path).absoluteFilePath();
     m_dirty = false;
     m_followRate = false;
@@ -182,6 +183,7 @@ void ReviewWindow::newProject() {
     m_canvas->setSources({});
     m_sources.clear();
     m_scene = {};
+    m_editReference = false;
     m_path.clear();
     m_dirty = false;
     m_followRate = true;
@@ -226,8 +228,17 @@ void ReviewWindow::updateTitle() {
     setWindowModified(m_dirty);
 }
 void ReviewWindow::select(int index) {
-    if (index < 0 || size_t(index) >= m_sources.size() || m_scene.primary == index)
+    if (!source(index) || editorIndex() == index)
         return;
+    // Editing either member of a wipe or overlay keeps the two comparison roles in place.
+    if (m_canvas->tool() == ViewportTool::Transform && m_scene.mode >= int(CompareMode::Wipe) &&
+        (index == m_scene.primary || index == m_scene.reference)) {
+        m_editReference = index == m_scene.reference && index != m_scene.primary;
+        updateEditor();
+        updateRange();
+        return;
+    }
+    m_editReference = false;
     if (m_scene.reference == index)
         m_scene.reference = m_scene.primary;
     m_scene.primary = index;
@@ -237,15 +248,45 @@ void ReviewWindow::select(int index) {
     invalidate();
     syncAudio(true);
 }
+void ReviewWindow::setTool(ViewportTool tool) {
+    if (m_canvas->tool() == tool)
+        return;
+    m_canvas->setTool(tool);
+    m_transformTool->setChecked(tool == ViewportTool::Transform);
+    m_scrubTool->setChecked(tool == ViewportTool::Scrub);
+    m_editReference = false;
+    updateEditor();
+    updateRange();
+}
+void ReviewWindow::applyTransform(int index, const ClipTransform &transform) {
+    if (!source(index) || m_scene.clips[index].transform == transform)
+        return;
+    m_scene.clips[index].transform = transform;
+    m_canvas->setSourceTransform(index, transform);
+    if (index == editorIndex())
+        updateTransformInfo();
+    markDirty();
+}
+void ReviewWindow::updateTransformInfo() {
+    const auto &t = m_scene.clips[editorIndex()].transform;
+    m_transformInfo->setText(QString("%1%   ·   %2°")
+                                 .arg(t.scale * 100., 0, 'f', 1)
+                                 .arg(t.rotation, 0, 'f', 1));
+    m_resetTransform->setEnabled(t != ClipTransform{});
+}
 void ReviewWindow::removeSelected() {
-    const int index = m_scene.primary;
+    const int index = editorIndex();
     if (!source(index))
         return;
     setPlayback(0);
     stopAudio();
     m_sources.erase(m_sources.begin() + index);
     m_scene.clips.removeAt(index);
-    m_scene.primary = qMin(index, qMax(0, int(m_sources.size()) - 1));
+    if (index < m_scene.primary)
+        --m_scene.primary;
+    else if (index == m_scene.primary)
+        m_scene.primary = qMin(index, qMax(0, int(m_sources.size()) - 1));
+    m_editReference = false;
     m_scene.reference = qMax(0, m_scene.reference - (m_scene.reference >= index));
     if (m_scene.reference == m_scene.primary && m_sources.size() > 1)
         m_scene.reference = m_scene.primary ? 0 : 1;
@@ -261,16 +302,17 @@ void ReviewWindow::removeSelected() {
     invalidate();
 }
 void ReviewWindow::relink() {
-    if (!source(m_scene.primary))
+    const int index = editorIndex();
+    if (!source(index))
         return;
     auto path = QFileDialog::getOpenFileName(
         this, "重新定位素材", QFileInfo(m_scene.clips[m_scene.primary].path).absolutePath(), videoFilter);
     if (path.isEmpty())
         return;
     setPlayback(0);
-    auto &clip = m_scene.clips[m_scene.primary];
+    auto &clip = m_scene.clips[index];
     clip.path = QFileInfo(path).absoluteFilePath();
-    m_sources[m_scene.primary] = {std::make_unique<VideoSource>(clip.path, m_budget / m_sources.size()), {}};
+    m_sources[index] = {std::make_unique<VideoSource>(clip.path, m_budget / m_sources.size()), {}};
     markDirty();
     rebuildList();
     updateEditor();
@@ -318,7 +360,7 @@ void ReviewWindow::rebuildList() {
         m_list->setItemWidget(item, w);
     }
     m_list->setFixedHeight(qBound(45, int(m_sources.size()) * 45 + 3, 181));
-    m_list->setCurrentRow(m_scene.primary);
+    m_list->setCurrentRow(editorIndex());
     m_stack->setCurrentIndex(m_sources.empty() ? 0 : 1);
 }
 int ReviewWindow::outPoint(int index) const {
@@ -366,7 +408,7 @@ void ReviewWindow::updateRange(bool clamp) {
         m_scene.frame = qBound(m_first, m_scene.frame, m_last);
     const auto [playFirst, playLast] = playbackRange();
     m_timeline->setPlaybackRange(m_scene.overlapOnly, playFirst, playLast);
-    m_timeline->setExtent(m_first, m_last, lanes, m_scene.primary);
+    m_timeline->setExtent(m_first, m_last, lanes, editorIndex());
     m_timeline->setFrame(m_scene.frame);
     QScopedValueRollback guard(m_updating, true);
     m_frame->setRange(std::min(m_first, m_scene.frame), std::max(m_last, m_scene.frame));
@@ -424,6 +466,10 @@ void ReviewWindow::setBudget(qint64 bytes) {
 void ReviewWindow::setMode(CompareMode mode) {
     if (int(mode) == m_scene.mode)
         return;
+    if (m_editReference && mode < CompareMode::Wipe) {
+        std::swap(m_scene.primary, m_scene.reference);
+        m_editReference = false;
+    }
     m_scene.mode = int(mode);
     markDirty();
     updateRange();
@@ -432,7 +478,7 @@ void ReviewWindow::setMode(CompareMode mode) {
 }
 void ReviewWindow::updateEditor() {
     QScopedValueRollback guard(m_updating, true);
-    const int index = m_scene.primary;
+    const int index = editorIndex();
     m_list->setCurrentRow(index);
     bool exists = source(index) != nullptr;
     m_remove->setEnabled(exists);
@@ -440,12 +486,14 @@ void ReviewWindow::updateEditor() {
     m_modes[m_scene.mode]->setChecked(true);
     m_canvas->setMode(CompareMode(m_scene.mode));
     m_canvas->setMix(m_scene.mix);
+    m_canvas->setSelectedSource(exists ? index : -1);
+    m_transformPanel->setVisible(m_canvas->tool() == ViewportTool::Transform);
     bool pair = m_scene.mode >= 2 && m_sources.size() >= 2;
     m_pairPanel->setVisible(pair);
     m_reference->clear();
     if (pair)
         for (int i = 0; i < int(m_sources.size()); i++)
-            if (i != index) {
+            if (i != m_scene.primary) {
                 m_reference->addItem(sourceTag(i) + "   " + QFileInfo(m_scene.clips[i].path).fileName(), i);
                 if (m_scene.reference == i)
                     m_reference->setCurrentIndex(m_reference->count() - 1);
@@ -455,8 +503,9 @@ void ReviewWindow::updateEditor() {
     m_loop->setChecked(m_scene.loop);
     m_sound->setChecked(m_scene.sound);
     m_sound->setIcon(icon(m_scene.sound ? Glyph::Sound : Glyph::Mute));
-    m_sound->setToolTip(exists && m_sources[index].info.hasAudio ? "播放主素材音频" : "当前素材没有音轨");
-    m_sound->setEnabled(exists && m_sources[index].info.hasAudio);
+    bool hasAudio = exists && m_sources[m_scene.primary].info.hasAudio;
+    m_sound->setToolTip(hasAudio ? "播放主素材音频" : "主素材没有音轨");
+    m_sound->setEnabled(hasAudio);
     m_loop->setEnabled(exists);
     m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play, QColor("#16291e")));
     int rateIndex = -1;
@@ -474,6 +523,7 @@ void ReviewWindow::updateEditor() {
     m_overlapAction->setChecked(m_scene.overlapOnly);
     if (!exists)
         return;
+    updateTransformInfo();
     const auto &s = m_sources[index];
     const auto &c = m_scene.clips[index];
     m_sizing->setVisible(s.info.ready);
@@ -503,7 +553,7 @@ void ReviewWindow::updateEditor() {
     }
 }
 void ReviewWindow::editClip(int field) {
-    int i = m_scene.primary;
+    int i = editorIndex();
     if (!source(i) || !m_sources[i].info.ready)
         return;
     setPlayback(0);
@@ -524,7 +574,7 @@ void ReviewWindow::editClip(int field) {
     invalidate();
 }
 void ReviewWindow::trimAtPlayhead(bool inPoint) {
-    const int index = m_scene.primary;
+    const int index = editorIndex();
     if (!source(index))
         return;
     const int ordinal = sourceFrame(index, m_scene.frame);
@@ -550,7 +600,7 @@ void ReviewWindow::trimAtPlayhead(bool inPoint) {
     invalidate();
 }
 void ReviewWindow::applyAnchor() {
-    int i = m_scene.primary;
+    int i = editorIndex();
     if (!source(i) || !m_sources[i].info.ready)
         return;
     setPlayback(0);

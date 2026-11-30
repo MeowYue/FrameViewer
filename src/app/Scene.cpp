@@ -28,7 +28,11 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
             {"out", clip.out},
             {"offset", clip.offset},
             {"phaseSeconds", clip.phaseSeconds},
-            {"crop", QJsonArray{clip.crop.left(), clip.crop.top(), clip.crop.right(), clip.crop.bottom()}}});
+            {"crop", QJsonArray{clip.crop.left(), clip.crop.top(), clip.crop.right(), clip.crop.bottom()}},
+            {"transform", QJsonObject{{"x", clip.transform.translation.x()},
+                                      {"y", clip.transform.translation.y()},
+                                      {"rotation", clip.transform.rotation},
+                                      {"scale", clip.transform.scale}}}});
     }
     const QJsonObject object{{"format", "FrameViewer"},
                              {"version", 1},
@@ -84,6 +88,12 @@ bool loadScene(const QString &path, Scene &scene, QString &error) {
         if (crop.size() == 4)
             c.crop = QMargins(qMax(0, crop[0].toInt()), qMax(0, crop[1].toInt()), qMax(0, crop[2].toInt()),
                               qMax(0, crop[3].toInt()));
+        const auto transform = item["transform"].toObject();
+        c.transform.translation = {qBound(-10000.0, transform["x"].toDouble(), 10000.0),
+                                   qBound(-10000.0, transform["y"].toDouble(), 10000.0)};
+        c.transform.rotation = std::fmod(transform["rotation"].toDouble(), 360.0);
+        c.transform.scale = qBound(ClipTransform::minScale, transform["scale"].toDouble(1.0),
+                                   ClipTransform::maxScale);
         result.clips.push_back(c);
     }
     result.fps = object["fps"].toDouble(24);

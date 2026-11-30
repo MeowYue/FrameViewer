@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/ClipTransform.h"
+
 #include <QRectF>
 #include <QString>
 #include <QWidget>
@@ -12,12 +14,15 @@ namespace fv {
 struct VideoFrame;
 
 enum class CompareMode { Single, Tiles, Wipe, Overlay };
+enum class ViewportTool { Scrub, Transform };
 
 struct CanvasSource {
     QString label;
     std::shared_ptr<const VideoFrame> frame;
     // Normalized top-left coordinates in the original, unrotated image.
     QRectF crop{0.0, 0.0, 1.0, 1.0};
+    ClipTransform transform;
+    int projectIndex = -1;
 };
 
 class VideoCanvas final : public QWidget {
@@ -29,6 +34,10 @@ public:
     ~VideoCanvas() override;
 
     void setSources(std::vector<CanvasSource> sources);
+    void setTool(ViewportTool tool);
+    ViewportTool tool() const;
+    void setSelectedSource(int projectIndex);
+    void setSourceTransform(int projectIndex, const ClipTransform &transform);
     void setMode(CompareMode mode);
     void setMix(double mix);
     // Zero fits the cell. Positive values are backing pixels per source pixel.
@@ -38,10 +47,15 @@ public:
     double mix() const;
 
 signals:
+    void scrubStarted();
+    void scrubOffsetChanged(int framesFromPress);
+    void sourcePicked(int projectIndex);
+    void sourceTransformChanged(int projectIndex, const ClipTransform &transform);
     void mixChanged(double mix);
     void zoomChanged(double factor);
 
 protected:
+    bool event(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void showEvent(QShowEvent *event) override;
@@ -53,6 +67,9 @@ protected:
 private:
     struct Impl;
     std::unique_ptr<Impl> d;
+    void cancelGesture();
+    void updateGesture(QPointF point);
+    void updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifiers);
     void updateMixFromMouse(double x);
     void repaintSurfaces(bool geometryChanged);
     void switchToSoftware();

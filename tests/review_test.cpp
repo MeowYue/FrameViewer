@@ -261,6 +261,164 @@ void canvasMouse(VideoCanvas &canvas, QEvent::Type type, QPointF position, Qt::M
     QApplication::sendEvent(&canvas, &event);
 }
 
+void leftDrag(VideoCanvas &canvas, QPointF from, QPointF to, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+    canvasMouse(canvas, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton, modifiers);
+    canvasMouse(canvas, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton, modifiers);
+    canvasMouse(canvas, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, modifiers);
+}
+
+void checkViewportScrub(ReviewWindow &window) {
+    auto *canvas = control<VideoCanvas>(window, "videoCanvas");
+    auto *offset = control<QSpinBox>(window, "clipOffset");
+    const int oldOffset = offset->value();
+    const int originalLast = window.lastFrame();
+    const QPointF start = canvas->rect().center();
+    for (const int extension : {0, 20000}) {
+        offset->setValue(oldOffset + extension);
+        require(window.lastFrame() >= originalLast + extension - 1, "Fixture failed to extend the timeline");
+        window.seek(22);
+        canvasMouse(*canvas, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+        const std::pair<int, int> steps[] = {{7,22}, {8,23}, {41,27}, {-7,22}, {-17,20}, {0,22}};
+        for (const auto &[dx, expected] : steps) {
+            canvasMouse(*canvas, QEvent::MouseMove, start + QPointF(dx, 27), Qt::NoButton, Qt::LeftButton);
+            require(window.currentFrame() == expected,
+                    QString("Scrub at %1 DIP on %2-frame timeline reached %3, expected %4")
+                        .arg(dx).arg(window.lastFrame() + 1).arg(window.currentFrame()).arg(expected));
+        }
+        canvasMouse(*canvas, QEvent::MouseButtonRelease, start, Qt::LeftButton, Qt::NoButton);
+    }
+    offset->setValue(oldOffset);
+    window.seek(0);
+    canvasMouse(*canvas, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    canvasMouse(*canvas, QEvent::MouseMove, start - QPointF(40, 0), Qt::NoButton, Qt::LeftButton);
+    require(window.currentFrame() == 0, "Scrubbing escaped the start of the timeline");
+    canvasMouse(*canvas, QEvent::MouseButtonRelease, start + QPointF(16, 0), Qt::LeftButton, Qt::NoButton);
+    require(window.currentFrame() == 2, "Scrub failed to recover from the lower bound at the final cursor position");
+}
+
+void checkViewportTransform(ReviewWindow &window) {
+    window.raise();
+    window.activateWindow();
+    QApplication::setActiveWindow(&window);
+    auto *list = control<QListWidget>(window, "sources");
+    auto *canvas = control<VideoCanvas>(window, "videoCanvas");
+    list->setFocus();
+    QTest::keyClick(window.windowHandle(), Qt::Key_V);
+    require(control<QPushButton>(window, "transformTool")->isChecked(), "V did not activate the transform tool");
+    selectMode(window, CompareMode::Tiles, "并排");
+    const int frame = window.currentFrame();
+    waitFor([&] { return window.presentedFrame() == frame; }, "showing four tiles for viewport selection");
+    const QPointF tileCenter(canvas->width() * .75, canvas->height() * .75);
+    const QPointF delta(-24, 12), moved = tileCenter + delta;
+    leftDrag(*canvas, tileCenter, moved);
+    require(window.scene().primary == 3 && list->currentRow() == 3, "Tile selection missed bottom right clip");
+    leftDrag(*canvas, moved, moved - QPointF(160, 0), Qt::ShiftModifier);
+    leftDrag(*canvas, moved, moved + QPointF(31, 0), Qt::ControlModifier);
+    const auto &transform = window.scene().clips[3].transform;
+    require(std::abs(transform.translation.x() * canvas->width() - delta.x()) < 1e-6 &&
+            std::abs(transform.translation.y() * canvas->height() - delta.y()) < 1e-6 &&
+            std::abs(transform.scale - .5) < 1e-6 && std::abs(transform.rotation - 31) < 1e-6,
+            QString("Independent drag, scale or rotation failed: x=%1 y=%2 scale=%3 angle=%4")
+                .arg(transform.translation.x()).arg(transform.translation.y()).arg(transform.scale).arg(transform.rotation));
+    require(window.currentFrame() == frame, "Transform gestures scrubbed the timeline");
+    for (int i = 0; i < 3; ++i) {
+        const auto &other = window.scene().clips[i].transform;
+        require(other.translation.isNull() && other.scale == 1 && other.rotation == 0,
+                "Transforming the selected clip modified another clip");
+    }
+    list->setCurrentRow(1);
+    selectMode(window, CompareMode::Wipe, "擦除");
+    waitFor([&] { return window.presentedFrame() == frame; }, "showing both wipe sources for selection");
+    const auto primary = window.scene().primary, reference = window.scene().reference;
+    const QPointF right(canvas->width() * .7, canvas->height() * .5);
+    leftDrag(*canvas, right, right);
+    require(list->currentRow() == reference && window.scene().primary == primary && window.scene().reference == reference,
+            "Picking the right-hand wipe layer changed the compared pair");
+    const int leftCrop = window.scene().clips[reference].crop.left();
+    auto *crop = control<QSpinBox>(window, "crop0");
+    crop->setValue(leftCrop + 1);
+    require(window.scene().clips[reference].crop.left() == leftCrop + 1,
+            "Inspector crop did not edit the selected wipe layer");
+    crop->setValue(leftCrop);
+    list->setFocus();
+    QTest::keyClick(window.windowHandle(), Qt::Key_A);
+    require(control<QPushButton>(window, "scrubTool")->isChecked(), "A did not restore the scrub tool");
+    leftDrag(*canvas, right, right + QPointF(8, 0));
+    require(window.currentFrame() == frame + 1, "Scrub in wipe mode could not advance a frame away from the divider");
+    window.seek(frame);
+    list->setCurrentRow(1);
+}
+
+void checkTransformedPixels() {
+    // Four horizontal color bands. Cropping to the middle half leaves red
+    // above blue; a clockwise quarter turn should show blue left of red.
+    auto makeSource = [](std::array<Qt::GlobalColor, 4> bands, int index) {
+        auto image = std::make_shared<QImage>(32, 32, QImage::Format_RGBA8888);
+        for (int y = 0; y < image->height(); ++y)
+            for (int x = 0; x < image->width(); ++x) image->setPixelColor(x, y, bands[y / 8]);
+        auto frame = std::make_shared<VideoFrame>();
+        frame->width = image->width();
+        frame->height = image->height();
+        frame->data[0] = image->constBits();
+        frame->stride[0] = int(image->bytesPerLine());
+        frame->storage = image;
+        CanvasSource source;
+        source.frame = frame;
+        source.projectIndex = index;
+        return source;
+    };
+    auto background = makeSource({Qt::green, Qt::green, Qt::green, Qt::green}, 0);
+    auto foreground = makeSource({Qt::yellow, Qt::red, Qt::blue, Qt::cyan}, 1);
+    foreground.crop = {0., .25, 1., .5};
+    VideoCanvas canvas;
+    canvas.resize(400, 300);
+    canvas.setMode(CompareMode::Tiles);
+    canvas.setSources({background, foreground});
+    canvas.show();
+    QApplication::processEvents();
+    // Update placement while keeping the same decoded frame and the same
+    // crop. This also checks the paused-frame invalidation path.
+    foreground.transform.translation = {-.5, 0.};
+    foreground.transform.rotation = 90;
+    foreground.transform.scale = .5;
+    canvas.setSources({background, foreground});
+    auto *gpu = canvas.findChild<QOpenGLWidget *>();
+    const QImage output = gpu ? gpu->grabFramebuffer() : canvas.grab().toImage();
+    require(!output.isNull(), "Cannot capture transformed tiles");
+    auto checkColor = [&](int x, int y, Qt::GlobalColor expected) {
+        const auto actual = output.pixelColor(x * output.width() / canvas.width(), y * output.height() / canvas.height());
+        require(actual.rgb() == QColor(expected).rgb(),
+                QString("Transformed pixel at %1,%2 was %3, expected %4")
+                    .arg(x).arg(y).arg(actual.name(), QColor(expected).name()));
+    };
+    checkColor(90, 150, Qt::blue);
+    checkColor(110, 150, Qt::red);
+    checkColor(138, 150, Qt::green);
+    checkColor(100, 210, Qt::green);
+
+    // In Single the uncropped square fits at (50,0) to (350,300).
+    foreground.crop = {0, 0, 1, 1};
+    foreground.transform = {};
+    canvas.setMode(CompareMode::Single);
+    canvas.setSources({foreground});
+    canvas.setTool(ViewportTool::Transform);
+    canvas.setSelectedSource(1);
+    ClipTransform edited;
+    QObject::connect(&canvas, &VideoCanvas::sourceTransformChanged, &canvas,
+                     [&](int index, const ClipTransform &value) {
+        require(index == 1, "A transform handle targeted a different source");
+        edited = value;
+        canvas.setSourceTransform(index, value);
+    });
+    leftDrag(canvas, {51, 1}, {125.5, 75.5});
+    require(std::abs(edited.scale - .5) < .005 && edited.translation.isNull() && edited.rotation == 0,
+            "Dragging a corner halfway to the center should halve the size without shifting the image");
+    // On the half-size square the top rotation handle is 20 px below the top edge.
+    leftDrag(canvas, {200, 95}, {255, 150});
+    require(std::abs(edited.rotation - 90) < .01 && std::abs(edited.scale - .5) < .005,
+            "Dragging the rotation handle clockwise did not turn the image around its center");
+}
+
 void inspectZoom(ReviewWindow &window, Monitor &monitor) {
     auto *canvas = control<VideoCanvas>(window, "videoCanvas");
     const std::vector<int> ordinals{28,50,20,20};
@@ -404,6 +562,7 @@ void review(ReviewWindow &window, const QString &root) {
     Monitor monitor(window);
     selectMode(window, CompareMode::Tiles, "并排");
     setProjectRate(window, 24);
+    checkViewportScrub(window);
     require(window.source(0)->info().frameCount == 124 && window.source(1)->info().frameCount == 311,
             "Unexpected 24/60 fps sample frame counts");
     verifyTiles(window, monitor, 17, {17, 42});
@@ -447,6 +606,7 @@ void review(ReviewWindow &window, const QString &root) {
     control<QPushButton>(window, "alignFrame")->click();
     verifyTiles(window, monitor, 40, {49,1,40,40});
     require(selectedSourceOrdinal(window) == 1, "60 fps source anchor missed frame 1 on a 24 fps timeline");
+    checkViewportTransform(window);
     selectMode(window, CompareMode::Single, "单画面");
     selectMode(window, CompareMode::Wipe, "擦除");
     selectMode(window, CompareMode::Overlay, "叠化");
@@ -469,6 +629,12 @@ void review(ReviewWindow &window, const QString &root) {
             std::abs(restored.mix - .37) < 1e-8, "Project round-trip lost review settings");
     require(restored.primary == 1 && selectedSourceOrdinal(reopened) == 1,
             "Project reopen lost the sub-frame alignment of the 60 fps source");
+    require(restored.clips[3].transform == saved.clips[3].transform,
+            "Project round-trip changed the translated, scaled and rotated tile");
+    Scene legacy;
+    require(loadScene(media.filePath("compare.frameview"), legacy, error), error);
+    require(legacy.clips.size() == 2 && legacy.clips[0].transform == ClipTransform{} &&
+            legacy.clips[1].transform == ClipTransform{}, "Legacy project must preserve default layout");
     const auto screenshot = qEnvironmentVariable("FRAMEVIEWER_TEST_SCREENSHOT");
     if (!screenshot.isEmpty()) {
         selectMode(reopened, CompareMode::Tiles, "并排");
@@ -476,6 +642,13 @@ void review(ReviewWindow &window, const QString &root) {
         capture.seek(52);
         require(reopened.grab().save(screenshot), "Could not write requested screenshot");
     }
+    selectMode(reopened, CompareMode::Tiles, "并排");
+    control<QPushButton>(reopened, "transformTool")->click();
+    control<QListWidget>(reopened, "sources")->setCurrentRow(3);
+    control<QPushButton>(reopened, "resetTransform")->click();
+    require(reopened.scene().clips[3].transform == ClipTransform{} &&
+            reopened.scene().clips[0].crop == saved.clips[0].crop, "Inspector reset did not restore the default tile");
+    control<QPushButton>(reopened, "scrubTool")->click();
     checkIntervalsAndShortcuts(reopened);
     checkInvalidInput(reopened, temp);
 }
@@ -496,6 +669,7 @@ int main(int argc, char **argv) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
         ReviewWindow window;
+        checkTransformedPixels();
         review(window, args.at(1));
         std::puts("FrameViewer review integration checks passed.");
         return 0;

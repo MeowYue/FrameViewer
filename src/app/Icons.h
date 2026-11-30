@@ -27,7 +27,9 @@ enum class Glyph {
     Remove,
     Fit,
     Link,
-    Expand
+    Expand,
+    Scrub,
+    Select
 };
 QIcon icon(Glyph kind, QColor color = QColor("#c6ced0"), int size = 20);
 QIcon brandIcon();

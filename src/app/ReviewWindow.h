@@ -53,6 +53,8 @@ class ReviewWindow final : public QMainWindow {
     std::vector<Source> m_sources;
     QString m_path;
     bool m_dirty = false, m_followRate = true, m_updating = false, m_renderDirty = true;
+    bool m_editReference = false;
+    int m_scrubStartFrame = 0;
     int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
     qint64 m_budget = 2ll << 30;
     double m_next = 0;
@@ -71,6 +73,9 @@ class ReviewWindow final : public QMainWindow {
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
     QPushButton *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
+    QPushButton *m_scrubTool{}, *m_transformTool{}, *m_resetTransform{};
+    QWidget *m_transformPanel{};
+    QLabel *m_transformInfo{};
     QSlider *m_mix{};
     QMenu *m_fileMenu{};
     QAction *m_overlapAction{};
@@ -87,6 +92,10 @@ class ReviewWindow final : public QMainWindow {
     bool allowReplace();
     void newProject();
     void select(int index);
+    int editorIndex() const { return m_editReference ? m_scene.reference : m_scene.primary; }
+    void setTool(ViewportTool tool);
+    void updateTransformInfo();
+    void applyTransform(int index, const ClipTransform &transform);
     void removeSelected();
     void relink();
     void markDirty();

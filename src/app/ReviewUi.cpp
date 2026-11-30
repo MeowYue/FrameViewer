@@ -126,7 +126,19 @@ void ReviewWindow::buildUi() {
     bodyRow->addWidget(desk, 1);
     auto *monitor = new QWidget;
     auto *mh = hbox(monitor, 14, 8, 3);
-    mh->addWidget(label("监看", "heading"));
+    auto *tools = new QButtonGroup(this);
+    m_scrubTool = button("逐帧", Glyph::Scrub, "逐帧工具 (A) · 在画面上左右拖动，每 8 像素步进一帧", "mode");
+    m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · 点选素材，拖动平移，拖角点缩放，拖圆点旋转", "mode");
+    m_scrubTool->setObjectName("scrubTool");
+    m_transformTool->setObjectName("transformTool");
+    for (auto *b : {m_scrubTool, m_transformTool}) {
+        b->setCheckable(true);
+        tools->addButton(b);
+        mh->addWidget(b);
+    }
+    m_scrubTool->setChecked(true);
+    connect(m_scrubTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Scrub); });
+    connect(m_transformTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Transform); });
     mh->addStretch();
     auto *zoom = new QComboBox;
     zoom->setObjectName("zoom");
@@ -187,6 +199,20 @@ void ReviewWindow::buildUi() {
             [this, zoom](int i) { m_canvas->setZoom(zoom->itemData(i).toDouble()); });
     connect(m_canvas, &VideoCanvas::zoomChanged, zoom,
             [zoom](double v) { zoom->setCurrentIndex(zoom->findData(v)); });
+    connect(m_canvas, &VideoCanvas::scrubStarted, this, [this] {
+        setPlayback(0);
+        m_scrubStartFrame = m_scene.frame;
+    });
+    connect(m_canvas, &VideoCanvas::scrubOffsetChanged, this, [this](int offset) {
+        int next = int(qBound(qint64(m_first), qint64(m_scrubStartFrame) + offset, qint64(m_last)));
+        if (next != m_scene.frame)
+            seek(next);
+    });
+    connect(m_canvas, &VideoCanvas::sourcePicked, this, [this](int index) {
+        setPlayback(0);
+        select(index);
+    });
+    connect(m_canvas, &VideoCanvas::sourceTransformChanged, this, &ReviewWindow::applyTransform);
     connect(m_canvas, &VideoCanvas::mixChanged, this, [this](double v) {
         m_scene.mix = v;
         bool prior = m_mix->blockSignals(true);
@@ -218,6 +244,8 @@ void ReviewWindow::buildUi() {
         m_scene.reference = m_reference->itemData(i).toInt();
         markDirty();
         updateRange();
+        if (m_editReference)
+            updateEditor();
         invalidate();
     });
     connect(m_mix, &QSlider::valueChanged, this, [this](int v) {
@@ -397,7 +425,17 @@ void ReviewWindow::buildUi() {
                 editClip(i);
         });
     line(fields);
-    auto *crop = new QPushButton("▸  画面裁剪");
+    m_transformPanel = new QWidget;
+    auto *transformRow = hbox(m_transformPanel, 0, 0, 6);
+    m_transformInfo = label("", "mono");
+    transformRow->addWidget(m_transformInfo, 1);
+    m_resetTransform = new QPushButton("重置变换");
+    m_resetTransform->setObjectName("resetTransform");
+    m_resetTransform->setToolTip("恢复所选素材的默认位置、角度和大小");
+    transformRow->addWidget(m_resetTransform);
+    fields->addWidget(m_transformPanel);
+    connect(m_resetTransform, &QPushButton::clicked, this, [this] { applyTransform(editorIndex(), {}); });
+    auto *crop = new QPushButton("▸  画面裁剪（像素）");
     crop->setProperty("role", "disclosure");
     crop->setCheckable(true);
     fields->addWidget(crop);
@@ -420,7 +458,7 @@ void ReviewWindow::buildUi() {
     fields->addWidget(cropBody);
     connect(crop, &QPushButton::toggled, this, [crop, cropBody](bool show) {
         cropBody->setVisible(show);
-        crop->setText(show ? "▾  画面裁剪（像素）" : "▸  画面裁剪");
+        crop->setText(show ? "▾  画面裁剪（像素）" : "▸  画面裁剪（像素）");
     });
     edit->addWidget(m_sizing);
     edit->addStretch();
@@ -495,6 +533,9 @@ void ReviewWindow::buildMenus() {
             m_offset->stepUp();
     });
     auto *view = menuBar()->addMenu("视图");
+    view->addAction("逐帧工具", QKeySequence("A"), this, [this] { setTool(ViewportTool::Scrub); });
+    view->addAction("选取与变换工具", QKeySequence("V"), this, [this] { setTool(ViewportTool::Transform); });
+    view->addSeparator();
     QStringList modes = {"单画面", "并排", "擦除", "叠化"};
     for (int i = 0; i < 4; i++) {
         auto *shortcut = new QShortcut(QKeySequence(QString::number(i + 1)), this);
@@ -519,6 +560,9 @@ void ReviewWindow::buildMenus() {
             this, "FrameViewer 操作说明",
             "将视频一起拖入窗口，或使用「导入视频」。素材帧号从 0 开始。\n\n"
             "点击素材切换主画面。在擦除或叠化模式下，使用画面下方的菜单选择第二路素材。\n\n"
+            "A 逐帧工具：在视口按住左键，每向左或向右拖动 8 像素移动一帧。\n"
+            "V 变换工具：点选并拖动素材，拖角点等比缩放，拖圆点旋转。画面重叠时可从右侧素材列表点选。"
+            "在素材设置中可以重置变换，也可以按原始像素裁去四边。\n\n"
             "入点与出点均包含该素材帧。「起始工程帧」决定入点的位置。指定素材帧后点击「对齐到播放头」，即可对"
             "齐两个动作。\n\n"
             "空格 播放或暂停　 J / K / L 倒放、暂停、正放\n← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
