@@ -1,0 +1,43 @@
+#pragma once
+#include <QVector>
+#include <QWidget>
+
+namespace fv {
+struct Lane {
+    int first;
+    int last;
+};
+class Timeline final : public QWidget {
+    Q_OBJECT
+  public:
+    explicit Timeline(QWidget *parent = nullptr);
+    void setExtent(int first, int last, QVector<Lane> lanes, int selected);
+    void setFrame(int frame);
+    void setPlaybackRange(bool highlight, int first, int last) {
+        m_highlight = highlight;
+        m_playFirst = first;
+        m_playLast = last;
+        update();
+    }
+  signals:
+    void scrubbed(int value);
+    void laneSelected(int index);
+
+  protected:
+    void paintEvent(QPaintEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void mouseMoveEvent(QMouseEvent *) override;
+    void wheelEvent(QWheelEvent *) override;
+    void mouseDoubleClickEvent(QMouseEvent *) override;
+
+  private:
+    int m_first = 0, m_last = 0, m_frame = 0, m_selected = 0;
+    double m_left = 0, m_span = 1;
+    QVector<Lane> m_lanes;
+    bool m_highlight = false;
+    int m_playFirst = 0, m_playLast = 0;
+    QVector<int> displayedLanes() const;
+    int frameForX(double x) const;
+    double xForFrame(double f) const;
+};
+} // namespace fv

@@ -1,0 +1,531 @@
+#include "Icons.h"
+#include "ReviewWindow.h"
+#include "Timeline.h"
+
+#include <QApplication>
+#include <QButtonGroup>
+#include <QComboBox>
+#include <QDir>
+#include <QFileInfo>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QListWidget>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QSlider>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QStyleFactory>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+namespace fv {
+namespace {
+QPushButton *button(const QString &name, Glyph glyph, const QString &tip = {}, const QString &role = {}) {
+    auto *b = new QPushButton(icon(glyph), name);
+    b->setProperty("role", role);
+    b->setToolTip(tip.isEmpty() ? name : tip);
+    b->setAccessibleName(tip.isEmpty() ? name : tip);
+    b->setFocusPolicy(Qt::TabFocus);
+    b->setCursor(Qt::PointingHandCursor);
+    b->setIconSize(QSize(17, 17));
+    if (name.isEmpty())
+        b->setFixedSize(30, 29);
+    return b;
+}
+QLabel *label(const QString &s, const char *role = "") {
+    auto *l = new QLabel(s);
+    l->setTextFormat(Qt::PlainText);
+    l->setProperty("role", role);
+    return l;
+}
+QHBoxLayout *hbox(QWidget *w, int side, int vert, int spacing = 8) {
+    auto *l = new QHBoxLayout(w);
+    l->setContentsMargins(side, vert, side, vert);
+    l->setSpacing(spacing);
+    return l;
+}
+QSpinBox *spin(const char *id, int min = 0, int max = 100000000) {
+    auto *s = new QSpinBox;
+    s->setObjectName(id);
+    s->setRange(min, max);
+    s->setKeyboardTracking(false);
+    s->setMinimumWidth(66);
+    s->setMaximumWidth(140);
+    s->setAlignment(Qt::AlignRight);
+    return s;
+}
+void line(QVBoxLayout *l) {
+    auto *w = new QFrame;
+    w->setObjectName("rule");
+    w->setFixedHeight(1);
+    l->addWidget(w);
+}
+QString demoPath() {
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 7; ++i) {
+        QString test = dir.filePath("ExampleVideos/compare.frameview");
+        if (QFileInfo::exists(test))
+            return QFileInfo(test).absoluteFilePath();
+        if (!dir.cdUp())
+            break;
+    }
+    return {};
+}
+} // namespace
+
+void ReviewWindow::buildUi() {
+    setAcceptDrops(true);
+    setWindowIcon(brandIcon());
+    auto *root = new QWidget;
+    setCentralWidget(root);
+    root->setObjectName("root");
+    auto *outer = new QVBoxLayout(root);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    auto *header = new QWidget;
+    header->setObjectName("header");
+    auto *head = hbox(header, 18, 9, 10);
+    auto *mark = new QLabel;
+    mark->setPixmap(icon(Glyph::Brand, QColor("#8febc0"), 27).pixmap(27, 27));
+    head->addWidget(mark);
+    head->addWidget(label("FrameViewer", "brand"));
+    head->addSpacing(7);
+    head->addWidget(label("/", "subtle"));
+    head->addSpacing(3);
+    m_project = label("未命名工程", "muted");
+    head->addWidget(m_project, 1);
+    auto *add = button("导入视频", Glyph::Plus, "添加视频到当前工程", "primary");
+    add->setIcon(icon(Glyph::Plus, QColor("#192a23")));
+    head->addWidget(add);
+    connect(add, &QPushButton::clicked, this, &ReviewWindow::openDialog);
+    auto *save = button("保存工程", Glyph::Save);
+    head->addWidget(save);
+    connect(save, &QPushButton::clicked, this, [this] { saveDialog(); });
+    auto *more = button("", Glyph::More, "工程菜单");
+    head->addWidget(more);
+    connect(more, &QPushButton::clicked, this,
+            [this, more] { m_fileMenu->popup(more->mapToGlobal(QPoint(0, more->height()))); });
+    outer->addWidget(header);
+    line(outer);
+
+    auto *body = new QWidget;
+    auto *bodyRow = hbox(body, 0, 0, 0);
+    outer->addWidget(body, 1);
+    auto *desk = new QWidget;
+    desk->setMinimumWidth(450);
+    auto *work = new QVBoxLayout(desk);
+    work->setContentsMargins(0, 0, 0, 0);
+    work->setSpacing(0);
+    bodyRow->addWidget(desk, 1);
+    auto *monitor = new QWidget;
+    auto *mh = hbox(monitor, 14, 8, 3);
+    mh->addWidget(label("监看", "heading"));
+    mh->addStretch();
+    auto *zoom = new QComboBox;
+    zoom->setObjectName("zoom");
+    zoom->setToolTip("监看倍率 · Alt / Option + 拖动平移");
+    zoom->addItem("适应", 0.);
+    zoom->addItem("50%", .5);
+    zoom->addItem("100%", 1.);
+    zoom->addItem("200%", 2.);
+    mh->addWidget(zoom);
+    mh->addSpacing(6);
+    auto *group = new QButtonGroup(this);
+    const QStringList modes = {"单画面", "并排", "擦除", "叠化"};
+    const Glyph symbols[] = {Glyph::Single, Glyph::Tiles, Glyph::Wipe, Glyph::Overlay};
+    for (int i = 0; i < 4; i++) {
+        auto *b = button(modes[i], symbols[i], modes[i] + QString(" (%1)").arg(i + 1), "mode");
+        b->setCheckable(true);
+        m_modes[i] = b;
+        group->addButton(b, i);
+        mh->addWidget(b);
+        connect(b, &QPushButton::clicked, this, [this, i] { setMode(CompareMode(i)); });
+    }
+    mh->addSpacing(6);
+    auto *full = button("", Glyph::Expand, "全屏 / 退出全屏 (F)");
+    mh->addWidget(full);
+    connect(full, &QPushButton::clicked, this, [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+    work->addWidget(monitor);
+    line(work);
+    m_stack = new QStackedWidget;
+    work->addWidget(m_stack, 1);
+    auto *empty = new QWidget;
+    empty->setObjectName("empty");
+    auto *ev = new QVBoxLayout(empty);
+    ev->setAlignment(Qt::AlignCenter);
+    ev->setSpacing(12);
+    auto *big = new QLabel;
+    big->setAlignment(Qt::AlignCenter);
+    big->setPixmap(icon(Glyph::Film, QColor("#7eada0"), 48).pixmap(48, 48));
+    ev->addWidget(big);
+    ev->addWidget(label("将视频拖到这里", "emptyTitle"), 0, Qt::AlignHCenter);
+    ev->addWidget(label("多选文件即可在同一条时间线上对比", "muted"), 0, Qt::AlignHCenter);
+    auto *emptyActions = new QHBoxLayout;
+    emptyActions->setAlignment(Qt::AlignCenter);
+    auto *open = button("选择视频", Glyph::Open);
+    emptyActions->addWidget(open);
+    connect(open, &QPushButton::clicked, this, &ReviewWindow::openDialog);
+    if (auto demo = demoPath(); !demo.isEmpty()) {
+        auto *sample = new QPushButton("打开示例");
+        sample->setProperty("role", "flat");
+        emptyActions->addWidget(sample);
+        connect(sample, &QPushButton::clicked, this, [this, demo] { openPaths({demo}); });
+    }
+    ev->addLayout(emptyActions);
+    m_stack->addWidget(empty);
+    m_canvas = new VideoCanvas;
+    m_canvas->setObjectName("videoCanvas");
+    m_stack->addWidget(m_canvas);
+    connect(zoom, &QComboBox::currentIndexChanged, this,
+            [this, zoom](int i) { m_canvas->setZoom(zoom->itemData(i).toDouble()); });
+    connect(m_canvas, &VideoCanvas::zoomChanged, zoom,
+            [zoom](double v) { zoom->setCurrentIndex(zoom->findData(v)); });
+    connect(m_canvas, &VideoCanvas::mixChanged, this, [this](double v) {
+        m_scene.mix = v;
+        bool prior = m_mix->blockSignals(true);
+        m_mix->setValue(qRound(v * 100));
+        m_mix->blockSignals(prior);
+        m_mixText->setText(QString::number(qRound(v * 100)) + "%");
+        markDirty();
+    });
+
+    m_pairPanel = new QWidget;
+    auto *pairs = hbox(m_pairPanel, 13, 3, 8);
+    pairs->addStretch();
+    pairs->addWidget(label("对比素材", "muted"));
+    m_reference = new QComboBox;
+    m_reference->setMinimumContentsLength(11);
+    m_reference->setMaximumWidth(190);
+    pairs->addWidget(m_reference);
+    pairs->addSpacing(6);
+    m_mix = new QSlider(Qt::Horizontal);
+    m_mix->setRange(0, 100);
+    m_mix->setFixedWidth(86);
+    pairs->addWidget(m_mix);
+    m_mixText = label("50%", "mono");
+    m_mixText->setMinimumWidth(34);
+    pairs->addWidget(m_mixText);
+    connect(m_reference, &QComboBox::currentIndexChanged, this, [this](int i) {
+        if (m_updating || i < 0)
+            return;
+        m_scene.reference = m_reference->itemData(i).toInt();
+        markDirty();
+        updateRange();
+        invalidate();
+    });
+    connect(m_mix, &QSlider::valueChanged, this, [this](int v) {
+        if (m_updating)
+            return;
+        m_scene.mix = v / 100.;
+        m_canvas->setMix(m_scene.mix);
+        m_mixText->setText(QString::number(v) + "%");
+        markDirty();
+    });
+    work->addWidget(m_pairPanel);
+    line(work);
+
+    auto *transport = new QWidget;
+    transport->setObjectName("transport");
+    auto *tr = hbox(transport, 13, 8, 3);
+    tr->addWidget(label("帧", "muted"));
+    m_frame = spin("projectFrame", -100000000, 100000000);
+    m_frame->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    m_frame->setProperty("role", "counter");
+    m_frame->setFixedWidth(66);
+    tr->addWidget(m_frame);
+    connect(m_frame, &QSpinBox::valueChanged, this, [this](int f) {
+        if (!m_updating)
+            seek(f);
+    });
+    m_range = label("/  0", "mono");
+    tr->addWidget(m_range);
+    tr->addSpacing(3);
+    m_scope = new QPushButton("全段");
+    m_scope->setObjectName("overlapScope");
+    m_scope->setProperty("role", "scope");
+    m_scope->setCheckable(true);
+    m_scope->setToolTip("切换播放范围：工程全段 / 当前画面的公共区间");
+    tr->addWidget(m_scope);
+    connect(m_scope, &QPushButton::clicked, this, &ReviewWindow::setOverlap);
+    tr->addStretch();
+    m_reverse = button("", Glyph::Reverse, "倒放 (J)");
+    tr->addWidget(m_reverse);
+    connect(m_reverse, &QPushButton::clicked, this, [this] { setPlayback(m_direction < 0 ? 0 : -1); });
+    auto *prev = button("", Glyph::Back, "上一帧 (←)");
+    tr->addWidget(prev);
+    connect(prev, &QPushButton::clicked, this, [this] { seek(m_scene.frame - 1); });
+    m_play = button("", Glyph::Play, "播放 / 暂停 (空格)", "play");
+    m_play->setFixedSize(36, 29);
+    tr->addWidget(m_play);
+    connect(m_play, &QPushButton::clicked, this, [this] { setPlayback(m_direction ? 0 : 1); });
+    auto *next = button("", Glyph::Forward, "下一帧 (→)");
+    tr->addWidget(next);
+    connect(next, &QPushButton::clicked, this, [this] { seek(m_scene.frame + 1); });
+    m_loop = button("", Glyph::Loop, "循环播放");
+    m_loop->setCheckable(true);
+    tr->addWidget(m_loop);
+    connect(m_loop, &QPushButton::clicked, this, [this](bool v) {
+        m_scene.loop = v;
+        markDirty();
+    });
+    tr->addStretch();
+    m_sound = button("", Glyph::Sound, "播放主素材音频");
+    m_sound->setCheckable(true);
+    tr->addWidget(m_sound);
+    connect(m_sound, &QPushButton::clicked, this, [this](bool v) {
+        m_scene.sound = v;
+        markDirty();
+        updateEditor();
+        syncAudio(true);
+    });
+    m_fps = new QComboBox;
+    m_fps->setObjectName("fps");
+    m_fps->setToolTip("工程帧率");
+    m_fps->setMinimumWidth(91);
+    for (double rate : {24000. / 1001, 24., 25., 30000. / 1001, 30., 48., 50., 60000. / 1001, 60., 120.})
+        m_fps->addItem(QString::number(rate, 'g', 5) + " fps", rate);
+    tr->addWidget(m_fps);
+    connect(m_fps, &QComboBox::currentIndexChanged, this, [this](int i) {
+        if (!m_updating && i >= 0)
+            setRate(m_fps->itemData(i).toDouble());
+    });
+    work->addWidget(transport);
+    m_timeline = new Timeline;
+    work->addWidget(m_timeline);
+    connect(m_timeline, &Timeline::scrubbed, this, &ReviewWindow::seek);
+    connect(m_timeline, &Timeline::laneSelected, this, &ReviewWindow::select);
+
+    auto *sidebar = new QWidget;
+    sidebar->setObjectName("sidebar");
+    sidebar->setFixedWidth(281);
+    bodyRow->addWidget(sidebar);
+    auto *side = new QVBoxLayout(sidebar);
+    side->setContentsMargins(1, 0, 0, 0);
+    side->setSpacing(0);
+    auto *sourceHeader = new QWidget;
+    auto *sh = hbox(sourceHeader, 12, 8, 7);
+    sh->addWidget(label("素材", "heading"));
+    m_trackCount = label("0", "mono");
+    sh->addWidget(m_trackCount);
+    sh->addStretch();
+    auto *smallAdd = button("", Glyph::Plus, "添加素材");
+    sh->addWidget(smallAdd);
+    connect(smallAdd, &QPushButton::clicked, this, &ReviewWindow::openDialog);
+    m_remove = button("", Glyph::Remove, "移除选中的素材");
+    sh->addWidget(m_remove);
+    connect(m_remove, &QPushButton::clicked, this, &ReviewWindow::removeSelected);
+    side->addWidget(sourceHeader);
+    m_list = new QListWidget;
+    m_list->setObjectName("sources");
+    m_list->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_list->setMinimumHeight(62);
+    m_list->setMaximumHeight(185);
+    side->addWidget(m_list);
+    connect(m_list, &QListWidget::currentRowChanged, this, [this](int idx) {
+        if (!m_updating)
+            select(idx);
+    });
+    line(side);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_inspector = new QWidget;
+    auto *edit = new QVBoxLayout(m_inspector);
+    edit->setContentsMargins(14, 14, 14, 14);
+    edit->setSpacing(9);
+    edit->addWidget(label("素材设置", "heading"));
+    m_spec = label("", "muted");
+    m_spec->setWordWrap(true);
+    edit->addWidget(m_spec);
+    m_srcFrame = label("", "mono");
+    edit->addWidget(m_srcFrame);
+    m_errorPanel = new QWidget;
+    auto *err = new QVBoxLayout(m_errorPanel);
+    err->setContentsMargins(0, 0, 0, 0);
+    m_error = label("", "error");
+    m_error->setWordWrap(true);
+    err->addWidget(m_error);
+    auto *locate = button("重新定位文件", Glyph::Link);
+    err->addWidget(locate);
+    connect(locate, &QPushButton::clicked, this, &ReviewWindow::relink);
+    edit->addWidget(m_errorPanel);
+    m_sizing = new QWidget;
+    auto *fields = new QVBoxLayout(m_sizing);
+    fields->setContentsMargins(0, 0, 0, 0);
+    fields->setSpacing(10);
+    line(fields);
+    auto *trim = new QGridLayout;
+    trim->setVerticalSpacing(5);
+    trim->addWidget(label("入点 · 素材帧", "muted"), 0, 0);
+    trim->addWidget(label("出点 · 素材帧", "muted"), 0, 1);
+    m_in = spin("clipIn");
+    m_in->setToolTip("I · 将当前素材帧设为入点");
+    m_out = spin("clipOut");
+    m_out->setToolTip("O · 将当前素材帧设为出点");
+    trim->addWidget(m_in, 1, 0);
+    trim->addWidget(m_out, 1, 1);
+    fields->addLayout(trim);
+    auto *off = new QHBoxLayout;
+    off->addWidget(label("起始工程帧", "muted"));
+    off->addStretch();
+    m_offset = spin("clipOffset", -100000000, 100000000);
+    off->addWidget(m_offset);
+    fields->addLayout(off);
+    m_offset->setToolTip("素材入点所在的工程帧，可输入负值");
+    auto *anchor = new QHBoxLayout;
+    anchor->addWidget(label("源帧", "muted"));
+    m_anchor = spin("anchorFrame");
+    m_anchor->setToolTip("要对齐的素材帧号");
+    anchor->addWidget(m_anchor);
+    auto *align = button("对齐到播放头", Glyph::Link, "将左侧素材帧移动到当前工程帧");
+    align->setObjectName("alignFrame");
+    anchor->addWidget(align, 1);
+    fields->addLayout(anchor);
+    connect(align, &QPushButton::clicked, this, &ReviewWindow::applyAnchor);
+    for (auto [w, i] : {std::pair{m_in, 0}, std::pair{m_out, 1}, std::pair{m_offset, 2}})
+        connect(w, &QSpinBox::valueChanged, this, [this, i] {
+            if (!m_updating)
+                editClip(i);
+        });
+    line(fields);
+    auto *crop = new QPushButton("▸  画面裁剪");
+    crop->setProperty("role", "disclosure");
+    crop->setCheckable(true);
+    fields->addWidget(crop);
+    auto *cropBody = new QWidget;
+    auto *cg = new QGridLayout(cropBody);
+    cg->setContentsMargins(0, 0, 0, 0);
+    cg->setSpacing(5);
+    const QStringList edges = {"左", "上", "右", "下"};
+    for (int i = 0; i < 4; i++) {
+        cg->addWidget(label(edges[i], "muted"), i / 2, (i % 2) * 2);
+        m_crop[i] = spin(qPrintable("crop" + QString::number(i)));
+        m_crop[i]->setMaximumWidth(80);
+        cg->addWidget(m_crop[i], i / 2, (i % 2) * 2 + 1);
+        connect(m_crop[i], &QSpinBox::valueChanged, this, [this, i] {
+            if (!m_updating)
+                editClip(3 + i);
+        });
+    }
+    cropBody->hide();
+    fields->addWidget(cropBody);
+    connect(crop, &QPushButton::toggled, this, [crop, cropBody](bool show) {
+        cropBody->setVisible(show);
+        crop->setText(show ? "▾  画面裁剪（像素）" : "▸  画面裁剪");
+    });
+    edit->addWidget(m_sizing);
+    edit->addStretch();
+    scroll->setWidget(m_inspector);
+    side->addWidget(scroll, 1);
+    line(outer);
+    auto *footer = new QWidget;
+    footer->setObjectName("footer");
+    auto *foot = hbox(footer, 13, 3, 9);
+    auto *dot = label("●", "accent");
+    foot->addWidget(dot);
+    m_status = label("就绪", "muted");
+    foot->addWidget(m_status, 1);
+    m_cache = label("已缓存 0 MiB", "mono");
+    foot->addWidget(m_cache);
+    m_budgetBox = new QComboBox;
+    m_budgetBox->setToolTip("总帧缓存上限");
+    for (int gib : {1, 2, 4, 8, 16, 32})
+        m_budgetBox->addItem(QString("%1 GiB").arg(gib), qint64(gib) << 30);
+    foot->addWidget(m_budgetBox);
+    outer->addWidget(footer);
+    connect(m_budgetBox, &QComboBox::currentIndexChanged, this, [this](int i) {
+        if (!m_updating && i >= 0)
+            setBudget(m_budgetBox->itemData(i).toLongLong());
+    });
+    buildMenus();
+    setMinimumSize(805, 495);
+    auto screen = QApplication::primaryScreen();
+    QSize available = screen ? screen->availableGeometry().size() : QSize(1280, 800);
+    resize(qMin(1380, int(available.width() * .88)), qMin(880, int(available.height() * .86)));
+}
+
+void ReviewWindow::buildMenus() {
+    m_fileMenu = menuBar()->addMenu("文件");
+    m_fileMenu->addAction("新建工程…", QKeySequence::New, this, &ReviewWindow::newProject);
+    m_fileMenu->addAction("打开工程…", QKeySequence("Ctrl+Shift+O"), this, &ReviewWindow::projectDialog);
+    m_fileMenu->addAction("导入视频…", QKeySequence::Open, this, &ReviewWindow::openDialog);
+    m_fileMenu->addSeparator();
+    m_fileMenu->addAction("保存工程", QKeySequence::Save, this, [this] { saveDialog(); });
+    m_fileMenu->addAction("工程另存为…", QKeySequence::SaveAs, this, [this] { saveDialog(true); });
+    auto *play = menuBar()->addMenu("播放");
+    play->addAction("播放 / 暂停", QKeySequence(Qt::Key_Space), this,
+                    [this] { setPlayback(m_direction ? 0 : 1); });
+    play->addAction("正放", QKeySequence("L"), this, [this] { setPlayback(1); });
+    play->addAction("暂停", QKeySequence("K"), this, [this] { setPlayback(0); });
+    play->addAction("倒放", QKeySequence("J"), this, [this] { setPlayback(-1); });
+    auto step = [this](int distance) {
+        if (auto *s = qobject_cast<QAbstractSpinBox *>(QApplication::focusWidget()))
+            s->clearFocus();
+        seek(m_scene.frame + distance);
+    };
+    play->addAction("上一帧", QKeySequence(Qt::Key_Left), this, [step] { step(-1); });
+    play->addAction("下一帧", QKeySequence(Qt::Key_Right), this, [step] { step(1); });
+    play->addAction("后退十帧", QKeySequence("Shift+Left"), this, [step] { step(-10); });
+    play->addAction("前进十帧", QKeySequence("Shift+Right"), this, [step] { step(10); });
+    play->addAction("跳到起点", QKeySequence(Qt::Key_Home), this, [this] { seek(m_first); });
+    play->addAction("跳到终点", QKeySequence(Qt::Key_End), this, [this] { seek(m_last); });
+    play->addSeparator();
+    m_overlapAction = play->addAction("仅播放当前视图的公共区间");
+    m_overlapAction->setCheckable(true);
+    connect(m_overlapAction, &QAction::triggered, this, &ReviewWindow::setOverlap);
+    auto *clip = menuBar()->addMenu("素材");
+    clip->addAction("当前素材帧设为入点", QKeySequence("I"), this, [this] { trimAtPlayhead(true); });
+    clip->addAction("当前素材帧设为出点", QKeySequence("O"), this, [this] { trimAtPlayhead(false); });
+    clip->addSeparator();
+    clip->addAction("向前移动一工程帧", QKeySequence("["), this, [this] {
+        if (m_sizing->isVisible())
+            m_offset->stepDown();
+    });
+    clip->addAction("向后移动一工程帧", QKeySequence("]"), this, [this] {
+        if (m_sizing->isVisible())
+            m_offset->stepUp();
+    });
+    auto *view = menuBar()->addMenu("视图");
+    QStringList modes = {"单画面", "并排", "擦除", "叠化"};
+    for (int i = 0; i < 4; i++) {
+        auto *shortcut = new QShortcut(QKeySequence(QString::number(i + 1)), this);
+        connect(shortcut, &QShortcut::activated, this, [this, i] {
+            if (!qobject_cast<QAbstractSpinBox *>(QApplication::focusWidget()))
+                setMode(CompareMode(i));
+        });
+        view->addAction(modes[i], this, [this, i] { setMode(CompareMode(i)); });
+    }
+    view->addAction("全屏", QKeySequence("F"), this,
+                    [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+    auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    connect(esc, &QShortcut::activated, this, [this] {
+        if (isFullScreen())
+            showNormal();
+        else
+            setPlayback(0);
+    });
+    auto *help = menuBar()->addMenu("帮助");
+    help->addAction("操作说明", this, [this] {
+        QMessageBox::information(
+            this, "FrameViewer 操作说明",
+            "将视频一起拖入窗口，或使用「导入视频」。素材帧号从 0 开始。\n\n"
+            "点击素材切换主画面。在擦除或叠化模式下，使用画面下方的菜单选择第二路素材。\n\n"
+            "入点与出点均包含该素材帧。「起始工程帧」决定入点的位置。指定素材帧后点击「对齐到播放头」，即可对"
+            "齐两个动作。\n\n"
+            "空格 播放或暂停　 J / K / L 倒放、暂停、正放\n← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
+            "/ O 设素材入点或出点　 [ / ] 微调素材偏移\n"
+            "时间线支持拖动定位、滚轮逐帧、⌘ / Ctrl + "
+            "滚轮缩放；双击显示全长。\n\n播放头旁的「全段」可切换为公共区间。监看倍率 100% 对应原始像素，Alt "
+            "/ Option + 拖动可平移。");
+    });
+}
+} // namespace fv

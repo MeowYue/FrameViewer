@@ -1,0 +1,90 @@
+# FrameViewer
+
+用于动画、镜头和版本对比的桌面逐帧播放器。仓库包含源码、四段测试视频和示例工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建) 或 [macOS 构建](#macos-构建)。
+
+打包后，Windows 运行 `dist/FrameViewer-win64/FrameViewer.exe`，Mac 双击 `dist/FrameViewer.app`。从文件菜单打开 [compare.frameview](<ExampleVideos/compare.frameview>)，即可在同一条 60 fps 时间线上审阅 24 fps 和 60 fps 两版素材。
+
+## 审阅操作
+
+- **导入与对比**　将视频一起拖入窗口。并排模式显示全部素材，单画面显示右侧选中的素材。擦除与叠化可任选两路，拖动画面分界或调节混合比例。监看倍率支持适应、50%、100%、200%。100% 时每个源像素占用一个屏幕物理像素，使用中键或 Option / Alt 加左键拖动可同步平移，双击恢复适应。
+- **逐帧**　左右方向键前后一步，Shift 加方向键移动十帧，直接输入播放头帧号可精确定位。空格播放或暂停，J / K / L 分别倒放、暂停、正放。时间线支持来回拖动、滚轮逐帧、⌘ / Ctrl 加滚轮缩放，双击恢复全长。
+- **对齐**　素材入点放在「起始工程帧」上。要对齐某个动作，先把播放头停在参考动作上，选中另一路素材，输入对应的源帧号，点击「对齐到播放头」。混合帧率对齐保留不足一个工程帧的时间差。`[` / `]` 可将选中素材向前或向后移动一个工程帧。
+- **裁剪**　I / O 将当前素材帧设为入点或出点，也可直接输入帧号。入点和出点都包含在内。展开「画面裁剪」可以分别裁去四边的像素。切换播放头旁的「全段」至「公共区间」，可只播放当前对比画面都有内容的部分。
+- **工程与声音**　一个 `.frameview` 文件记录素材相对路径、时间与画面裁剪、同步偏移、对比模式、循环范围选项、工程帧率和播放头位置。移动工程时保持素材的相对位置，缺失素材可在右侧重新定位。正放使用选中素材的音轨，逐帧与倒放时静音。
+- **缓存**　右下角显示已缓存帧数与占用，默认总帧缓存为 2 GiB，可选 1–32 GiB。解码器自身的工作缓冲与 GPU 纹理另占内存。素材帧号从 0 开始。要逐一检查一条 60 fps 素材的每一帧，可将工程帧率设为 60 fps。
+
+## 性能与媒体格式
+
+解封装、索引和解码均在本地完成。每个素材在自己的工作线程上读取视频。拖动时优先响应新的请求，缓存命中时可直接拿到解码帧。常用的 YUV420p 和 NV12 格式以原始平面缓存在内存中，由 GPU 完成颜色转换以及缩放和合成。多路对比的内存开销取决于画面尺寸、帧率和缓存预算。对比画面的各路目标帧全部就绪后一起提交。MP4 / MOV 的常用编码优先从容器样本建立索引。部分其他格式需要在首次打开时完整扫描解码，以取得可靠的展示顺序与时间戳。
+
+首版面向 SDR 素材，暂未实现 HDR 色调映射或 HDR 显示输出。随附的 FFmpeg 支持 MP4、MOV、MKV、AVI、WebM 等容器，视频解码器包括 H.264、HEVC、VP8、VP9、AV1、ProRes、DNxHD / DNxHR、MPEG-4 Part 2 和 MJPEG。容器内实际使用的编码决定其可解码性。ProRes Proxy / LT 每帧独立压缩，制作长片段审阅代理时可降低冷缓存随机定位需要解码的帧数，代价是更大的文件。可以直接审阅已有的 H.264 / HEVC 文件。[FFmpeg 格式与编码列表](https://ffmpeg.org/general.html) · [Apple ProRes 白皮书](https://www.apple.com/final-cut-pro/docs/Apple_ProRes.pdf)
+
+## 在测试素材上的表现
+
+本机为 Apple M5 Max、128 GiB 内存。下表使用 Release 构建、默认 2 GiB 帧缓存、Retina 窗口和四段原始 H.264 短片。两路测试使用 24 fps 和 60 fps 的 Maya 素材，四路测试再加入两段对比素材。
+
+| 审阅操作 | 两路 | 四路 |
+| --- | ---: | ---: |
+| 缓存命中后，跳帧到窗口提交新画面，中位数 | 4.29 ms | 5.94 ms |
+| 同一组双向跳帧，P95 | 4.41 ms | 6.05 ms |
+| 60 fps 工程正放，每秒提交的不同帧 | 59.70 | 59.57 |
+
+跳帧数据来自每组 32 次前后跳转，计时截止于 Qt 窗口交换缓冲区。测试也读取渲染结果，对照各路应显示的源帧检查像素。首次打开、远距离跳到尚未解码的长 GOP 以及屏幕面板自身的延迟须分别考虑。把每路缓存限制为 4 MiB，再对每段原片各做 48 次含首尾和随机位置的定位，各片从请求到取得解码帧的 P95 为 24–84 ms。使用大文件、不同编码或更小的缓存时，结果会变化。
+
+另外将 Maya 素材生成两段 3840 × 2160、60 fps、311 帧的 H.264 / HEVC 片段，在相同的取帧和缓存负载下比较解码方案。6 线程 CPU 解码加缓存的顺序吞吐分别约为 615 和 483 帧/秒，VideoToolbox 映射解码表面的原型约为 297 和 330 帧/秒。H.264 随机冷定位的 CPU 路径也更快，HEVC 的冷定位接近。首版据此选择多线程 CPU 解码，GPU 负责监看画面。这里的吞吐仅计解码与入缓存，实际显示速度见上表。
+
+`review_test` 测量交互、渲染和播放，`decoder_reference` 将指定源帧与 FFmpeg 顺序解码的校验值逐帧对照，覆盖反向、随机跳转、可变帧率、旋转和10 位 ProRes 的 8 位预览。两个测试均可通过下方的 CTest 命令重跑。
+
+## macOS 与 Windows 共用代码的可行性
+
+| 组件 | 两端的实现与维护成本 |
+| --- | --- |
+| C++20 / CMake | 界面控制、工程读写、逐帧索引、缓存和播放时钟共用源码。Mac 使用 Apple Clang，Windows 使用 MSVC。 |
+| Qt 6 Widgets / Multimedia | 两端共用窗口、拖放、快捷键和音频 API。Mac 安装包带 Cocoa 与 Darwin 音频插件，Windows 使用 Qt 的 Windows 平台与多媒体插件。Qt 6.8 官方覆盖 Apple Silicon、Intel Mac、Windows x64 和 Windows ARM64。[官方平台表](https://doc.qt.io/qt-6.8/supported-platforms.html) · [多媒体后端](https://doc.qt.io/qt-6.8/qtmultimedia-index.html) |
+| FFmpeg / dav1d | `libavformat` 读容器，`libavcodec` 解码，`libswscale` 处理需要转换的像素格式，dav1d 提供 AV1 软件解码。两端使用相同的帧与时间戳映射逻辑。视频使用 CPU 多线程解码，适用于反向和随机取帧。[FFmpeg 平台与编译器说明](https://ffmpeg.org/platform.html) |
+| OpenGL / Qt | 同一组着色器和纹理上传逻辑支持两端，显卡需要支持桌面 OpenGL 3.2。无合适上下文时可切换到软件画布。Apple 已将 OpenGL 标为弃用，将来要提高零拷贝和硬解性能，可在现有画布接口后分别接 Metal、Direct3D，索引与工程格式可沿用。[Qt OpenGL 控件](https://doc.qt.io/qt-6.8/qopenglwidget.html) · [Apple 图形 API 迁移说明](https://developer.apple.com/documentation/apple-silicon/porting-your-macos-apps-to-apple-silicon) |
+| 打包与验证 | Mac 使用 `macdeployqt` 生成应用包，Windows 使用 `windeployqt` 收集 DLL 和插件。平台差异主要集中于打包、音频后端和显卡驱动。在 Windows 上应以同一批素材复测帧号、回拖和多路播放。[macOS 部署](https://doc.qt.io/qt-6.8/macos-deployment.html) · [Windows 部署](https://doc.qt.io/qt-6.8/windows-deployment.html) |
+
+本次 macOS 包为 arm64，部署目标 macOS 13，在本机 macOS 27 上验证。Windows 提供 x64 构建与打包入口，尚未经 Windows 真机运行验证。Mac 包使用本地 ad-hoc 签名，公开分发时需要单独完成 Developer ID 签名和公证。
+
+## macOS 构建
+
+最初开发用的 Mac 在本地 `.deps` 目录中使用 Qt 6.8.3、FFmpeg 8.1.3 和 dav1d 1.5.5。在新机器上克隆时，需按本节下方说明安装 SDK。需要 Xcode 或 Command Line Tools。下面的命令重新构建、测试并打包。
+
+```sh
+export PATH="$PWD/.deps/bin:$PATH"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  "-DCMAKE_PREFIX_PATH=$PWD/.deps/ffmpeg;$PWD/.deps/qt"
+cmake --build build
+ctest --test-dir build --output-on-failure
+scripts/package-macos.sh build dist
+open dist/FrameViewer.app
+```
+
+在其他 Mac 上，可从 Qt 安装器选择 Qt 6.8.x 的桌面组件和 Qt Multimedia，安装 Ninja、CMake、带头文件和动态库的 FFmpeg 8.x，将上面两个路径分别换成 FFmpeg SDK 和 Qt SDK 的根目录。打包脚本从构建配置读取这两个位置，复制依赖、生成 Finder 图标、签名并校验动态链接。运行时无需安装 SDK。
+
+## Windows x64 构建
+
+在有仓库读取权限的 GitHub 账号下克隆项目。已克隆的工作目录使用 `git pull --ff-only` 更新。
+
+```powershell
+git clone https://github.com/MeowYue/FrameViewer.git
+cd FrameViewer
+```
+
+在 Windows 上安装 Visual Studio 2022 的 C++ 桌面工具、CMake、Git、vcpkg，以及 Qt 6.8.3 的 `msvc2022_64` 与 Qt Multimedia。将 `VCPKG_ROOT` 设为已经运行过 `bootstrap-vcpkg.bat` 的 vcpkg 目录。项目的清单将 FFmpeg SDK 固定在 8.1 分支。在 x64 Native Tools PowerShell 中执行下列命令。
+
+```powershell
+$qtRoot = "C:/Qt/6.8.3/msvc2022_64"
+$env:PATH = "$qtRoot/bin;$env:PATH"
+cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 `
+  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  "-DCMAKE_PREFIX_PATH=$qtRoot" -DVCPKG_TARGET_TRIPLET=x64-windows `
+  -DVCPKG_MANIFEST_FEATURES=reference-tests
+cmake --build build-win --config Release --parallel
+ctest --test-dir build-win -C Release --output-on-failure
+./scripts/package-windows.ps1 -QtRoot $qtRoot
+& "./dist/FrameViewer-win64/FrameViewer.exe" "./ExampleVideos/compare.frameview"
+```
+
+输出目录为 `dist/FrameViewer-win64`。目标机器需要对应的微软 VC++ 运行时。Windows 上 Qt 自带的多媒体后端和应用使用的 FFmpeg 都随部署目录交付。[vcpkg 与 CMake 集成](https://learn.microsoft.com/en-us/vcpkg/users/buildsystems/cmake-integration)

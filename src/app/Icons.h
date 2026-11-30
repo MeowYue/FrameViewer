@@ -1,0 +1,34 @@
+#pragma once
+#include <QColor>
+#include <QIcon>
+
+namespace fv {
+enum class Glyph {
+    Brand,
+    Open,
+    Plus,
+    Save,
+    More,
+    Play,
+    Pause,
+    Back,
+    Forward,
+    Reverse,
+    First,
+    Last,
+    Loop,
+    Sound,
+    Mute,
+    Tiles,
+    Single,
+    Wipe,
+    Overlay,
+    Film,
+    Remove,
+    Fit,
+    Link,
+    Expand
+};
+QIcon icon(Glyph kind, QColor color = QColor("#c6ced0"), int size = 20);
+QIcon brandIcon();
+} // namespace fv

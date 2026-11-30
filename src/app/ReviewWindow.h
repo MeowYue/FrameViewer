@@ -1,0 +1,117 @@
+#pragma once
+#include "Scene.h"
+#include "media/VideoSource.h"
+#include "view/VideoCanvas.h"
+#include <QElapsedTimer>
+#include <QMainWindow>
+#include <QTimer>
+#include <array>
+#include <memory>
+#include <vector>
+
+class QAudioOutput;
+class QMediaPlayer;
+class QComboBox;
+class QSpinBox;
+class QPushButton;
+class QLabel;
+class QListWidget;
+class QStackedWidget;
+class QSlider;
+class QMenu;
+class QAction;
+
+namespace fv {
+class Timeline;
+class ReviewWindow final : public QMainWindow {
+  public:
+    explicit ReviewWindow(QWidget *parent = nullptr);
+    void openPaths(const QStringList &paths);
+    void addMedia(const QStringList &paths);
+    bool openProject(const QString &path, QString &error);
+    bool writeProject(const QString &path, QString &error);
+    void seek(int frame);
+    void setMode(CompareMode mode);
+    int presentedFrame() const { return m_presented; }
+    int currentFrame() const { return m_scene.frame; }
+    const Scene &scene() const { return m_scene; }
+    const VideoSource *source(int index) const;
+    int lastFrame() const { return m_last; }
+    void setPlayback(int direction);
+
+  protected:
+    void closeEvent(QCloseEvent *) override;
+    void dragEnterEvent(QDragEnterEvent *) override;
+    void dropEvent(QDropEvent *) override;
+
+  private:
+    struct Source {
+        std::unique_ptr<VideoSource> media;
+        VideoInfo info;
+    };
+    Scene m_scene;
+    std::vector<Source> m_sources;
+    QString m_path;
+    bool m_dirty = false, m_followRate = true, m_updating = false, m_renderDirty = true;
+    int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
+    qint64 m_budget = 2ll << 30;
+    double m_next = 0;
+    QElapsedTimer m_clock;
+    qint64 m_statTime = -1000, m_audioCheck = -1000;
+    QTimer m_timer;
+    VideoCanvas *m_canvas{};
+    Timeline *m_timeline{};
+    QStackedWidget *m_stack{};
+    QWidget *m_inspector{}, *m_pairPanel{}, *m_sizing{}, *m_errorPanel{};
+    QLabel *m_project{}, *m_trackCount{}, *m_spec{}, *m_srcFrame{}, *m_status{}, *m_cache{}, *m_range{},
+        *m_mixText{}, *m_error{};
+    QListWidget *m_list{};
+    QComboBox *m_reference{}, *m_fps{}, *m_budgetBox{};
+    QSpinBox *m_frame{}, *m_in{}, *m_out{}, *m_offset{}, *m_anchor{};
+    std::array<QSpinBox *, 4> m_crop{};
+    std::array<QPushButton *, 4> m_modes{};
+    QPushButton *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
+    QSlider *m_mix{};
+    QMenu *m_fileMenu{};
+    QAction *m_overlapAction{};
+    QPushButton *m_scope{};
+    QMediaPlayer *m_player{};
+    QAudioOutput *m_audio{};
+    QString m_audioPath;
+    bool m_audioNeedsSeek = false;
+    void buildUi();
+    void buildMenus();
+    void openDialog();
+    void projectDialog();
+    bool saveDialog(bool as = false);
+    bool allowReplace();
+    void newProject();
+    void select(int index);
+    void removeSelected();
+    void relink();
+    void markDirty();
+    void updateTitle();
+    void rebuildList();
+    void updateEditor();
+    void updateRange(bool clamp = true);
+    void setRate(double rate);
+    std::pair<int, int> playbackRange() const;
+    void setOverlap(bool enabled);
+    void setBudget(qint64 bytes);
+    void editClip(int field);
+    void trimAtPlayhead(bool inPoint);
+    void applyAnchor();
+    void pump();
+    void schedule();
+    void setPosition(int frame);
+    void syncAudio(bool force);
+    void stopAudio();
+    bool updateMetadata();
+    bool present();
+    void invalidate();
+    QVector<int> visibleIndices() const;
+    int sourceFrame(int index, int frame) const;
+    int endFrame(int index) const;
+    int outPoint(int index) const;
+};
+} // namespace fv

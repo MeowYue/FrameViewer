@@ -1,0 +1,260 @@
+#include "Icons.h"
+#include "ReviewWindow.h"
+#include "Timeline.h"
+#include <QAudioOutput>
+#include <QFileInfo>
+#include <QLabel>
+#include <QMediaPlayer>
+#include <QPushButton>
+#include <QScopedValueRollback>
+#include <QSpinBox>
+#include <QUrl>
+#include <algorithm>
+#include <cmath>
+
+namespace fv {
+
+bool ReviewWindow::updateMetadata() {
+    bool changed = false;
+    for (int i = 0; i < int(m_sources.size()); i++) {
+        auto &s = m_sources[i];
+        if (!s.info.error.isEmpty())
+            continue;
+        auto next = s.media->info();
+        if (next.ready == s.info.ready && next.error == s.info.error &&
+            next.frameCount == s.info.frameCount && next.durationSeconds == s.info.durationSeconds)
+            continue;
+        s.info = next;
+        changed = true;
+        if (!next.ready || next.frameCount < 1)
+            continue;
+        auto &c = m_scene.clips[i];
+        c.in = std::clamp(c.in, 0, next.frameCount - 1);
+        if (c.out >= 0)
+            c.out = std::clamp(c.out, c.in, next.frameCount - 1);
+        const int l = qBound(0, c.crop.left(), next.width - 1), t = qBound(0, c.crop.top(), next.height - 1);
+        c.crop = {l, t, qBound(0, c.crop.right(), next.width - l - 1),
+                  qBound(0, c.crop.bottom(), next.height - t - 1)};
+        if (i == 0 && m_followRate && next.fps >= 1 && next.fps <= 1000) {
+            m_scene.fps = next.fps;
+            m_followRate = false;
+        }
+    }
+    if (changed) {
+        rebuildList();
+        updateRange();
+        updateEditor();
+        m_renderDirty = true;
+        m_presented = -1;
+    }
+    return changed;
+}
+QVector<int> ReviewWindow::visibleIndices() const {
+    QVector<int> ids;
+    if (m_sources.empty())
+        return ids;
+    if (m_scene.mode == int(CompareMode::Tiles)) {
+        for (int i = 0; i < int(m_sources.size()); i++)
+            ids.append(i);
+    } else {
+        ids.append(m_scene.primary);
+        if (m_scene.mode >= 2 && m_sources.size() > 1)
+            ids.append(m_scene.reference);
+    }
+    return ids;
+}
+bool ReviewWindow::present() {
+    if (m_sources.empty()) {
+        m_canvas->setSources({});
+        m_renderDirty = false;
+        m_presented = 0;
+        m_status->setText("就绪");
+        return true;
+    }
+    std::vector<CanvasSource> frames;
+    bool ready = true, loading = false;
+    const auto visible = visibleIndices();
+    frames.reserve(visible.size());
+    for (int i : visible) {
+        auto &s = m_sources[i];
+        const auto &c = m_scene.clips[i];
+        int frame = sourceFrame(i, m_scene.frame);
+        CanvasSource entry;
+        entry.label = sourceTag(i) + "   " + QFileInfo(c.path).completeBaseName();
+        if (frame >= 0 && s.info.error.isEmpty()) {
+            if (!m_direction)
+                entry.label += QString("   ·   帧 %1").arg(frame);
+            s.media->request(frame, m_direction ? m_direction : m_hint);
+            entry.frame = s.media->image(frame);
+            if (!entry.frame)
+                ready = false;
+            const auto &m = c.crop;
+            entry.crop = QRectF(double(m.left()) / s.info.width, double(m.top()) / s.info.height,
+                                double(s.info.width - m.left() - m.right()) / s.info.width,
+                                double(s.info.height - m.top() - m.bottom()) / s.info.height);
+        } else if (!s.info.ready && s.info.error.isEmpty()) {
+            ready = false;
+            loading = true;
+        }
+        frames.push_back(std::move(entry));
+    }
+    if (!ready) {
+        m_status->setText(loading ? "正在建立帧索引…" : QString("正在定位工程帧 %1…").arg(m_scene.frame));
+        return false;
+    }
+    m_canvas->setSources(std::move(frames));
+    m_presented = m_scene.frame;
+    m_renderDirty = false;
+    int sf = sourceFrame(m_scene.primary, m_scene.frame);
+    if (m_sources[m_scene.primary].info.ready)
+        m_srcFrame->setText(sf < 0 ? "当前播放头在素材范围外" : QString("当前素材帧   %1").arg(sf));
+    const auto [first, last] = playbackRange();
+    m_status->setText(first > last      ? "当前素材没有公共播放区间"
+                      : m_direction > 0 ? "正向播放"
+                      : m_direction < 0 ? "反向播放"
+                                        : "已暂停");
+    return true;
+}
+void ReviewWindow::invalidate() {
+    m_renderDirty = true;
+    m_presented = -1;
+    pump();
+}
+void ReviewWindow::schedule() {
+    if (m_sources.empty()) {
+        m_timer.stop();
+        return;
+    }
+    int interval = m_direction ? 4 : m_renderDirty ? 8 : 180;
+    if (!m_timer.isActive() || m_timer.interval() != interval)
+        m_timer.start(interval);
+}
+void ReviewWindow::pump() {
+    updateMetadata();
+    double now = double(m_clock.nsecsElapsed()) / 1.e6;
+    if (m_direction && !m_renderDirty && now >= m_next) {
+        int next = m_scene.frame + m_direction;
+        auto [first, last] = playbackRange();
+        if (first > last) {
+            setPlayback(0);
+            return;
+        }
+        if (next < first || next > last) {
+            if (!m_scene.loop) {
+                setPlayback(0);
+                return;
+            }
+            next = m_direction > 0 ? first : last;
+            m_audioNeedsSeek = true;
+        }
+        setPosition(next);
+        m_next += 1000. / m_scene.fps;
+        if (m_next < now)
+            m_next = now + 1000. / m_scene.fps;
+    }
+    if (m_renderDirty) {
+        if (present()) {
+            if (m_direction && now >= m_next)
+                m_next = now + 1000. / m_scene.fps;
+        } else if (m_player && m_player->playbackState() == QMediaPlayer::PlayingState)
+            m_player->pause();
+    }
+    if (m_direction && !m_renderDirty)
+        syncAudio(false);
+    if (now - m_statTime >= 450 || m_sources.empty()) {
+        qint64 bytes = 0, frames = 0;
+        for (auto &s : m_sources) {
+            bytes += s.media->cachedBytes();
+            frames += s.media->cachedFrames();
+        }
+        m_cache->setText(QString("已缓存 %1 帧   ·   %2 MiB").arg(frames).arg(bytes / (1 << 20)));
+        m_statTime = qint64(now);
+    }
+    schedule();
+}
+void ReviewWindow::setPosition(int frame) {
+    int before = m_scene.frame;
+    m_scene.frame = std::clamp(frame, m_first, m_last);
+    if (m_scene.frame > before)
+        m_hint = 1;
+    else if (m_scene.frame < before)
+        m_hint = -1;
+    m_renderDirty = true;
+    m_timeline->setFrame(m_scene.frame);
+    QScopedValueRollback guard(m_updating, true);
+    m_frame->setValue(m_scene.frame);
+}
+void ReviewWindow::seek(int frame) {
+    if (m_direction)
+        setPlayback(0);
+    setPosition(frame);
+    pump();
+}
+void ReviewWindow::setPlayback(int direction) {
+    direction = std::clamp(direction, -1, 1);
+    if (direction && (m_sources.empty() ||
+                      std::none_of(m_sources.begin(), m_sources.end(), [](auto &s) { return s.info.ready; })))
+        return;
+    if (direction == m_direction)
+        return;
+    m_direction = direction;
+    m_hint = direction;
+    if (direction) {
+        auto [first, last] = playbackRange();
+        if (first > last) {
+            m_direction = 0;
+            m_status->setText("当前素材没有公共播放区间");
+            return;
+        }
+        if (direction > 0 && (m_scene.frame >= last || m_scene.frame < first))
+            setPosition(first);
+        if (direction < 0 && (m_scene.frame <= first || m_scene.frame > last))
+            setPosition(last);
+    }
+    m_next = m_clock.nsecsElapsed() / 1.e6 + 1000. / m_scene.fps;
+    m_play->setIcon(icon(direction ? Glyph::Pause : Glyph::Play, QColor("#16291e")));
+    m_reverse->setIcon(icon(Glyph::Reverse, direction < 0 ? QColor("#a4ebc0") : QColor("#c6ced0")));
+    m_renderDirty = true;
+    if (direction <= 0)
+        stopAudio();
+    pump();
+}
+void ReviewWindow::stopAudio() {
+    if (m_player)
+        m_player->pause();
+}
+void ReviewWindow::syncAudio(bool force) {
+    int i = m_scene.primary;
+    if (m_direction != 1 || !m_scene.sound || !source(i) || !m_sources[i].info.hasAudio || m_renderDirty ||
+        sourceFrame(i, m_scene.frame) < 0) {
+        stopAudio();
+        return;
+    }
+    if (!m_player) {
+        m_player = new QMediaPlayer(this);
+        m_audio = new QAudioOutput(this);
+        m_player->setAudioOutput(m_audio);
+    }
+    const auto &clip = m_scene.clips[i];
+    if (m_audioPath != clip.path) {
+        m_player->setSource(QUrl::fromLocalFile(clip.path));
+        m_audioPath = clip.path;
+        force = true;
+    }
+    auto state = m_player->mediaStatus();
+    if (state == QMediaPlayer::InvalidMedia)
+        return;
+    qint64 pos =
+        qRound64(1000 * (m_sources[i].info.mediaStartSeconds + m_sources[i].media->timeAtFrame(clip.in) +
+                         clip.phaseSeconds + (double(m_scene.frame) - clip.offset) / m_scene.fps));
+    auto now = m_clock.elapsed();
+    auto paused = m_player->playbackState() != QMediaPlayer::PlayingState;
+    if (force || paused || m_audioNeedsSeek || (now - m_audioCheck >= 350 && std::abs(m_player->position() - pos) > 110)) {
+        m_player->setPosition(qMax<qint64>(0, pos));
+        m_audioCheck = now;
+        m_audioNeedsSeek = false;
+    }
+    if (paused)
+        m_player->play();
+}
+} // namespace fv

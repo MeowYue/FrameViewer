@@ -1,0 +1,506 @@
+#include "app/ReviewWindow.h"
+#include "app/Theme.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QLabel>
+#include <QListWidget>
+#include <QMouseEvent>
+#include <QOpenGLWidget>
+#include <QPushButton>
+#include <QSettings>
+#include <QSlider>
+#include <QSpinBox>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QThread>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+
+using namespace fv;
+
+namespace {
+
+void require(bool condition, const QString &message) {
+    if (!condition) throw std::runtime_error(message.toStdString());
+}
+
+template<typename Predicate>
+void waitFor(Predicate done, const QString &operation, int timeoutMs = 15000) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!done()) {
+        QApplication::processEvents();
+        if (done()) return;
+        require(timer.elapsed() < timeoutMs, "Timed out: " + operation);
+        QThread::msleep(1);
+    }
+}
+
+template<typename Widget>
+Widget *control(ReviewWindow &window, const QString &name) {
+    auto *widget = window.findChild<Widget *>(name);
+    require(widget, "Missing control: " + name);
+    return widget;
+}
+
+void awaitMedia(ReviewWindow &window, int count) {
+    waitFor([&] {
+        for (int i = 0; i < count; ++i) {
+            const auto *source = window.source(i);
+            if (!source) return false;
+            const auto info = source->info();
+            require(info.error.isEmpty(), info.error);
+            if (!info.ready) return false;
+        }
+        return true;
+    }, "indexing input files", 90000);
+}
+
+struct FrameTimes {
+    double commitMs;
+    double drawMs;
+};
+
+class Monitor final : public QObject {
+public:
+    explicit Monitor(ReviewWindow &window) : window_(window), canvas_(control<VideoCanvas>(window, "videoCanvas")) {
+        gpu_ = canvas_->findChild<QOpenGLWidget *>();
+        if (gpu_)
+            connect(gpu_, &QOpenGLWidget::frameSwapped, this, [this] {
+                const int f = window_.presentedFrame();
+                if (f != lastSwap_) ++distinctSwaps_;
+                lastSwap_ = f;
+                ++swaps_;
+            });
+        std::printf("Renderer: %s, canvas %d x %d logical pixels, DPR %.2f\n",
+                    gpu_ ? "OpenGL" : "raster", canvas_->width(), canvas_->height(), canvas_->devicePixelRatioF());
+    }
+
+    FrameTimes seek(int target) {
+        QApplication::processEvents();
+        const int previous = window_.presentedFrame(), before = swaps_;
+        QElapsedTimer timer;
+        timer.start();
+        window_.seek(target);
+        waitFor([&] { return window_.presentedFrame() == target; }, QString("presenting %1").arg(target));
+        double commit = timer.nsecsElapsed() / 1e6;
+        if (gpu_ && previous != target)
+            waitFor([&] { return swaps_ > before && lastSwap_ == target; },
+                    QString("window swap at frame %1").arg(target));
+        else if (!gpu_)
+            canvas_->repaint();
+        return {commit, timer.nsecsElapsed() / 1e6};
+    }
+
+    void awaitDraw(int target) {
+        if (gpu_) waitFor([&] { return lastSwap_ == target; }, "final playback swap");
+    }
+    int distinctSwaps() const { return distinctSwaps_; }
+    bool gpu() const { return gpu_ != nullptr; }
+    QSize size() const { return canvas_->size(); }
+    QImage capture() const { return gpu_ ? gpu_->grabFramebuffer() : canvas_->grab().toImage(); }
+
+private:
+    ReviewWindow &window_;
+    VideoCanvas *canvas_;
+    QOpenGLWidget *gpu_ = nullptr;
+    int swaps_ = 0, lastSwap_ = -2, distinctSwaps_ = 0;
+};
+
+void setProjectRate(ReviewWindow &window, double rate) {
+    auto *selector = control<QComboBox>(window, "fps");
+    const int option = selector->findData(rate);
+    require(option >= 0, "Missing fps option");
+    selector->setCurrentIndex(option);
+    require(window.scene().fps == rate, "Project fps did not update");
+}
+
+// Compare luma in the rendered cells against the actual decoded Y planes at the
+// expected source ordinals. Positions are computed separately from the renderer.
+double bilinearLuma(const VideoFrame &f, double x, double y) {
+    x = std::clamp(x, 0.0, double(f.width - 1));
+    y = std::clamp(y, 0.0, double(f.height - 1));
+    const int x0 = int(x), y0 = int(y);
+    const int x1 = std::min(x0 + 1, f.width - 1), y1 = std::min(y0 + 1, f.height - 1);
+    const auto *top = f.data[0] + y0 * f.stride[0], *bottom = f.data[0] + y1 * f.stride[0];
+    const double tx = x - x0, ty = y - y0;
+    return (top[x0] * (1 - tx) + top[x1] * tx) * (1 - ty) +
+           (bottom[x0] * (1 - tx) + bottom[x1] * tx) * ty;
+}
+
+void verifyTiles(ReviewWindow &window, Monitor &monitor, int projectFrame, const std::vector<int> &ordinals,
+                 double zoom = 0, const QPointF &pan = {}) {
+    monitor.seek(projectFrame);
+    const QImage output = monitor.capture();
+    require(!output.isNull(), "Unable to read the displayed canvas");
+    const int count = int(ordinals.size()), rows = count / 2;
+    const auto viewport = monitor.size();
+    const double scaleX = double(output.width()) / viewport.width();
+    const double scaleY = double(output.height()) / viewport.height();
+    const double cellWidth = (viewport.width() - 1.) / 2.;
+    const double cellHeight = (viewport.height() - rows + 1.) / rows;
+    for (int i = 0; i < count; ++i) {
+        const auto f = window.source(i)->image(ordinals[i]);
+        require(bool(f), QString("Expected frame %1 of clip %2 is missing").arg(ordinals[i]).arg(i));
+        require(f->layout == PixelLayout::Yuv420p || f->layout == PixelLayout::Nv12, "Expected a YUV sample");
+        const auto &crop = window.scene().clips[i].crop;
+        const int width = f->width - crop.left() - crop.right();
+        const int height = f->height - crop.top() - crop.bottom();
+        const double fit = zoom > 0 ? zoom / scaleX : std::min(cellWidth / width, cellHeight / height);
+        const QRectF cell((i % 2) * (cellWidth + 1.), (i / 2) * (cellHeight + 1.), cellWidth, cellHeight);
+        auto x0 = cell.center().x() - width * fit / 2. + pan.x();
+        auto y0 = cell.center().y() - height * fit / 2. + pan.y();
+        if (zoom > 0) {
+            x0 = std::round(x0 * scaleX) / scaleX;
+            y0 = std::round(y0 * scaleY) / scaleY;
+        }
+        const auto visible = cell.adjusted(0, 32, 0, 0).intersected(QRectF(x0, y0, width * fit, height * fit));
+        require(!visible.isEmpty(), "The fixture does not intersect the test viewport");
+        const double kr = f->matrix == YuvMatrix::Bt601 ? .299 : .2126;
+        const double kb = f->matrix == YuvMatrix::Bt601 ? .114 : .0722;
+        double error = 0;
+        int samples = 0;
+        for (int gy = 4; gy < 31; ++gy) for (int gx = 2; gx < 60; ++gx) {
+            const int x = int((visible.left() + (gx + .5) / 64 * visible.width()) * scaleX);
+            const int y = int((visible.top() + (gy + .5) / 32 * visible.height()) * scaleY);
+            const QColor c = output.pixelColor(x, y);
+            const double actual = kr * c.red() + (1 - kr - kb) * c.green() + kb * c.blue();
+            double expected = bilinearLuma(*f, crop.left() + ((x + .5) / scaleX - x0) / fit - .5,
+                                           crop.top() + ((y + .5) / scaleY - y0) / fit - .5);
+            if (!f->fullRange) expected = (expected - 16) * 255.0 / 219;
+            error += std::abs(actual - std::clamp(expected, 0.0, 255.0));
+            ++samples;
+        }
+        // QPainter minification averages a wider footprint than GL bilinear filtering.
+        const double tolerance = monitor.gpu() || fit * scaleX >= 1.0 ? 3.0 : 5.0;
+        require(error / samples < tolerance, QString("Rendered tile %1 differs from source frame %2 at project %3, zoom %4, pan %5/%6: mean luma error %7")
+                .arg(i).arg(ordinals[i]).arg(projectFrame).arg(zoom).arg(pan.x()).arg(pan.y()).arg(error / samples));
+    }
+}
+
+double percentile(std::vector<double> values, double fraction) {
+    std::sort(values.begin(), values.end());
+    return values[size_t(std::ceil(fraction * values.size())) - 1];
+}
+
+void benchmarkSeeks(ReviewWindow &window, Monitor &monitor, int count) {
+    const std::array targets = {2, 8, 30, 39, 54, 71, 43, 12, 3, 56, 64, 22, 15, 28, 67, 41};
+    for (auto target : targets) monitor.seek(target);
+    std::vector<double> commit, draw;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int n = 0; n < int(targets.size()); ++n) {
+            int target = targets[(n + pass * 5) % targets.size()];
+            for (int track = 0; track < count; ++track) {
+                const auto *src = window.source(track);
+                int ordinal = src->frameAtTime(target / window.scene().fps);
+                require(bool(src->image(ordinal)), "Cache miss in measured hot seek set");
+            }
+            const auto result = monitor.seek(target);
+            commit.push_back(result.commitMs);
+            draw.push_back(result.drawMs);
+        }
+    }
+    std::printf("%d-source hot mixed-direction seeks, n=%zu: commit median/p95 %.2f/%.2f ms; %s median/p95 %.2f/%.2f ms\n",
+                count, draw.size(), percentile(commit, .5), percentile(commit,.95),
+                monitor.gpu() ? "window swap" : "raster repaint", percentile(draw,.5), percentile(draw,.95));
+}
+
+void benchmarkPlayback(ReviewWindow &window, Monitor &monitor, int count, int rate, int direction) {
+    setProjectRate(window, rate);
+    const int start = direction > 0 ? 4 : rate + 5;
+    monitor.seek(start);
+    int previous = start, presented = 0;
+    const int firstSwap = monitor.distinctSwaps();
+    QElapsedTimer t; t.start();
+    window.setPlayback(direction);
+    waitFor([&] {
+        const int now = window.presentedFrame();
+        if (now != previous) {
+            require((now - previous) * direction > 0, "Playback reversed direction unexpectedly");
+            ++presented;
+            previous = now;
+        }
+        return (now - start) * direction >= rate;
+    }, "one second of playback", 25000);
+    const double elapsed = t.nsecsElapsed() / 1e9;
+    window.setPlayback(0);
+    monitor.awaitDraw(previous);
+    const double swapElapsed = t.nsecsElapsed() / 1e9;
+    std::printf("%d-source %d fps %s: %d project frames in %.3f s, %.2f observed presented fps",
+                count, rate, direction > 0 ? "forward" : "reverse",
+                std::abs(previous - start), elapsed, presented / elapsed);
+    if (monitor.gpu()) std::printf(", %.2f distinct swapped fps", (monitor.distinctSwaps() - firstSwap) / swapElapsed);
+    std::puts("");
+}
+
+void selectMode(ReviewWindow &window, CompareMode mode, const QString &label) {
+    const auto buttons = window.findChildren<QPushButton *>();
+    const auto it = std::find_if(buttons.begin(), buttons.end(), [&](auto *b) {
+        return b->property("role").toString() == "mode" && b->text() == label;
+    });
+    require(it != buttons.end(), "Missing comparison button");
+    (*it)->click();
+    require(window.scene().mode == int(mode) && control<VideoCanvas>(window, "videoCanvas")->mode() == mode,
+            "Comparison mode did not reach the canvas");
+}
+
+void canvasMouse(VideoCanvas &canvas, QEvent::Type type, QPointF position, Qt::MouseButton button,
+                 Qt::MouseButtons buttons, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+    QMouseEvent event(type, position, QPointF(canvas.mapToGlobal(position.toPoint())),
+                      button, buttons, modifiers);
+    QApplication::sendEvent(&canvas, &event);
+}
+
+void inspectZoom(ReviewWindow &window, Monitor &monitor) {
+    auto *canvas = control<VideoCanvas>(window, "videoCanvas");
+    const std::vector<int> ordinals{28,50,20,20};
+    auto *zoom = control<QComboBox>(window, "zoom");
+    for (double scale : {.5, 1., 2.}) {
+        zoom->setCurrentIndex(zoom->findData(scale));
+        require(canvas->zoom() == scale, "Zoom selector did not update the canvas");
+        verifyTiles(window, monitor, 20, ordinals, scale);
+    }
+    zoom->setCurrentIndex(zoom->findData(1.));
+    auto drag = [&](Qt::MouseButton button, Qt::KeyboardModifiers modifiers, QPoint delta) {
+        const QPointF start(canvas->rect().center());
+        canvasMouse(*canvas, QEvent::MouseButtonPress, start, button, button, modifiers);
+        canvasMouse(*canvas, QEvent::MouseMove, start + delta, Qt::NoButton, button, modifiers);
+        canvasMouse(*canvas, QEvent::MouseButtonRelease, start + delta, button, Qt::NoButton, modifiers);
+    };
+    drag(Qt::MiddleButton, Qt::NoModifier, {45,-26});
+    verifyTiles(window, monitor, 20, ordinals, 1, {45,-26});
+    drag(Qt::LeftButton, Qt::AltModifier, {-12,15});
+    verifyTiles(window, monitor, 20, ordinals, 1, {33,-11});
+    canvasMouse(*canvas, QEvent::MouseButtonDblClick, canvas->rect().center(), Qt::LeftButton, Qt::LeftButton);
+    require(canvas->zoom() == 0 && zoom->currentData().toDouble() == 0, "Double click did not reset inspection zoom");
+    verifyTiles(window, monitor, 20, ordinals);
+}
+
+int selectedSourceOrdinal(ReviewWindow &window) {
+    for (const auto *label : window.findChildren<QLabel *>()) {
+        const auto text = label->text().simplified();
+        if (text.startsWith("当前素材帧 ")) return text.section(' ', -1).toInt();
+    }
+    return -1;
+}
+
+bool hasStatus(ReviewWindow &window, const QString &text) {
+    for (const auto *label : window.findChildren<QLabel *>())
+        if (label->text() == text) return true;
+    return false;
+}
+
+void checkIntervalsAndShortcuts(ReviewWindow &window) {
+    auto *list = control<QListWidget>(window, "sources");
+    list->setCurrentRow(0);
+    selectMode(window, CompareMode::Tiles, "并排");
+    auto *offset = control<QSpinBox>(window, "clipOffset");
+    const int originalOffset = offset->value();
+    window.raise();
+    window.activateWindow();
+    // Qt's synthetic key events stay inside this process. Select the test
+    // window explicitly even when another macOS app owns the menu bar.
+    QApplication::setActiveWindow(&window);
+    offset->setFocus();
+    offset->selectAll();
+    QTest::keyClicks(offset, "1234");
+    require(offset->text() == "1234" && window.scene().mode == int(CompareMode::Tiles),
+            "View shortcuts consumed digits inside an active spin box");
+    QTest::keyClick(offset, Qt::Key_Return);
+    require(window.scene().clips[0].offset == 1234, "The typed offset was not committed");
+    offset->setValue(originalOffset);
+    list->setFocus();
+
+    Monitor monitor(window);
+    monitor.seek(46);
+    QTest::keyClick(window.windowHandle(), Qt::Key_I);
+    require(window.scene().clips[0].in == 55 && window.scene().clips[0].offset == 46,
+            QString("I shortcut did not trim: in=%1 offset=%2 primary=%3 source=%4 focusWidget=%5 active=%6")
+                .arg(window.scene().clips[0].in).arg(window.scene().clips[0].offset).arg(window.scene().primary)
+                .arg(selectedSourceOrdinal(window)).arg(QApplication::focusWidget() ? QApplication::focusWidget()->objectName() : "-")
+                .arg(window.isActiveWindow()));
+    monitor.seek(48);
+    QTest::keyClick(window.windowHandle(), Qt::Key_O);
+    require(window.scene().clips[0].out == 57, "O shortcut failed to set the inclusive out point");
+    auto *scope = control<QPushButton>(window, "overlapScope");
+    scope->click();
+    require(window.scene().overlapOnly, "Overlap range control did not toggle");
+    QPushButton *loop = nullptr;
+    for (auto *b : window.findChildren<QPushButton *>())
+        if (b->accessibleName() == "循环播放") loop = b;
+    require(loop, "Missing loop control");
+    if (!loop->isChecked()) loop->click();
+    monitor.seek(29);
+    window.setPlayback(1);
+    require(window.currentFrame() == 46, "Overlap playback did not start at the intersection");
+    bool sawLast = false;
+    waitFor([&] {
+        const int f = window.currentFrame();
+        require(f >= 46 && f <= 48, "Loop playback escaped its inclusive intersection");
+        sawLast |= f == 48;
+        return sawLast && f == 46;
+    }, "looping across the overlap end");
+    window.setPlayback(0);
+    loop->click();
+    monitor.seek(47);
+    window.setPlayback(1);
+    waitFor([&] { return window.presentedFrame() == 48 && hasStatus(window, "已暂停"); },
+            "stopping at inclusive overlap end");
+    offset->setValue(1000);
+    const int before = window.currentFrame();
+    window.setPlayback(1);
+    require(window.currentFrame() == before && hasStatus(window, "当前素材没有公共播放区间"),
+            "Empty overlap did not leave the transport stopped");
+}
+
+void checkInvalidInput(ReviewWindow &window, QTemporaryDir &temp) {
+    const auto before = window.scene();
+    const auto *first = window.source(0);
+    const auto badProject = temp.filePath("invalid.frameview");
+    QFile file(badProject);
+    require(file.open(QIODevice::WriteOnly) && file.write("invalid") == 7, "Could not write invalid fixture");
+    file.close();
+    QString error;
+    require(!window.openProject(badProject, error) && !error.isEmpty(), "Invalid project was accepted");
+    require(window.source(0) == first && window.scene().frame == before.frame &&
+            window.scene().clips.size() == before.clips.size() &&
+            window.scene().clips[0].offset == before.clips[0].offset, "Invalid project replaced the open scene");
+    const QString missing = temp.filePath("missing.mp4");
+    window.addMedia({missing, badProject});
+    waitFor([&] {
+        return !window.source(4)->info().error.isEmpty() && !window.source(5)->info().error.isEmpty();
+    }, "reporting missing and unreadable media");
+    require(window.source(0) == first && first->info().ready, "Broken media interrupted valid source tracks");
+}
+
+void review(ReviewWindow &window, const QString &root) {
+    QDir media(QDir(root).filePath("ExampleVideos"));
+    QStringList paths;
+    for (const auto &filename : {"frame24.mp4", "frame60.mp4", "reference24.mp4",
+                                 "long24.mp4"}) {
+        const auto path = media.absoluteFilePath(filename);
+        require(QFileInfo(path).isFile(), "Missing sample: " + path);
+        paths.append(path);
+    }
+    QTemporaryDir temp;
+    require(temp.isValid(), "Could not create temporary project directory");
+    window.resize(1240, 760);
+    window.show();
+    QElapsedTimer open; open.start();
+    window.openPaths(paths.mid(0,2));
+    awaitMedia(window, 2);
+    waitFor([&] { return window.presentedFrame() == 0; }, "first frame");
+    std::printf("Two-source open to first committed frame: %.1f ms\n", open.nsecsElapsed()/1e6);
+    Monitor monitor(window);
+    selectMode(window, CompareMode::Tiles, "并排");
+    setProjectRate(window, 24);
+    require(window.source(0)->info().frameCount == 124 && window.source(1)->info().frameCount == 311,
+            "Unexpected 24/60 fps sample frame counts");
+    verifyTiles(window, monitor, 17, {17, 42});
+    verifyTiles(window, monitor, 42, {42, 105});
+    benchmarkSeeks(window, monitor, 2);
+    benchmarkPlayback(window, monitor, 2, 24, 1);
+    benchmarkPlayback(window, monitor, 2, 60, 1);
+    benchmarkPlayback(window, monitor, 2, 24, -1);
+    setProjectRate(window, 24);
+
+    window.addMedia(paths.mid(2));
+    awaitMedia(window, 4);
+    require(window.source(2)->info().frameCount == 124 && window.source(3)->info().frameCount == 495,
+            "Unexpected reference clip frame counts");
+    selectMode(window, CompareMode::Tiles, "并排");
+    verifyTiles(window, monitor, 59, {59,147,59,59});
+    verifyTiles(window, monitor, 7, {7,17,7,7});
+    benchmarkSeeks(window, monitor, 4);
+    benchmarkPlayback(window, monitor, 4, 24, 1);
+    benchmarkPlayback(window, monitor, 4, 60, 1);
+    setProjectRate(window, 24);
+
+    auto *list = control<QListWidget>(window, "sources");
+    list->setCurrentRow(0);
+    control<QSpinBox>(window, "clipIn")->setValue(5);
+    control<QSpinBox>(window, "clipOut")->setValue(69);
+    control<QSpinBox>(window, "clipOffset")->setValue(-3);
+    control<QSpinBox>(window, "crop0")->setValue(150);
+    control<QSpinBox>(window, "crop1")->setValue(24);
+    control<QSpinBox>(window, "crop2")->setValue(180);
+    control<QSpinBox>(window, "crop3")->setValue(12);
+    verifyTiles(window, monitor, 20, {28,50,20,20});
+    inspectZoom(window, monitor);
+    control<QSpinBox>(window, "anchorFrame")->setValue(29);
+    control<QPushButton>(window, "alignFrame")->click();
+    require(window.scene().clips[0].offset == -4, "Align to playhead produced the wrong offset");
+    verifyTiles(window, monitor, 21, {30,52,21,21});
+    list->setCurrentRow(1);
+    monitor.seek(40);
+    control<QSpinBox>(window, "anchorFrame")->setValue(1);
+    control<QPushButton>(window, "alignFrame")->click();
+    verifyTiles(window, monitor, 40, {49,1,40,40});
+    require(selectedSourceOrdinal(window) == 1, "60 fps source anchor missed frame 1 on a 24 fps timeline");
+    selectMode(window, CompareMode::Single, "单画面");
+    selectMode(window, CompareMode::Wipe, "擦除");
+    selectMode(window, CompareMode::Overlay, "叠化");
+    control<QSlider>(window, "")->setValue(37);
+    const QString path = temp.filePath("对比.frameview");
+    QString error;
+    require(window.writeProject(path, error), error);
+    const Scene saved = window.scene();
+    ReviewWindow reopened;
+    reopened.resize(window.size());
+    reopened.show();
+    require(reopened.openProject(path, error), error);
+    awaitMedia(reopened, 4);
+    waitFor([&] { return reopened.presentedFrame() == saved.frame; }, "project reopen");
+    const auto &restored = reopened.scene();
+    require(restored.clips.size() == 4 && restored.clips[0].path == paths[0] &&
+            restored.clips[0].in == 5 && restored.clips[0].out == 69 && restored.clips[0].offset == -4 &&
+            restored.clips[0].crop == QMargins(150,24,180,12) && restored.frame == saved.frame &&
+            restored.fps == saved.fps && restored.mode == int(CompareMode::Overlay) &&
+            std::abs(restored.mix - .37) < 1e-8, "Project round-trip lost review settings");
+    require(restored.primary == 1 && selectedSourceOrdinal(reopened) == 1,
+            "Project reopen lost the sub-frame alignment of the 60 fps source");
+    const auto screenshot = qEnvironmentVariable("FRAMEVIEWER_TEST_SCREENSHOT");
+    if (!screenshot.isEmpty()) {
+        selectMode(reopened, CompareMode::Tiles, "并排");
+        Monitor capture(reopened);
+        capture.seek(52);
+        require(reopened.grab().save(screenshot), "Could not write requested screenshot");
+    }
+    checkIntervalsAndShortcuts(reopened);
+    checkInvalidInput(reopened, temp);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    VideoCanvas::configureGraphics();
+    QApplication app(argc, argv);
+    applyTheme(app);
+    try {
+        const auto args = app.arguments();
+        require(args.size() == 2, "Usage: review_test <FrameViewer source directory>");
+        QTemporaryDir settingsDir;
+        require(settingsDir.isValid(), "Could not create temporary preferences directory");
+        app.setOrganizationName("FrameViewerTests");
+        app.setApplicationName("ReviewIntegration");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+        ReviewWindow window;
+        review(window, args.at(1));
+        std::puts("FrameViewer review integration checks passed.");
+        return 0;
+    } catch (const std::exception &ex) {
+        std::fprintf(stderr, "FrameViewer integration failure: %s\n", ex.what());
+        return 1;
+    }
+}

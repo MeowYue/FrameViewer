@@ -1,0 +1,6 @@
+.DS_Store
+.deps/
+build*/
+dist/
+vcpkg_installed/
+CMakeUserPresets.json
