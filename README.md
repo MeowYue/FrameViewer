@@ -63,6 +63,12 @@ open dist/FrameViewer.app
 
 在其他 Mac 上，可从 Qt 安装器选择 Qt 6.8.x 的桌面组件和 Qt Multimedia，安装 Ninja、CMake、带头文件和动态库的 FFmpeg 8.x，将上面两个路径分别换成 FFmpeg SDK 和 Qt SDK 的根目录。打包脚本从构建配置读取这两个位置，复制依赖、生成 Finder 图标、签名并校验动态链接。运行时无需安装 SDK。
 
+## 下载 Windows 测试包
+
+进入仓库的 [Windows x64 工作流](https://github.com/MeowYue/FrameViewer/actions/workflows/windows.yml)，选择一次成功的运行，在页面底部的 **Artifacts** 下载 `FrameViewer-windows-x64`。将 ZIP 完整解压后运行 `FrameViewer.exe`，Qt 插件与 DLL 须保留在包内原有位置。每份构建产物保留 7 天。
+
+有写入权限的成员可以在工作流页面选择 **Run workflow**，指定 `main` 并开始构建。流程使用标准 Windows Server 2022 x64 运行器和 MSVC，执行两项 CTest 测试，并在清除开发工具路径后启动打包好的程序。界面回归使用 Qt 离屏模式，桌面显卡的播放性能需要在目标电脑上测量。
+
 ## Windows x64 构建
 
 在有仓库读取权限的 GitHub 账号下克隆项目。已克隆的工作目录使用 `git pull --ff-only` 更新。
