@@ -45,7 +45,9 @@
 | OpenGL / Qt | 同一组着色器和纹理上传逻辑支持两端，显卡需要支持桌面 OpenGL 3.2。无合适上下文时可切换到软件画布。Apple 已将 OpenGL 标为弃用，将来要提高零拷贝和硬解性能，可在现有画布接口后分别接 Metal、Direct3D，索引与工程格式可沿用。[Qt OpenGL 控件](https://doc.qt.io/qt-6.8/qopenglwidget.html) · [Apple 图形 API 迁移说明](https://developer.apple.com/documentation/apple-silicon/porting-your-macos-apps-to-apple-silicon) |
 | 打包与验证 | Mac 使用 `macdeployqt` 生成应用包，Windows 使用 `windeployqt` 收集 DLL 和插件。平台差异主要集中于打包、音频后端和显卡驱动。在 Windows 上应以同一批素材复测帧号、回拖和多路播放。[macOS 部署](https://doc.qt.io/qt-6.8/macos-deployment.html) · [Windows 部署](https://doc.qt.io/qt-6.8/windows-deployment.html) |
 
-本次 macOS 包为 arm64，部署目标 macOS 13，在本机 macOS 27 上验证。Windows 提供 x64 构建与打包入口，尚未经 Windows 真机运行验证。Mac 包使用本地 ad-hoc 签名，公开分发时需要单独完成 Developer ID 签名和公证。
+本次 macOS 包为 arm64，部署目标 macOS 13，在本机 macOS 27 上验证。Windows x64 版已在 Windows Server 2022 上用 MSVC 编译并打包，两项回归测试和便携包独立启动检查均已通过。Windows 11 实机显卡性能与音频体验仍待验证。[首次 Windows 构建记录](https://github.com/MeowYue/FrameViewer/actions/runs/46338410986)
+
+Mac 包使用本地 ad-hoc 签名，公开分发时需要单独完成 Developer ID 签名和公证。
 
 ## macOS 构建
 
