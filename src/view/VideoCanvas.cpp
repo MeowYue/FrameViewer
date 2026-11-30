@@ -15,6 +15,7 @@
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVector4D>
+#include <QWindow>
 
 extern "C" {
 #include <libavutil/pixfmt.h>
@@ -52,6 +53,7 @@ struct PencilGesture {
 
 struct CanvasScene {
     std::vector<CanvasSource> sources;
+    quint64 videoRevision = 0, displayedRevision = 0;
     ViewportTool tool = ViewportTool::Scrub;
     int selected = -1;
     CompareMode mode = CompareMode::Single;
@@ -164,7 +166,29 @@ public:
         : QOpenGLWidget(parent), scene_(scene), fallback_(std::move(fallback)), canvas_(parent) {
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setFocusPolicy(Qt::NoFocus);
+#ifdef Q_OS_WIN
+        // We clear the entire target ourselves, after the compositor's read fence.
+        setUpdateBehavior(QOpenGLWidget::PartialUpdate);
+        connect(this, &QOpenGLWidget::aboutToCompose, this, [this] {
+            if (!paintPending_) return;
+            // Qt hands this shared FBO to a second WGL context. glFlush only
+            // submits the producer's draw, and some Windows drivers still
+            // sample its previous contents. Finish once per new paint.
+            makeCurrent();
+            if (QOpenGLContext::currentContext() == context())
+                glFinish();
+            paintPending_ = false;
+        });
+#else
         setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+#endif
+        connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+#ifdef Q_OS_WIN
+            fenceCompositorRead();
+#endif
+            // UI-only swaps also emit this signal. Only acknowledge what paintGL actually drew.
+            scene_.displayedRevision = drawnRevision_;
+        });
     }
 
     ~GpuSurface() override { releaseResources(); }
@@ -258,6 +282,15 @@ protected:
     }
 
     void paintGL() override {
+#ifdef Q_OS_WIN
+        if (compositorRead_) {
+            // GPU-side wait. Do not overwrite the FBO while the previous
+            // top-level window draw is still sampling it.
+            glWaitSync(compositorRead_, 0, GL_TIMEOUT_IGNORED);
+            glDeleteSync(compositorRead_);
+            compositorRead_ = nullptr;
+        }
+#endif
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -323,9 +356,31 @@ protected:
         glDisable(GL_SCISSOR_TEST);
         glBindVertexArray(0);
         program_->release();
+        drawnRevision_ = scene_.videoRevision;
+#ifdef Q_OS_WIN
+        paintPending_ = true;
+#endif
     }
 
 private:
+#ifdef Q_OS_WIN
+    void fenceCompositorRead() {
+        auto *consumer = QOpenGLContext::currentContext();
+        if (!consumer || !context() || consumer == context() || !QOpenGLContext::areSharing(consumer, context()))
+            return;
+        auto *gl = consumer->extraFunctions();
+        if (!consumer->getProcAddress("glFenceSync")) {
+            gl->glFinish();
+            return;
+        }
+        if (compositorRead_) gl->glDeleteSync(compositorRead_);
+        compositorRead_ = gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (compositorRead_) gl->glFlush();
+        else gl->glFinish();
+    }
+    GLsync compositorRead_ = nullptr;
+    bool paintPending_ = false;
+#endif
     static int planeCount(PixelLayout layout) {
         if (layout == PixelLayout::Rgba) return 1;
         return layout == PixelLayout::Nv12 ? 2 : 3;
@@ -380,8 +435,14 @@ private:
 
     void releaseResources() {
         disconnect(cleanupConnection_);
-        if (!context() || !context()->isValid()) return;
-        makeCurrent();
+        const bool valid = context() && context()->isValid();
+        if (valid) makeCurrent();
+#ifdef Q_OS_WIN
+        if (compositorRead_ && valid) glDeleteSync(compositorRead_);
+        compositorRead_ = nullptr;
+        paintPending_ = false;
+#endif
+        if (!valid) return;
         for (auto &slot : frames_) glDeleteTextures(3, slot.textures.data());
         frames_.clear();
         if (vao_) glDeleteVertexArrays(1, &vao_);
@@ -396,6 +457,7 @@ private:
     GraphicsInfo info_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
     std::vector<TextureFrame> frames_;
+    quint64 drawnRevision_ = 0;
     GLuint vao_ = 0;
     int origin_, axes_, crop_, turns_, layoutId_, coefficients_, yuvScale_, opacity_;
     QMetaObject::Connection cleanupConnection_;
@@ -723,9 +785,16 @@ void VideoCanvas::setSources(std::vector<CanvasSource> sources) {
     }
     if (!sourcesChanged && !overlayChanged && !framesChanged) return;
     if (sourcesChanged) cancelGesture();
+    if (sourcesChanged || framesChanged) ++d->scene.videoRevision;
     if (sources.empty()) d->scene.canvasOffset = {};
     d->scene.sources = std::move(sources);
     repaintSurfaces(sourcesChanged || overlayChanged);
+}
+
+bool VideoCanvas::awaitingVideoPresentation() const {
+    if (d->scene.displayedRevision == d->scene.videoRevision || !isVisible()) return false;
+    const auto *handle = window()->windowHandle();
+    return handle && handle->isExposed();
 }
 
 void VideoCanvas::setAnnotations(const Annotations &annotations) {
@@ -862,6 +931,7 @@ void VideoCanvas::paintEvent(QPaintEvent *) {
         p.drawImage(QRectF(-0.5, -0.5, 1, 1), image, crop);
         p.restore();
     }
+    d->scene.displayedRevision = d->scene.videoRevision;
 }
 
 void VideoCanvas::resizeEvent(QResizeEvent *event) {

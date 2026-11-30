@@ -203,6 +203,7 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     stopAudio();
     m_canvas->setSources({});
     m_sources.clear();
+    ++m_reviewRevision;
     m_scene = std::move(scene);
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
@@ -273,6 +274,7 @@ void ReviewWindow::newProject() {
     stopAudio();
     m_canvas->setSources({});
     m_sources.clear();
+    ++m_reviewRevision;
     m_scene = {};
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
@@ -297,6 +299,7 @@ void ReviewWindow::closeEvent(QCloseEvent *event) {
         event->ignore();
 }
 void ReviewWindow::markDirty() {
+    ++m_reviewRevision;
     if (!m_dirty) {
         m_dirty = true;
         updateTitle();

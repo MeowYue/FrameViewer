@@ -27,6 +27,7 @@ $stage = Join-Path $parent (".frameviewer-" + [guid]::NewGuid().ToString("N"))
 $null = New-Item -Path $stage -ItemType Directory
 try {
     Copy-Item -LiteralPath $exe -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $release 'FrameViewerMcp.exe') -Destination $stage
     $runtimeDlls | Copy-Item -Destination $stage
     & $deployer --release --no-translations (Join-Path $stage "FrameViewer.exe")
     if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }

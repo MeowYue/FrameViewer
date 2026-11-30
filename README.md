@@ -25,6 +25,33 @@
 
 笔迹、颜色、线宽与 Ghosting 设置随 `.frameview` 一起保存。带手绘数据的工程需要 FrameViewer 0.2 或更新版本。调整工程帧率时，标记按时间换算到最近的工程帧。若多帧落到同一帧，会保留所有笔迹。
 
+## 让 Codex 查看对比画面
+
+打开 FrameViewer 0.3 或更新版本后，Codex 和其他支持 MCP stdio 的本地客户端可以操作这个窗口。播放器与随包提供的 `FrameViewerMcp` 通过当前用户的本机套接字或 Windows 命名管道通信。一次打开多个播放器时，最先取得连接的窗口响应请求。用 `get_state` 可以核对工程路径和素材。
+
+在 Mac 上，从源码仓库根目录运行以下命令注册已经打包的播放器。若把 App 移到「应用程序」，把命令路径相应改为 `/Applications/FrameViewer.app/Contents/MacOS/FrameViewerMcp`。
+
+```sh
+codex mcp add frameviewer -- "$PWD/dist/FrameViewer.app/Contents/MacOS/FrameViewerMcp"
+```
+
+在 Windows 上，打开解压后的便携包目录，从 PowerShell 注册同目录的程序。
+
+```powershell
+codex mcp add frameviewer -- (Resolve-Path .\FrameViewerMcp.exe).Path
+```
+
+在能使用该 MCP 的 Codex 对话里，可以直接说「用 FrameViewer 把当前工程的 A 和 B 并排，给我看第 40 帧和第 46 帧，比较手腕的位置」。可用工具如下。
+
+| 工具 | 在播放器里的效果 |
+| --- | --- |
+| `get_state` | 读取工程帧率、播放头、已提交的工程帧、各素材路径和对应源帧号。 |
+| `open_project` | 按绝对路径打开一个 `.frameview`。当前工程有未保存修改时会提示先在窗口处理。 |
+| `add_media` | 按给定顺序追加本机视频。 |
+| `set_compare` | 选择单画面、并排、擦除或叠化。可指定从 0 开始的主素材和参考素材编号，以及 0 至 1 的混合比例。 |
+| `seek_frame` | 暂停并定位到指定工程帧，等待可见素材就绪。 |
+| `capture_viewport` | 暂停后返回当前或指定工程帧的 PNG，包含素材变换、裁切、笔迹和 Ghosting。默认最大宽度 1280 像素，可调至 2048。 |
+
 ## 性能与媒体格式
 
 解封装、索引和解码均在本地完成。每个素材在自己的工作线程上读取视频。拖动时优先响应新的请求，缓存命中时可直接拿到解码帧。常用的 YUV420p 和 NV12 格式以原始平面缓存在内存中，由 GPU 完成颜色转换以及缩放和合成。多路对比的内存开销取决于画面尺寸、帧率和缓存预算。对比画面的各路目标帧全部就绪后一起提交。MP4 / MOV 的常用编码优先从容器样本建立索引。部分其他格式需要在首次打开时完整扫描解码，以取得可靠的展示顺序与时间戳。

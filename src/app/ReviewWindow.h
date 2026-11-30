@@ -43,17 +43,25 @@ class ReviewWindow final : public QMainWindow {
     void setPlayback(int direction);
 
   protected:
+    bool event(QEvent *event) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override;
+#endif
     bool eventFilter(QObject *object, QEvent *event) override;
     void closeEvent(QCloseEvent *) override;
 
   private:
+    friend class ReviewControl;
     struct Source {
         std::unique_ptr<VideoSource> media;
         VideoInfo info;
     };
     Scene m_scene;
+    quint64 m_reviewRevision = 0;
     std::vector<Source> m_sources;
     QString m_path;
+    bool m_displayRefreshQueued = false;
+    void scheduleDisplayRefresh();
     bool m_dirty = false, m_followRate = true, m_updating = false, m_renderDirty = true;
     bool m_editReference = false;
     int m_scrubStartFrame = 0;

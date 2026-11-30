@@ -28,6 +28,7 @@ struct VideoFrame {
 
 struct VideoInfo {
     bool ready = false;
+    quint64 indexRevision = 0;
     QString error;
     int width = 0;
     int height = 0;
@@ -47,6 +48,7 @@ public:
     VideoSource &operator=(const VideoSource &) = delete;
 
     VideoInfo info() const;
+    bool hasIndex(quint64 revision) const;
     void request(int frame, int direction = 0);
     std::shared_ptr<const VideoFrame> image(int frame) const;
     // Source-relative presentation time; out-of-range queries clamp at each end.

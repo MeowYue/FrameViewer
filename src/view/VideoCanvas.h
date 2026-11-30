@@ -43,6 +43,7 @@ public:
     ~VideoCanvas() override;
 
     void setSources(std::vector<CanvasSource> sources);
+    bool awaitingVideoPresentation() const;
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
     void setTool(ViewportTool tool);

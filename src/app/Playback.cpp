@@ -23,7 +23,7 @@ bool ReviewWindow::updateMetadata() {
         if (!s.info.error.isEmpty())
             continue;
         auto next = s.media->info();
-        if (next.ready == s.info.ready && next.error == s.info.error &&
+        if (next.ready == s.info.ready && next.indexRevision == s.info.indexRevision && next.error == s.info.error &&
             next.frameCount == s.info.frameCount && next.durationSeconds == s.info.durationSeconds)
             continue;
         s.info = next;
@@ -103,6 +103,11 @@ bool ReviewWindow::present() {
             ready = false;
             loading = true;
         }
+        // A worker can replace a container index with decoded timestamps during
+        // the separate time lookup and cache read above. Keep the last complete
+        // picture until all ordinals belong to the same index we mapped against.
+        if (s.info.ready && !s.media->hasIndex(s.info.indexRevision))
+            ready = false;
         frames.push_back(std::move(entry));
     }
     if (!ready) {
@@ -144,7 +149,7 @@ void ReviewWindow::schedule() {
 void ReviewWindow::pump() {
     updateMetadata();
     double now = double(m_clock.nsecsElapsed()) / 1.e6;
-    if (m_direction && !m_renderDirty && now >= m_next) {
+    if (m_direction && !m_renderDirty && now >= m_next && !m_canvas->awaitingVideoPresentation()) {
         int next = m_scene.frame + m_direction;
         auto [first, last] = playbackRange();
         if (first > last) {

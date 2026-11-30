@@ -1,6 +1,7 @@
 #include "app/Diagnostics.h"
 #include "app/Icons.h"
 #include "app/ReviewWindow.h"
+#include "app/ReviewControl.h"
 #include "app/Theme.h"
 #include <QApplication>
 #include <QFileInfo>
@@ -45,6 +46,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     fv::ReviewWindow window;
+    fv::ReviewControl control(window);
     app.window = &window;
     app.setWindowIcon(fv::brandIcon());
     QStringList files = app.pending;

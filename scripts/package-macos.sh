@@ -14,6 +14,7 @@ qt="$(cd "$(cache_path Qt6_DIR)/../../.." && pwd)"
 fflib="$(dirname "$(cache_path FFMPEG_AVFORMAT_LIBRARY)")"
 ditto "$build/FrameViewer.app" "$app"
 contents="$app/Contents"
+cp "$build/FrameViewerMcp" "$contents/MacOS/"
 mkdir -p "$contents/Resources"
 ditto "$root/packaging/licenses" "$contents/Resources/licenses"
 cp "$root/packaging/THIRD-PARTY.txt" "$contents/Resources/"
@@ -42,7 +43,7 @@ for plugin in platforms/libqcocoa.dylib styles/libqmacstyle.dylib multimedia/lib
     cp "$qt/plugins/$plugin" "$contents/PlugIns/$plugin"
     plugin_args+=("-executable=$contents/PlugIns/$plugin")
 done
-"$qt/bin/macdeployqt" "$app" -no-plugins "-libpath=$fflib" "-libpath=$qt/lib" \
+"$qt/bin/macdeployqt" "$app" -no-plugins "-executable=$contents/MacOS/FrameViewerMcp" "-libpath=$fflib" "-libpath=$qt/lib" \
     "${plugin_args[@]}" -always-overwrite -codesign=-
 cat >"$contents/Resources/qt.conf" <<'QTCONF'
 [Paths]

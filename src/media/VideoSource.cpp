@@ -461,6 +461,7 @@ struct VideoSource::Impl {
         reader.open();
         std::lock_guard lock(mutex);
         target = std::clamp(target, 0, meta.frameCount - 1);
+        meta.indexRevision = info.indexRevision + 1;
         index = std::move(idx);
         info = std::move(meta);
         trim();
@@ -617,6 +618,12 @@ VideoInfo VideoSource::info() const
 {
     std::lock_guard lock(impl->mutex);
     return impl->info;
+}
+
+bool VideoSource::hasIndex(quint64 revision) const
+{
+    std::lock_guard lock(impl->mutex);
+    return impl->info.ready && impl->info.indexRevision == revision;
 }
 
 void VideoSource::request(int frame, int direction)

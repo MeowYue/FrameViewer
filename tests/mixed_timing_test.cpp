@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QProcess>
 #include <QPushButton>
 #include <QSettings>
@@ -64,7 +65,9 @@ QString makeFixture(const QTemporaryDir &dir, const QString &ffmpeg, const QStri
     if (variable)
         args << "-vf" << "setpts='floor(N/4)*400+if(eq(mod(N,4),0),0,if(eq(mod(N,4),1),17,if(eq(mod(N,4),2),130,347)))'"
              << "-enc_time_base" << "1:1000";
-    args << "-fps_mode" << "passthrough" << "-c:v" << "mpeg4" << "-g" << "1" << "-q:v" << "1"
+    args << "-fps_mode" << "passthrough" << "-c:v" << "mpeg4" << "-g" << (variable ? "1" : "12");
+    if (!variable) args << "-bf" << "2";
+    args << "-q:v" << "1"
          << "-video_track_timescale" << clock << path;
     run(ffmpeg, args);
     const auto probe = QJsonDocument::fromJson(run(ffprobe, {"-v", "error", "-select_streams", "v:0",
@@ -107,8 +110,7 @@ void awaitFrame(fv::ReviewWindow &window, int frame) {
 // Compare actual tile pixels against authored source PTS, using integer clocks.
 // The VFR in-point holds before placement. At project frame 10 (19000/1001),
 // source frame 3 was aligned exactly, with an in-point offset between project ticks.
-void verifyTiles(fv::ReviewWindow &window, int frame, int rateNumerator) {
-    awaitFrame(window, frame);
+void verifyPixels(fv::ReviewWindow &window, int frame, int rateNumerator) {
     auto *canvas = control<fv::VideoCanvas>(window, "videoCanvas");
     const QImage image = canvas->grab().toImage();
     require(!image.isNull(), "Failed to capture both presented tiles");
@@ -128,6 +130,77 @@ void verifyTiles(fv::ReviewWindow &window, int frame, int rateNumerator) {
     }
 }
 
+void checkTransportOrder(fv::ReviewWindow &window) {
+    auto *canvas = control<fv::VideoCanvas>(window, "videoCanvas");
+    auto waitFor = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done()) {
+            QApplication::processEvents();
+            require(timer.elapsed() < 10000, "Timed out awaiting transport paint");
+            QThread::msleep(1);
+        }
+    };
+    window.seek(4);
+    awaitFrame(window, 4);
+    waitFor([&] { return !canvas->awaitingVideoPresentation(); });
+    std::printf("Playback order on %s (%s)\n", qPrintable(QGuiApplication::platformName()),
+                canvas->graphicsInfo().backend == fv::GraphicsBackend::OpenGL ? "OpenGL" : "raster");
+    // Delay the actual surface while timers and decoding keep running, like a
+    // busy remote Windows desktop. A scheduled QWidget update is not a paint.
+    canvas->setUpdatesEnabled(false);
+    window.setPlayback(1);
+    QElapsedTimer blocked;
+    blocked.start();
+    waitFor([&] { return blocked.elapsed() >= 330; });
+    require(window.currentFrame() == 5 && window.presentedFrame() == 5,
+            "Transport advanced past a frame whose video surface was still blocked");
+    window.setPlayback(0);
+    canvas->setUpdatesEnabled(true);
+    waitFor([&] { return !canvas->awaitingVideoPresentation(); });
+    verifyPixels(window, 5, 19000);
+
+    for (int direction : {1, -1}) {
+        int previous = window.currentFrame();
+        const int stop = previous + 14 * direction;
+        window.setPlayback(direction);
+        waitFor([&] {
+            const int frame = window.presentedFrame();
+            if (frame == previous || canvas->awaitingVideoPresentation()) return false;
+            require(frame == previous + direction, "An out-of-order frame appeared during playback");
+            verifyPixels(window, frame, 19000);
+            previous = frame;
+            return frame == stop;
+        });
+        window.setPlayback(0);
+    }
+
+    // Deliver batches of native-coordinate scrub moves before the next paint.
+    // A reversal must supersede all earlier targets, including across GOPs.
+    const int start = window.currentFrame();
+    const QPointF origin(30, canvas->height() / 2.);
+    auto mouse = [&](QEvent::Type type, int delta) {
+        const QPointF pos = origin + QPointF(delta * 8., 0);
+        QMouseEvent event(type, pos, QPointF(canvas->mapToGlobal(pos.toPoint())),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, {});
+        QApplication::sendEvent(canvas, &event);
+    };
+    mouse(QEvent::MouseButtonPress, 0);
+    int previous = 0;
+    for (int delta : {9, 21, 30, 15, 2}) {
+        const int step = delta > previous ? 1 : -1;
+        while (previous != delta) {
+            previous += step;
+            mouse(QEvent::MouseMove, previous);
+        }
+        awaitFrame(window, start + delta);
+        waitFor([&] { return !canvas->awaitingVideoPresentation(); });
+        verifyPixels(window, start + delta, 19000);
+    }
+    mouse(QEvent::MouseButtonRelease, previous);
+}
+
 void stepSequence(fv::ReviewWindow &window, int from, int to, int rateNumerator) {
     const int step = to > from ? 1 : -1;
     const QKeySequence shortcut(step > 0 ? Qt::Key_Right : Qt::Key_Left);
@@ -137,7 +210,8 @@ void stepSequence(fv::ReviewWindow &window, int from, int to, int rateNumerator)
     window.seek(from);
     for (int frame = from; ; frame += step) {
         require(window.currentFrame() == frame, "Stepping skipped an integer project frame");
-        verifyTiles(window, frame, rateNumerator);
+        awaitFrame(window, frame);
+        verifyPixels(window, frame, rateNumerator);
         if (frame == to) break;
         (*action)->trigger();
     }
@@ -145,6 +219,7 @@ void stepSequence(fv::ReviewWindow &window, int from, int to, int rateNumerator)
 } // namespace
 
 int main(int argc, char **argv) {
+    fv::VideoCanvas::configureGraphics();
     QApplication app(argc, argv);
     try {
         const auto args = app.arguments();
@@ -168,6 +243,7 @@ int main(int argc, char **argv) {
         window.seek(anchorProjectFrame);
         control<QSpinBox>(window, "anchorFrame")->setValue(anchorSourceFrame);
         control<QPushButton>(window, "alignFrame")->click();
+        checkTransportOrder(window);
         stepSequence(window, 0, 22, 19000);
 
         auto *fps = control<QComboBox>(window, "fps");
