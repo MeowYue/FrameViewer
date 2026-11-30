@@ -106,6 +106,7 @@ class ReviewWindow final : public QMainWindow {
     void updateEditor();
     void updateRange(bool clamp = true);
     void setRate(double rate);
+    void customRateDialog();
     std::pair<int, int> playbackRange() const;
     void setOverlap(bool enabled);
     void setBudget(qint64 bytes);
@@ -126,6 +127,7 @@ class ReviewWindow final : public QMainWindow {
     int sourceFrame(int index, int frame) const;
     int displayFrame(int index, int frame) const;
     void updateSourceFrameLabel(int index);
+    double lastClipTick(int index, const ClipSettings &clip, double rate) const;
     int endFrame(int index) const;
     int outPoint(int index) const;
 };

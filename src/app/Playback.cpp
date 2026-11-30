@@ -37,7 +37,7 @@ bool ReviewWindow::updateMetadata() {
         const int l = qBound(0, c.crop.left(), next.width - 1), t = qBound(0, c.crop.top(), next.height - 1);
         c.crop = {l, t, qBound(0, c.crop.right(), next.width - l - 1),
                   qBound(0, c.crop.bottom(), next.height - t - 1)};
-        if (i == 0 && m_followRate && next.fps >= 1 && next.fps <= 1000) {
+        if (i == 0 && m_followRate && isValidProjectRate(next.fps)) {
             m_scene.fps = next.fps;
             m_followRate = false;
         }

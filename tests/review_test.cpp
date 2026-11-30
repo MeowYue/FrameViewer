@@ -4,6 +4,8 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -412,6 +414,50 @@ void checkViewportTransform(ReviewWindow &window) {
     list->setCurrentRow(1);
 }
 
+QDialog *openRateDialog(ReviewWindow &window) {
+    auto *selector = control<QComboBox>(window, "fps");
+    const int index = selector->count() - 1;
+    require(!selector->itemData(index).isValid(), "Missing custom rate option");
+    selector->setCurrentIndex(index);
+    selector->activated(index);
+    for (auto *dialog : window.findChildren<QDialog *>())
+        if (dialog->isVisible() && dialog->findChild<QLineEdit *>("customFpsInput"))
+            return dialog;
+    throw std::runtime_error("Custom rate dialog did not open");
+}
+
+void enterProjectRate(ReviewWindow &window, const QString &inputText) {
+    auto *dialog = openRateDialog(window);
+    dialog->findChild<QLineEdit *>("customFpsInput")->setText(inputText);
+    auto *ok = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+    require(ok->isEnabled(), "Custom project rate rejected: " + inputText);
+    ok->click();
+}
+
+void checkCustomRates() {
+    ReviewWindow window;
+    window.show();
+    auto *dialog = openRateDialog(window);
+    auto *input = dialog->findChild<QLineEdit *>("customFpsInput");
+    auto *buttons = dialog->findChild<QDialogButtonBox *>();
+    for (const auto *invalid : {"", "1/0", "-10", "24/1/1", "1001", "words"}) {
+        input->setText(invalid);
+        require(!buttons->button(QDialogButtonBox::Ok)->isEnabled(), "Accepted invalid project rate");
+    }
+    buttons->button(QDialogButtonBox::Cancel)->click();
+    require(window.scene().fps == 24., "Cancelling a custom rate changed the project");
+    for (const auto &[entry, expected] : std::initializer_list<std::pair<const char *, double>>{
+             {"58.73", 58.73}, {"29.97", 29.97}, {"30000/1001", 30000./1001}, {"1/2", .5},
+             {"24.00000001", 24.00000001}}) {
+        enterProjectRate(window, entry);
+        require(window.scene().fps == expected &&
+                control<QComboBox>(window, "fps")->currentData().toDouble() == expected,
+                QString("Selected project rate lost precision: ") + entry);
+    }
+    require(control<QComboBox>(window, "fps")->currentText() == "24.00000001 fps",
+            "Different custom and preset rates have indistinguishable labels");
+}
+
 void checkTransformedPixels() {
     // Four horizontal color bands. Cropping to the middle half leaves red
     // above blue; a clockwise quarter turn should show blue left of red.
@@ -671,6 +717,41 @@ void checkRelativeOffset(ReviewWindow &window, const QString &projectPath) {
             "Frame-rate change did not preserve the duration of the lead-in");
 }
 
+void checkTimelinePrecision(ReviewWindow &window, const QString &path, const QString &sourcePath) {
+    Scene scene;
+    scene.fps = 1.;
+    scene.frame = 49999999;
+    ClipSettings clip;
+    clip.path = sourcePath;
+    clip.offset = scene.frame;
+    clip.phaseSeconds = 2. / 60.;
+    scene.clips.append(clip);
+    QString error;
+    require(saveScene(path, scene, error) && window.openProject(path, error), error);
+    waitFor([&] { return window.presentedFrame() == scene.frame; }, "showing the distant source anchor");
+    require(selectedSourceOrdinal(window) == 2, "Invalid 60 fps source anchor");
+    enterProjectRate(window, "2");
+    require(window.scene().fps == 2. && window.currentFrame() == 2 * scene.frame &&
+            window.scene().clips[0].offset == 2 * scene.frame && selectedSourceOrdinal(window) == 2,
+            "Rate change lost the source anchor on a long timeline");
+    enterProjectRate(window, "3");
+    require(window.scene().fps == 2. && window.currentFrame() == 2 * scene.frame &&
+            window.scene().clips[0].offset == 2 * scene.frame && selectedSourceOrdinal(window) == 2 &&
+            control<QComboBox>(window, "fps")->currentData().toDouble() == 2.,
+            "An unrepresentable rate change altered the existing project");
+
+    // The first 60 frames occupy [0, 1). A tick five nanoseconds before the cut is still visible.
+    scene.frame = 0;
+    scene.clips[0].offset = 0;
+    scene.clips[0].phaseSeconds = 0.;
+    scene.clips[0].out = 59;
+    require(saveScene(path, scene, error) && window.openProject(path, error), error);
+    waitFor([&] { return window.presentedFrame() == 0; }, "loading the one-second source trim");
+    require(window.lastFrame() == 0, "The exact exclusive out-point was included");
+    enterProjectRate(window, "1.000000005");
+    require(window.lastFrame() == 1, "The final tick just inside the trimmed source interval was excluded");
+}
+
 void checkInvalidInput(ReviewWindow &window, QTemporaryDir &temp) {
     const auto before = window.scene();
     const auto *first = window.source(0);
@@ -852,6 +933,7 @@ void review(ReviewWindow &window, const QString &root) {
     checkIntervalsAndShortcuts(reopened);
     checkRelativeOffset(reopened, temp.filePath("negative-start.frameview"));
     checkInvalidInput(reopened, temp);
+    checkTimelinePrecision(reopened, temp.filePath("precision.frameview"), paths[1]);
 }
 
 } // namespace
@@ -880,6 +962,7 @@ int main(int argc, char **argv) {
             checkTooltip(window);
             return 0;
         }
+        checkCustomRates();
         checkTransformedPixels();
         review(window, args.at(1));
         QFile currentLog(settingsDir.filePath("FrameViewer.log"));

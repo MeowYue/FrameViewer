@@ -82,9 +82,13 @@ void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprob
         if (!line.isEmpty() && !line.startsWith('#'))
             hashes.push_back(line.mid(line.lastIndexOf(',') + 1).trimmed());
     }
-    auto frames = QJsonDocument::fromJson(run(ffprobe, {"-v", "error", "-select_streams", "v:0",
-        "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", fixture.path}))
-                   .object().value("frames").toArray();
+    const auto probe = QJsonDocument::fromJson(run(ffprobe, {"-v", "error", "-select_streams", "v:0",
+        "-show_entries", "frame=best_effort_timestamp:stream=time_base", "-of", "json", fixture.path})).object();
+    const auto frames = probe.value("frames").toArray();
+    const auto timeBase = probe.value("streams").toArray().first().toObject().value("time_base").toString().split('/');
+    require(timeBase.size() == 2 && timeBase[0].toInt() > 0 && timeBase[1].toInt() > 0,
+            "Invalid reference time base");
+    const int num = timeBase[0].toInt(), den = timeBase[1].toInt();
 
     auto open = Clock::now();
     constexpr qint64 budget = 4ll << 20;
@@ -98,15 +102,19 @@ void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprob
             "Frame count disagrees with sequential decode");
     require(info.hasAudio == fixture.audio, "Audio stream reporting differs");
     require(std::abs(info.mediaStartSeconds - fixture.mediaStart) < 0.001, "Container playback origin differs");
-    double first = frames.first().toObject().value("best_effort_timestamp_time").toString().toDouble();
+    const qint64 first = frames.first().toObject().value("best_effort_timestamp").toInteger();
     for (int i = 0; i < info.frameCount; ++i) {
-        double expected = frames[i].toObject().value("best_effort_timestamp_time").toString().toDouble() - first;
+        const qint64 pts = frames[i].toObject().value("best_effort_timestamp").toInteger();
+        const double expected = double(pts - first) * num / den;
         double actual = source.timeAtFrame(i);
-        require(std::abs(expected - actual) < 0.000002 && source.frameAtTime(actual) == i,
+        require(std::abs(expected - actual) < 1e-10 && source.frameAtTime(expected) == i,
                 "Presentation timestamp mismatch at frame " + QString::number(i));
-        if (i > 0)
+        if (i > 0) {
             require(source.frameAtTime((actual + source.timeAtFrame(i - 1)) * 0.5) == i - 1,
                     "Incorrect frame between presentation timestamps");
+            require(source.frameAtTime(expected - 0.5e-9) == i - 1,
+                    "Next frame was shown before its presentation timestamp");
+        }
     }
 
     std::mt19937 generator(4241);
@@ -176,6 +184,12 @@ int main(int argc, char **argv)
         fixtures.push_back({generate("variable.mp4", {"-i", samples.absoluteFilePath("frame60.mp4"),
             "-vf", "select='if(lt(n,80),not(mod(n,3)),if(lt(n,160),not(mod(n,2)),1))',scale=512:288",
             "-fps_mode", "vfr", "-c:v", "mpeg4", "-bf", "2", "-g", "24", "-q:v", "2"})});
+        // Fractional B-frame track with a large recording clock and a two-hour
+        // VFR hold. Covers exact boundaries at both ends without a huge fixture.
+        fixtures.push_back({generate("fractional-clock.mov", {"-r", "24000/1001", "-i", source,
+            "-vf", "scale=64:48,setpts='PTS+if(gte(N,4),7200/TB,0)'", "-frames:v", "12",
+            "-fps_mode", "passthrough", "-c:v", "mpeg4", "-bf", "2", "-g", "8",
+            "-output_ts_offset", "1000000000"})});
         for (const auto &fixture : fixtures)
             verify(fixture, ffmpeg, ffprobe);
     } catch (const std::exception &e) {

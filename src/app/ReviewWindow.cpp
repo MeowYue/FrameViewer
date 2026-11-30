@@ -15,6 +15,7 @@
 #include <QLabel>
 #include <QKeyEvent>
 #include <QListWidget>
+#include <QLocale>
 #include <QLoggingCategory>
 #include <QMediaPlayer>
 #include <QMessageBox>
@@ -40,8 +41,14 @@ const QString sceneFilter = "FrameViewer 工程 (*.frameview)";
 bool isScenePath(const QString &path) {
     return path.endsWith(".frameview", Qt::CaseInsensitive);
 }
-QString fpsText(double rate) { return QString::number(rate, 'g', 5); }
+QString fpsText(double rate) { return QString::number(rate, 'g', 9); }
 int boundedFrame(double value) { return int(std::clamp(value, -1000000000., 1000000000.)); }
+double snapTick(double tick, double magnitude = 0.) {
+    const double whole = std::round(tick);
+    const double tolerance = 4. * std::numeric_limits<double>::epsilon() *
+                             std::max({1., std::abs(tick), std::abs(magnitude)});
+    return std::abs(tick - whole) <= tolerance ? whole : tick;
+}
 } // namespace
 
 ReviewWindow::ReviewWindow(QWidget *parent) : QMainWindow(parent) {
@@ -419,17 +426,18 @@ int ReviewWindow::outPoint(int index) const {
     int out = m_scene.clips[index].out;
     return out < 0 ? last : std::min(out, last);
 }
-int ReviewWindow::endFrame(int index) const {
+double ReviewWindow::lastClipTick(int index, const ClipSettings &c, double rate) const {
     const auto &s = m_sources[index];
-    const auto &c = m_scene.clips[index];
     if (!s.info.ready)
         return c.offset - 1;
     int out = outPoint(index);
     double end = out + 1 < s.info.frameCount ? s.media->timeAtFrame(out + 1) : s.info.durationSeconds;
-    return boundedFrame(
-        c.offset +
-        std::max(0., std::ceil((end - s.media->timeAtFrame(c.in) - c.phaseSeconds) * m_scene.fps - 1e-8)) -
-        1);
+    const double ticks = (end - s.media->timeAtFrame(c.in) - c.phaseSeconds) * rate;
+    const double count = std::ceil(snapTick(ticks, end * rate));
+    return c.offset + std::max(0., count) - 1.;
+}
+int ReviewWindow::endFrame(int index) const {
+    return boundedFrame(lastClipTick(index, m_scene.clips[index], m_scene.fps));
 }
 int ReviewWindow::sourceFrame(int index, int frame) const {
     const auto &s = m_sources[index];
@@ -504,18 +512,51 @@ void ReviewWindow::setOverlap(bool enabled) {
     invalidate();
 }
 void ReviewWindow::setRate(double rate) {
-    if (std::abs(rate - m_scene.fps) < 1e-8)
+    if (!isValidProjectRate(rate))
         return;
-    setPlayback(0);
-    double scale = rate / m_scene.fps;
-    m_scene.frame = boundedFrame(std::round(m_scene.frame * scale));
-    m_scene.timelineStart = std::max(-100000000, boundedFrame(std::floor(m_scene.timelineStart * scale + 1e-8)));
-    for (auto &c : m_scene.clips) {
-        const double start = double(c.offset) / m_scene.fps - c.phaseSeconds;
-        c.offset = qBound(-100000000, boundedFrame(std::ceil(start * rate - 1e-8)), 100000000);
-        c.phaseSeconds = qBound(0., c.offset / rate - start, std::nextafter(1. / rate, 0.));
-    }
     m_followRate = false;
+    if (rate == m_scene.fps)
+        return;
+    const double scale = rate / m_scene.fps;
+    const double frame = std::round(m_scene.frame * scale);
+    const double timelineStart = std::floor(snapTick(m_scene.timelineStart * scale));
+    auto reportRangeError = [this, rate] {
+        const auto message = QString("无法切换到 %1 fps，换算后的帧号超出工程范围。").arg(fpsText(rate));
+        updateEditor();
+        m_status->setText(message);
+        qCWarning(projectLog) << message;
+    };
+    if (std::abs(frame) > 1000000000. || timelineStart < -100000000.) {
+        reportRangeError();
+        return;
+    }
+    auto clips = m_scene.clips;
+    for (int i = 0; i < clips.size(); ++i) {
+        auto &c = clips[i];
+        // Keep the sub-frame phase separate from the potentially very large timeline origin.
+        const double nearbyTick = std::round(c.offset * scale);
+        const double product = c.offset * rate;
+        // Remainder of offset * rate / oldRate around nearbyTick, including the product's rounding error.
+        const double remainder = (std::fma(-nearbyTick, m_scene.fps, product) +
+                                  std::fma(double(c.offset), rate, -product)) / m_scene.fps;
+        const double start = std::fma(-c.phaseSeconds, rate, snapTick(remainder, nearbyTick));
+        const double first = std::ceil(snapTick(start));
+        const double offset = nearbyTick + first;
+        if (std::abs(offset) > 100000000.) {
+            reportRangeError();
+            return;
+        }
+        c.offset = int(offset);
+        c.phaseSeconds = qBound(0., (first - start) / rate, std::nextafter(1. / rate, 0.));
+        if (lastClipTick(i, c, rate) > 1000000000.) {
+            reportRangeError();
+            return;
+        }
+    }
+    setPlayback(0);
+    m_scene.clips = std::move(clips);
+    m_scene.frame = int(frame);
+    m_scene.timelineStart = int(timelineStart);
     m_scene.fps = rate;
     markDirty();
     updateRange();
@@ -574,15 +615,18 @@ void ReviewWindow::updateEditor() {
     m_sound->setEnabled(hasAudio);
     m_loop->setEnabled(exists);
     m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play, QColor("#16291e")));
-    int rateIndex = -1;
-    for (int i = 0; i < m_fps->count(); i++)
-        if (std::abs(m_fps->itemData(i).toDouble() - m_scene.fps) < .0001)
-            rateIndex = i;
-    if (rateIndex < 0) {
-        m_fps->addItem(fpsText(m_scene.fps) + " fps", m_scene.fps);
-        rateIndex = m_fps->count() - 1;
+    auto addRate = [this](double rate) {
+        if (isValidProjectRate(rate) && m_fps->findData(rate) < 0)
+            m_fps->insertItem(m_fps->count() - 1,
+                              QString::number(rate, 'g', QLocale::FloatingPointShortest) + " fps", rate);
+    };
+    for (const auto &s : m_sources) {
+        if (s.info.ready) addRate(s.info.fps);
     }
-    m_fps->setCurrentIndex(rateIndex);
+    addRate(m_scene.fps);
+    m_fps->setCurrentIndex(m_fps->findData(m_scene.fps));
+    m_fps->setToolTip(QString("工程帧率 %1 fps，每步 %2 ms。各路素材按同一时刻的显示时间戳取帧。")
+                          .arg(fpsText(m_scene.fps), QString::number(1000. / m_scene.fps, 'g', 8)));
     m_budgetBox->setCurrentIndex(m_budgetBox->findData(m_budget));
     m_scope->setChecked(m_scene.overlapOnly);
     m_scope->setText(m_scene.overlapOnly ? "公共区间" : "全段");
@@ -680,7 +724,7 @@ void ReviewWindow::trimAtPlayhead(bool inPoint) {
                                   (double(m_scene.frame) - clip.offset) / m_scene.fps;
         const double elapsed = qMax(0., sourceTime - media.timeAtFrame(ordinal));
         // The playhead can sit several project ticks into a slow source frame.
-        const double ticks = std::floor(elapsed * m_scene.fps + 1e-8);
+        const double ticks = std::floor(snapTick(elapsed * m_scene.fps, sourceTime * m_scene.fps));
         clip.offset = boundedFrame(m_scene.frame - ticks);
         clip.phaseSeconds = qBound(0., elapsed - ticks / m_scene.fps, std::nextafter(1. / m_scene.fps, 0.));
         clip.in = ordinal;
@@ -698,8 +742,9 @@ void ReviewWindow::applyAnchor() {
     setPlayback(0);
     auto &clip = m_scene.clips[i];
     auto &s = m_sources[i];
-    double dt = s.media->timeAtFrame(m_anchor->value()) - s.media->timeAtFrame(clip.in);
-    const auto whole = std::floor(dt * m_scene.fps + 1e-8);
+    const double anchorTime = s.media->timeAtFrame(m_anchor->value());
+    const double dt = anchorTime - s.media->timeAtFrame(clip.in);
+    const auto whole = std::floor(snapTick(dt * m_scene.fps, anchorTime * m_scene.fps));
     clip.offset = qBound(-100000000, boundedFrame(m_scene.frame - whole), 100000000);
     clip.phaseSeconds = qBound(0., dt - whole / m_scene.fps, std::nextafter(1. / m_scene.fps, 0.));
     markDirty();

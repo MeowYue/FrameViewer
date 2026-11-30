@@ -8,13 +8,17 @@
 #include <QButtonGroup>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
+#include <QLocale>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPushButton>
@@ -22,6 +26,7 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -273,8 +278,10 @@ void ReviewWindow::buildUi() {
     auto *transport = new QWidget;
     transport->setObjectName("transport");
     auto *tr = hbox(transport, 13, 8, 3);
-    tr->addWidget(label("帧", "muted"));
+    tr->addWidget(label("工程帧", "muted"));
     m_frame = spin("projectFrame", -100000000, 100000000);
+    m_frame->setAccessibleName("当前工程帧号");
+    m_frame->setToolTip("当前工程帧号 · 输入可跳转，左右方向键按工程帧率步进");
     m_frame->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_frame->setProperty("role", "counter");
     m_frame->setFixedWidth(66);
@@ -329,11 +336,21 @@ void ReviewWindow::buildUi() {
     m_fps->setToolTip("工程帧率");
     m_fps->setMinimumWidth(91);
     for (double rate : {24000. / 1001, 24., 25., 30000. / 1001, 30., 48., 50., 60000. / 1001, 60., 120.})
-        m_fps->addItem(QString::number(rate, 'g', 5) + " fps", rate);
+        m_fps->addItem(QString::number(rate, 'g', 9) + " fps", rate);
+    m_fps->addItem("自定义帧率…");
     tr->addWidget(m_fps);
     connect(m_fps, &QComboBox::currentIndexChanged, this, [this](int i) {
-        if (!m_updating && i >= 0)
+        if (!m_updating && m_fps->itemData(i).isValid())
             setRate(m_fps->itemData(i).toDouble());
+    });
+    connect(m_fps, &QComboBox::activated, this, [this](int i) {
+        if (!m_fps->itemData(i).isValid()) {
+            const QSignalBlocker blocker(m_fps);
+            m_fps->setCurrentIndex(m_fps->findData(m_scene.fps));
+            customRateDialog();
+        } else {
+            m_followRate = false;
+        }
     });
     work->addWidget(transport);
     m_timeline = new Timeline;
@@ -575,6 +592,37 @@ void ReviewWindow::buildUi() {
     resize(qMin(1380, int(available.width() * .88)), qMin(880, int(available.height() * .86)));
 }
 
+void ReviewWindow::customRateDialog() {
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle("自定义工程帧率");
+    auto *layout = new QVBoxLayout(dialog);
+    layout->addWidget(label("输入 0.001–1000 fps，可用小数或分数，例如 58.73 或 30000/1001。"));
+    auto *input = new QLineEdit(QString::number(m_scene.fps, 'g', QLocale::FloatingPointShortest));
+    input->setObjectName("customFpsInput");
+    input->setAccessibleName("工程帧率");
+    layout->addWidget(input);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("确定");
+    buttons->button(QDialogButtonBox::Cancel)->setText("取消");
+    layout->addWidget(buttons);
+    auto readRate = [input] {
+        const auto parts = input->text().trimmed().split('/');
+        const double numerator = parts.front().toDouble();
+        const double denominator = parts.size() == 1 ? 1. : parts.last().toDouble();
+        return parts.size() <= 2 && numerator > 0. && denominator > 0. ? numerator / denominator : 0.;
+    };
+    connect(input, &QLineEdit::textChanged, dialog, [buttons, readRate] {
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(isValidProjectRate(readRate()));
+    });
+    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::accepted, this, [this, readRate] { setRate(readRate()); });
+    dialog->open();
+    input->setFocus();
+    input->selectAll();
+}
+
 void ReviewWindow::buildMenus() {
     m_fileMenu = menuBar()->addMenu("文件");
     m_fileMenu->addAction("新建工程…", QKeySequence::New, this, &ReviewWindow::newProject);
@@ -650,6 +698,8 @@ void ReviewWindow::buildMenus() {
             this, "FrameViewer 操作说明",
             "将视频一起拖入窗口，或使用「导入视频」。素材帧号从 0 开始。\n\n"
             "点击素材切换主画面。在擦除或叠化模式下，使用画面下方的菜单选择第二路素材。\n\n"
+            "左右方向键每次移动一个工程帧，各路素材按同一时刻的显示时间戳取帧。"
+            "播放栏可选择工程帧率，或输入 58.73、30000/1001 等自定义值。\n\n"
             "A 逐帧工具：在视口按住左键，每向左或向右拖动 8 像素移动一帧。\n"
             "V 变换工具：点选并拖动素材，拖角点等比缩放，拖圆点旋转。画面重叠时可从右侧素材列表点选。"
             "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"

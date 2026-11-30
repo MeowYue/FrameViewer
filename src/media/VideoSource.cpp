@@ -266,7 +266,8 @@ struct Index {
     {
         seconds.reserve(stamps.size());
         double next = 0;
-        double origin = std::numeric_limits<double>::quiet_NaN();
+        int64_t originPts = AV_NOPTS_VALUE;
+        double originTime = 0;
         for (size_t i = 0; i < stamps.size(); ++i) {
             const auto &s = stamps[i];
             if (s.key || !i)
@@ -275,13 +276,22 @@ struct Index {
             if (s.pts == AV_NOPTS_VALUE) {
                 uniquePts = false;
             } else {
-                if (!std::isfinite(origin))
-                    origin = double(s.pts) * tick - next;
-                double actual = double(s.pts) * tick - origin;
-                if (!i || actual > seconds.back())
-                    t = actual;
-                else
+                if (originPts == AV_NOPTS_VALUE) {
+                    originPts = s.pts;
+                    originTime = next;
+                }
+                // Subtract in stream ticks before converting to seconds. Files
+                // can carry a large absolute start PTS (e.g. a recorder clock).
+                if (s.pts >= originPts) {
+                    const uint64_t elapsed = uint64_t(s.pts) - uint64_t(originPts);
+                    const double actual = originTime + double(elapsed) * tick;
+                    if (!i || actual > seconds.back())
+                        t = actual;
+                    else
+                        uniquePts = false;
+                } else {
                     uniquePts = false;
+                }
             }
             seconds.push_back(t);
             next = t + (s.duration > 0 ? double(s.duration) * tick : 1.0 / fps);
@@ -635,10 +645,13 @@ std::shared_ptr<const VideoFrame> VideoSource::image(int frame) const
 int VideoSource::frameAtTime(double seconds) const
 {
     std::lock_guard lock(impl->mutex);
-    if (!impl->index)
+    if (!impl->index || !(seconds > 0.0))
         return 0;
     const auto &ts = impl->index->seconds;
-    auto i = std::upper_bound(ts.begin(), ts.end(), seconds + 1e-9);
+    // Equivalent rational timestamps can differ by a few floating-point units
+    // when calculated independently from the project rate and the stream clock.
+    const double rounding = 4 * std::numeric_limits<double>::epsilon() * std::abs(seconds);
+    auto i = std::upper_bound(ts.begin(), ts.end(), seconds + rounding);
     return std::max(0, int(i - ts.begin()) - 1);
 }
 

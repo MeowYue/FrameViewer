@@ -10,6 +10,9 @@
 #include <cmath>
 
 namespace fv {
+bool isValidProjectRate(double fps) {
+    return std::isfinite(fps) && fps >= 0.001 && fps <= 1000.;
+}
 
 QString sourceTag(int index) {
     QString result;
@@ -98,7 +101,7 @@ bool loadScene(const QString &path, Scene &scene, QString &error) {
         result.clips.push_back(c);
     }
     result.fps = object["fps"].toDouble(24);
-    if (!std::isfinite(result.fps) || result.fps < 1 || result.fps > 1000) {
+    if (!isValidProjectRate(result.fps)) {
         error = QStringLiteral("工程帧率无效。");
         return false;
     }
