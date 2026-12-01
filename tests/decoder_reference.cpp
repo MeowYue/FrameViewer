@@ -216,6 +216,8 @@ void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprob
         require(frame->layout == (fixture.rgba ? fv::PixelLayout::Rgba : fv::PixelLayout::Yuv420p),
                 "Unexpected pixel layout");
         require(frame->rotation == fixture.rotation, "Incorrect display rotation");
+        require(frame->ordinal == i && frame->pts == frames[i].toObject()["best_effort_timestamp"].toInteger(),
+                "Cached frame identity differs from sequential decode at " + QString::number(i));
         require(digest(*frame) == hashes[i], "Wrong pixels at frame " + QString::number(i));
         require(source.cachedBytes() <= std::max(budget, frame->bytes), "Cache exceeds budget");
     }
