@@ -26,7 +26,8 @@ const QJsonObject serverInfo{{"name", "frameviewer"}, {"version", FRAMEVIEWER_VE
 const QJsonObject capabilities{{"tools", QJsonObject{}}};
 const QString instructions = QStringLiteral(
     "Control the running local FrameViewer desktop window. Use get_state to identify clip indices, "
-    "set_compare to choose a layout, and capture_viewport with a project frame to read its image and Grease Pencil data.");
+    "set_compare to choose a layout, set_transforms to position clips, and capture_viewport to read a project "
+    "frame and its Grease Pencil data.");
 
 QJsonObject tool(QString name, QString description, QJsonObject properties = {},
                  QJsonArray required = {}) {
@@ -48,18 +49,34 @@ QJsonArray tools() {
     const QJsonObject mix{{"type", "number"}, {"minimum", 0}, {"maximum", 1},
                           {"description", "Wipe position or overlay mix, from 0 to 1."}};
     const QJsonObject width{{"type", "integer"}, {"minimum", 64}, {"maximum", 2048}, {"default", 1280}};
+    const auto numberField = [](double minimum, double maximum, const QString &description) {
+        return QJsonObject{{"type", "number"}, {"minimum", minimum}, {"maximum", maximum}, {"description", description}};
+    };
+    const QJsonObject transformFields{
+        {"index", index},
+        {"x_percent", numberField(-1e6, 1e6, "Horizontal offset from the clip's layout position, in percent of the full viewport width. Positive moves right.")},
+        {"y_percent", numberField(-1e6, 1e6, "Vertical offset from the clip's layout position, in percent of the full viewport height. Positive moves down.")},
+        {"rotation_degrees", numberField(-360, 360, "Clockwise degrees about the cropped image center. A full turn is stored as zero.")},
+        {"scale_percent", numberField(1, 10000, "Uniform scale. 100 is the original layout size.")}
+    };
+    const QJsonObject transformEdit{{"type", "object"}, {"properties", transformFields}, {"required", QJsonArray{"index"}},
+                                    {"minProperties", 2}, {"additionalProperties", false}};
     const QJsonObject pencil{{"type", "string"}, {"enum", QJsonArray{"overlay", "separate", "omit"}},
         {"default", "overlay"}, {"description",
         "overlay draws the visible strokes on the PNG and returns them as JSON. separate returns a pencil-free "
         "PNG with the same stroke JSON. omit returns a pencil-free PNG and stroke presence flags only."}};
     return {
-        tool("get_state", "Read the project, timeline, clips and active comparison from the desktop window."),
+        tool("get_state", "Read the project, timeline, active comparison and each clip's index and Inspector transform."),
         tool("add_media", "Append local video files to the open review in the given order.",
              {{"paths", QJsonObject{{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"items", path}}}}, {"paths"}),
         tool("open_project", "Open a local .frameview project. Unsaved changes must be resolved in the window first.",
              {{"path", path}}, {"path"}),
         tool("set_compare", "Choose the layout. Tiles show all clips; wipe and overlay compare the selected pair.",
              {{"mode", mode}, {"primary", index}, {"reference", index}, {"mix", mix}}, {"mode"}),
+        tool("set_transforms", "Set absolute Inspector transform values for one or more clips in a single edit. "
+             "Include each index once and supply at least one transform field per clip. Omitted fields retain their "
+             "values. An invalid edit rejects the whole batch. Returns the updated project state.",
+             {{"clips", QJsonObject{{"type", "array"}, {"minItems", 1}, {"items", transformEdit}}}}, {"clips"}),
         tool("seek_frame", "Pause the player and move the playhead to a project frame.", {{"frame", frame}}, {"frame"}),
         tool("capture_viewport", "Pause and read the current or specified project frame. The first content block is "
              "JSON text with frame, image dimensions, and grease_pencil metadata. has_strokes describes the exact "

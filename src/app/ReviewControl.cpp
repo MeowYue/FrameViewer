@@ -10,8 +10,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QMap>
 #include <QStandardPaths>
 #include <QTimer>
+#include <cmath>
+#include <limits>
 #include <optional>
 
 namespace fv {
@@ -43,6 +46,45 @@ std::optional<int> integer(const QJsonValue &value) {
     const int n = value.toInt();
     if (double(n) != value.toDouble()) return {};
     return n;
+}
+
+QJsonObject transformState(const ClipTransform &t) {
+    return {{"x_percent", t.translation.x() * 100.}, {"y_percent", t.translation.y() * 100.},
+            {"rotation_degrees", t.rotation}, {"scale_percent", t.scale * 100.}};
+}
+
+QString stageTransforms(const QJsonObject &args, const Scene &scene, QMap<int, ClipTransform> &updates) {
+    const auto clips = args.value("clips").toArray();
+    if (args.size() != 1 || clips.isEmpty() || clips.size() > scene.clips.size())
+        return QStringLiteral("Supply a nonempty clips array with at most one update per project clip.");
+
+    for (const auto &entry : clips) {
+        auto fields = entry.toObject();
+        const auto index = integer(fields.take("index"));
+        if (!index || *index < 0 || *index >= scene.clips.size() || updates.contains(*index))
+            return QStringLiteral("Each transform needs a distinct, valid zero-based clip index.");
+        if (fields.isEmpty())
+            return QStringLiteral("Specify at least one transform field for clip %1.").arg(*index);
+
+        auto t = scene.clips[*index].transform;
+        for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
+            const auto key = it.key();
+            const double value = it.value().toDouble(std::numeric_limits<double>::quiet_NaN());
+            if (key == "x_percent" && value >= -1.e6 && value <= 1.e6)
+                t.translation.setX(value / 100.);
+            else if (key == "y_percent" && value >= -1.e6 && value <= 1.e6)
+                t.translation.setY(value / 100.);
+            else if (key == "rotation_degrees" && value >= -360. && value <= 360.)
+                t.rotation = std::fmod(value, 360.);
+            else if (key == "scale_percent" && value >= 100. * ClipTransform::minScale &&
+                     value <= 100. * ClipTransform::maxScale)
+                t.scale = value / 100.;
+            else
+                return QStringLiteral("Unknown transform field or invalid numeric range for '%1' on clip %2.").arg(key).arg(*index);
+        }
+        updates.insert(*index, t);
+    }
+    return {};
 }
 } // namespace
 
@@ -128,6 +170,7 @@ QJsonObject ReviewControl::state() const {
         const int shown = v.m_annotationFrame ? v.displayFrame(i, *v.m_annotationFrame) : -1;
         clips.append(QJsonObject{{"index", i}, {"path", sc.clips[i].path}, {"ready", info.ready},
             {"error", info.error}, {"fps", info.fps}, {"frame_count", info.frameCount},
+            {"transform", transformState(sc.clips[i].transform)},
             {"source_frame", shown >= 0 ? QJsonValue(shown) : QJsonValue::Null}});
     }
     return {{"project", v.m_path.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(v.m_path)},
@@ -207,6 +250,16 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
             v.updateEditor();
             v.invalidate();
         }
+    } else if (tool == "set_transforms") {
+        if (v.m_canvas->gestureActive()) {
+            reject("Finish the current viewport gesture and retry.");
+            return;
+        }
+        QMap<int, ClipTransform> updates;
+        const auto error = stageTransforms(args, v.scene(), updates);
+        if (!error.isEmpty()) { reject(error); return; }
+        for (auto it = updates.cbegin(); it != updates.cend(); ++it)
+            v.applyTransform(it.key(), it.value());
     } else if (tool == "seek_frame" || tool == "capture_viewport") {
         positionForRequest(socket, args, tool == "capture_viewport");
         return;

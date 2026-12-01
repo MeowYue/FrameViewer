@@ -45,12 +45,21 @@ codex mcp add frameviewer -- (Resolve-Path .\FrameViewerMcp.exe).Path
 
 | 工具 | 在播放器里的效果 |
 | --- | --- |
-| `get_state` | 读取工程帧率、播放头、已提交的工程帧、各素材路径和对应源帧号。 |
+| `get_state` | 读取工程帧率、播放头、已提交的工程帧、各素材路径、对应源帧号和 Inspector 中的 Transform 值。 |
 | `open_project` | 按绝对路径打开一个 `.frameview`。当前工程有未保存修改时会提示先在窗口处理。 |
 | `add_media` | 按给定顺序追加本机视频。 |
 | `set_compare` | 选择单画面、并排、擦除或叠化。可指定从 0 开始的主素材和参考素材编号，以及 0 至 1 的混合比例。 |
+| `set_transforms` | 从 0.3.3 起可按素材编号设置位置、旋转角和等比缩放，一次可调整多个素材。 |
 | `seek_frame` | 暂停并定位到指定工程帧，等待可见素材就绪。 |
 | `capture_viewport` | 暂停并读取当前或指定工程帧，返回一段 JSON 文本和一张视口 PNG。保留素材排布、变换和裁切，默认最大宽度 1280 像素，可调至 2048。 |
+
+可以直接对 Codex 说「把 B 调到原来大小的 80%，顺时针转 10 度，给我看第 60 帧」。`set_transforms` 使用 Inspector 的绝对值。每项用 `index` 指定素材，`x_percent` 和 `y_percent` 分别表示相对默认排布位置偏移了整个视口宽、高的百分之几，向右和向下为正。`rotation_degrees` 绕裁切后的画面中心顺时针旋转，`scale_percent` 为 100 时采用默认大小。每项至少写一个要调整的字段。调用会返回每个素材的 `transform`，可用 `get_state` 随时读回。
+
+例如，A 和 B 使用默认的左右双画面排布时，以下 `set_transforms` 参数会一次将 A 放到右侧、B 放到左侧。把两个 `x_percent` 都设为 0 即可恢复。每个编号在同一批里最多出现一次，所有条目通过校验后才会应用。
+
+```json
+{"clips":[{"index":0,"x_percent":50},{"index":1,"x_percent":-50}]}
+```
 
 从 0.3.2 起，读取时可用 `grease_pencil` 选择笔迹的交付方式。逐帧读取时，先用 `get_state` 获取 `first_frame` 和 `last_frame`，再按工程帧号依次调用。例如 `capture_viewport({"frame": 60, "grease_pencil": "separate"})` 会返回第 60 工程帧的干净画面和笔迹文本。
 

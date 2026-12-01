@@ -819,6 +819,10 @@ void VideoCanvas::setAnnotationFrame(std::optional<int> frame) {
     if (!d->scene.annotations.frames.isEmpty()) d->overlay->update();
 }
 
+bool VideoCanvas::gestureActive() const {
+    return d->drag != Drag::None;
+}
+
 bool VideoCanvas::pencilGestureActive() const {
     return d->scene.drawing.has_value();
 }

@@ -98,7 +98,7 @@ def check_color(actual, expected):
     assert max(abs(a - b) for a, b in zip(actual, expected)) < 4, (actual, expected)
 
 
-def capture(client, frame, mode=None, max_width=256):
+def capture(client, frame, mode=None, max_width=256, *, swapped=False):
     args = {"frame": frame, "max_width": max_width}
     if mode is not None:
         args["grease_pencil"] = mode
@@ -114,6 +114,8 @@ def capture(client, frame, mode=None, max_width=256):
     assert 0 < width <= max_width and (width, height) == (description["width"], description["height"])
     left = round((30 + frame * 24 // 60 - 16) * 255 / 219)
     right = round((145 + frame - 16) * 255 / 219)
+    if swapped:
+        left, right = right, left
     check_color(pixels[0], (left,) * 3)
     check_color(pixels[2], (right,) * 3)
     pencil = description["grease_pencil"]
@@ -178,6 +180,53 @@ def check_pencil_modes(client, marks):
     assert state["frame"] == detailed["frame"] == state["presented_frame"] and not state["dirty"]
 
 
+def check_transforms(client):
+    identity = {"x_percent": 0, "y_percent": 0, "rotation_degrees": 0, "scale_percent": 100}
+    pencil, center, _ = capture(client, 37)
+    before = client.text("get_state")
+    assert [clip["transform"] for clip in before["clips"]] == [identity, identity]
+    assert not before["dirty"] and before["mode"] == "tiles"
+    assert client.text("set_transforms", clips=[{"index": 1, "scale_percent": 100}]) == before
+
+    # Even a valid first item must not be applied if a later edit is invalid.
+    move = {"index": 0, "x_percent": 50}
+    for bad_clips in (None, [], {}, [{"scale_percent": 90}], [{"index": 0}]):
+        assert client.call("set_transforms", {"clips": bad_clips}).get("isError"), bad_clips
+    bad_items = [
+        move, {"index": 2, "x_percent": 0}, {"index": 0.5, "x_percent": 10},
+        {"index": 1, "scale_percent": 0}, {"index": 1, "scale_percent": 10001},
+        {"index": 1, "x_percent": 1000001}, {"index": 1, "rotation_degrees": -361},
+        {"index": 1, "y_percent": True}, {"index": 1, "scale_percent": "100"}, {"index": 1, "angle": 30},
+    ]
+    for invalid in bad_items:
+        assert client.call("set_transforms", {"clips": [move, invalid]}).get("isError"), invalid
+    assert client.text("get_state") == before
+
+    fields = {"y_percent": -12.5, "rotation_degrees": 45, "scale_percent": 75}
+    edited = client.text("set_transforms", clips=[{"index": 0, **fields}])
+    assert edited["dirty"] and edited["clips"][0]["transform"] == dict(identity, **fields)
+    assert edited["clips"][1] == before["clips"][1]
+    edited = client.text("set_transforms", clips=[move])
+    assert edited["clips"][0]["transform"] == dict(identity, x_percent=50, **fields)
+
+    swapped = client.text("set_transforms", clips=[
+        {"index": 0, "y_percent": 0, "rotation_degrees": 360, "scale_percent": 100},
+        {"index": 1, "x_percent": -50},
+    ])
+    assert [c["transform"] for c in swapped["clips"]] == [
+        dict(identity, x_percent=50), dict(identity, x_percent=-50)]
+    assert client.text("get_state") == swapped
+    assert [c["source_frame"] for c in swapped["clips"]] == [c["source_frame"] for c in before["clips"]]
+    for key in ("frame", "presented_frame", "mode", "primary", "reference", "mix"):
+        assert swapped[key] == before[key], key
+    after_pencil, after_center, _ = capture(client, 37, swapped=True)
+    assert after_pencil == pencil
+    check_color(after_center, center)
+
+    client.text("set_transforms", clips=[{"index": 0, "x_percent": 0}, {"index": 1, "x_percent": 0}])
+    capture(client, 37)
+
+
 def run(bridge, player, media, work, native=False):
     endpoint = "FrameViewer-test-" + uuid.uuid4().hex if os.name == "nt" else str(work / "review.sock")
     env = {**os.environ, "FRAMEVIEWER_MCP_ENDPOINT": endpoint}
@@ -197,7 +246,12 @@ def run(bridge, player, media, work, native=False):
         client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         listing = client.rpc("tools/list")["result"]["tools"]
         names = {t["name"] for t in listing}
-        assert {"get_state", "add_media", "open_project", "set_compare", "seek_frame", "capture_viewport"} == names
+        assert {"get_state", "add_media", "open_project", "set_compare", "set_transforms",
+                "seek_frame", "capture_viewport"} == names
+        transform_schema = next(t["inputSchema"] for t in listing if t["name"] == "set_transforms")
+        assert transform_schema["required"] == ["clips"]
+        item = transform_schema["properties"]["clips"]["items"]
+        assert set(item["properties"]) == {"index", "x_percent", "y_percent", "rotation_degrees", "scale_percent"}
         schema = next(t["inputSchema"] for t in listing if t["name"] == "capture_viewport")
         pencil_option = schema["properties"]["grease_pencil"]
         assert pencil_option["type"] == "string" and pencil_option["default"] == "overlay"
@@ -241,6 +295,7 @@ def run(bridge, player, media, work, native=False):
         state = client.text("open_project", path=str(project))
         assert len(state["clips"]) == 2 and Path(state["project"]).resolve() == project.resolve()
         check_pencil_modes(client, marks)
+        check_transforms(client)
         state = client.text("set_compare", mode="wipe", primary=1, reference=0, mix=0.3)
         assert state["mode"] == "wipe" and state["primary"] == 1 and state["reference"] == 0
         assert abs(state["mix"] - 0.3) < 0.01

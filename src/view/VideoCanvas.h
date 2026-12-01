@@ -48,6 +48,7 @@ public:
     bool awaitingVideoPresentation() const;
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
+    bool gestureActive() const;
     bool pencilGestureActive() const;
     QImage captureFrame(bool drawPencil);
     QJsonObject pencilMetadata(QSize imageSize, bool includeStrokes) const;
