@@ -11,7 +11,6 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QKeyEvent>
 #include <QListWidget>
@@ -20,6 +19,7 @@
 #include <QMediaPlayer>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPainter>
 #include <QPushButton>
 #include <QScopedValueRollback>
 #include <QSettings>
@@ -27,7 +27,6 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QUrl>
-#include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -42,6 +41,23 @@ bool isScenePath(const QString &path) {
     return path.endsWith(".frameview", Qt::CaseInsensitive);
 }
 QString fpsText(double rate) { return QString::number(rate, 'g', 9); }
+QIcon sourceBadge(int index, QFont font) {
+    static const QColor fills[] = {"#d8eae1", "#dce7f4", "#f0e4d1", "#ebe0f0"};
+    QPixmap image(72, 72);
+    image.setDevicePixelRatio(3);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(fills[index % 4]);
+    painter.drawRoundedRect(QRectF(0, 0, 24, 24), 4, 4);
+    font.setWeight(QFont::DemiBold);
+    painter.setFont(font);
+    painter.setPen(QColor("#303438"));
+    painter.drawText(QRect(0, 0, 24, 24), Qt::AlignCenter, sourceTag(index));
+    painter.end();
+    return QIcon(image);
+}
 int boundedFrame(double value) { return int(std::clamp(value, -1000000000., 1000000000.)); }
 double snapTick(double tick, double magnitude = 0.) {
     const double whole = std::round(tick);
@@ -423,36 +439,11 @@ void ReviewWindow::rebuildList() {
         auto *item = new QListWidgetItem(m_list);
         item->setSizeHint(QSize(230, 45));
         item->setToolTip(file.absoluteFilePath());
-        auto *w = new QWidget;
-        w->setAttribute(Qt::WA_TransparentForMouseEvents);
-        auto *row = new QHBoxLayout(w);
-        row->setContentsMargins(10, 2, 8, 2);
-        row->setSpacing(9);
-        auto *badge = new QLabel(sourceTag(i));
-        badge->setAlignment(Qt::AlignCenter);
-        badge->setFixedSize(24, 24);
-        const QStringList fg = {"#a0ddc3", "#b2cbee", "#dec398", "#d2b9e0"};
-        const QStringList bg = {"#324c40", "#354250", "#493f32", "#44394d"};
-        badge->setStyleSheet(
-            QString("border-radius:4px;color:%1;background:%2;font-weight:600;").arg(fg[i % 4], bg[i % 4]));
-        row->addWidget(badge);
-        auto *labels = new QVBoxLayout;
-        labels->setSpacing(0);
-        auto *name = new QLabel;
-        name->setTextFormat(Qt::PlainText);
-        name->setText(name->fontMetrics().elidedText(file.fileName(), Qt::ElideMiddle, 202));
-        labels->addWidget(name);
-        auto *meta = new QLabel;
-        meta->setProperty("role", "mono");
-        meta->setText(s.info.ready ? QString("%1 × %2   ·   %3 fps")
-                                         .arg(s.info.width)
-                                         .arg(s.info.height)
-                                         .arg(fpsText(s.info.fps))
-                      : s.info.error.isEmpty() ? "正在建立帧索引…"
-                                               : "素材不可用");
-        labels->addWidget(meta);
-        row->addLayout(labels, 1);
-        m_list->setItemWidget(item, w);
+        const QString details = s.info.ready ? QString("%1 × %2   ·   %3 fps")
+                                                   .arg(s.info.width).arg(s.info.height).arg(fpsText(s.info.fps))
+                                : s.info.error.isEmpty() ? "正在建立帧索引…" : "素材不可用";
+        item->setIcon(sourceBadge(i, m_list->font()));
+        item->setText(file.fileName() + '\n' + details);
     }
     m_list->setFixedHeight(qBound(45, int(m_sources.size()) * 45 + 3, 181));
     m_list->setCurrentRow(editorIndex());
@@ -659,7 +650,7 @@ void ReviewWindow::updateEditor() {
     m_sound->setToolTip(hasAudio ? "播放主素材音频" : "主素材没有音轨");
     m_sound->setEnabled(hasAudio);
     m_loop->setEnabled(exists);
-    m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play, QColor("#16291e")));
+    m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play));
     auto addRate = [this](double rate) {
         if (isValidProjectRate(rate) && m_fps->findData(rate) < 0)
             m_fps->insertItem(m_fps->count() - 1,
