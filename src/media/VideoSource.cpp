@@ -339,9 +339,11 @@ public:
         return true;
     }
 
-    std::shared_ptr<const VideoFrame> displayFrame()
+    std::shared_ptr<const VideoFrame> displayFrame(int ordinal)
     {
         auto image = std::make_shared<VideoFrame>();
+        image->ordinal = ordinal;
+        image->pts = frame->best_effort_timestamp;
         image->width = frame->width;
         image->height = frame->height;
         auto sar = av_guess_sample_aspect_ratio(format, stream, frame);
@@ -663,7 +665,7 @@ struct VideoSource::Impl {
                     retain = cache.empty() || used <= budget - maxFrameBytes;
                 }
                 if (retain) {
-                    auto picture = reader.displayFrame();
+                    auto picture = reader.displayFrame(int(idx->stamps.size()) - 1);
                     std::lock_guard lock(mutex);
                     put(int(idx->stamps.size() - 1), std::move(picture));
                 }
@@ -779,7 +781,7 @@ struct VideoSource::Impl {
                         break;
                 }
                 if (retain) {
-                    auto picture = reader.displayFrame();
+                    auto picture = reader.displayFrame(ordinal);
                     std::lock_guard lock(mutex);
                     put(ordinal, std::move(picture));
                 }

@@ -1,5 +1,6 @@
 #include "ReviewWindow.h"
 #include "Icons.h"
+#include "ProjectTabs.h"
 #include "Timeline.h"
 
 #include <QAction>
@@ -51,7 +52,9 @@ double snapTick(double tick, double magnitude = 0.) {
 }
 } // namespace
 
-ReviewWindow::ReviewWindow(QWidget *parent) : QMainWindow(parent) {
+ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(parent), m_tabs(tabs) {
+    if (tabs)
+        setWindowFlags(Qt::Widget);
     m_budget = QSettings().value("cacheGiB", 2).toLongLong();
     if (!QList<qint64>{1, 2, 4, 8, 16, 32}.contains(m_budget))
         m_budget = 2;
@@ -87,6 +90,24 @@ ReviewWindow::ReviewWindow(QWidget *parent) : QMainWindow(parent) {
     updateEditor();
     updateTitle();
 }
+void ReviewWindow::prepareCaptureLayout() {
+    if (!m_tabs || m_tabs->activeProject() == this)
+        return;
+    // Hidden pages do not receive normal resize events until first shown. Lay out the
+    // path down to the canvas at the current tab size before capturing it offscreen.
+    resize(m_tabs->activeProject()->size());
+    ensurePolished();
+    QList<QWidget *> parents;
+    for (auto *w = m_canvas->parentWidget(); w && w != this; w = w->parentWidget())
+        parents.prepend(w);
+    parents.prepend(this);
+    for (auto *w : parents) {
+        if (auto *layout = w->layout()) {
+            layout->invalidate();
+            layout->activate();
+        }
+    }
+}
 const VideoSource *ReviewWindow::source(int index) const {
     return index >= 0 && size_t(index) < m_sources.size() ? m_sources[size_t(index)].media.get() : nullptr;
 }
@@ -96,13 +117,14 @@ bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
         handleFileDrag(static_cast<QDropEvent *>(event));
         return true;
     }
-    if (object == this && (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide))
+    if ((object == window() && event->type() == QEvent::WindowDeactivate) ||
+        (object == this && event->type() == QEvent::Hide))
         m_canvas->releasePanKey();
     if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress &&
         event->type() != QEvent::KeyRelease)
         return false;
     const auto *target = qobject_cast<QWidget *>(object);
-    if (!target || target->window() != this)
+    if (!target || !isVisible() || target->window() != window())
         return false;
     auto *key = static_cast<QKeyEvent *>(event);
     if (key->key() != Qt::Key_Space || (key->modifiers() != Qt::NoModifier && !m_canvas->panKeyDown()))
@@ -153,6 +175,10 @@ void ReviewWindow::projectDialog() {
 void ReviewWindow::openPaths(const QStringList &paths) {
     if (paths.isEmpty())
         return;
+    if (m_tabs) {
+        m_tabs->openPaths(paths);
+        return;
+    }
     QStringList videos;
     for (const auto &path : paths) {
         if (isScenePath(path)) {
@@ -172,15 +198,14 @@ void ReviewWindow::addMedia(const QStringList &paths) {
         return;
     setPlayback(0);
     const bool first = m_sources.empty();
-    const auto share = m_budget / qMax<qint64>(1, m_sources.size() + paths.size());
-    for (auto &s : m_sources)
-        s.media->setCacheBudget(share);
+    const auto share = cacheAllowance() / qint64(m_sources.size() + paths.size());
     for (const auto &path : paths) {
         ClipSettings clip;
         clip.path = QFileInfo(path).absoluteFilePath();
         m_scene.clips.push_back(clip);
         m_sources.push_back({std::make_unique<VideoSource>(clip.path, share), {}});
     }
+    updateCacheBudgets();
     if (first) {
         m_scene.primary = 0;
         m_scene.reference = m_sources.size() > 1 ? 1 : 0;
@@ -214,9 +239,10 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_dirty = false;
     m_followRate = false;
     QSettings().setValue("lastFolder", QFileInfo(path).absolutePath());
-    const auto share = m_budget / qMax<qint64>(1, m_scene.clips.size());
+    const auto share = cacheAllowance() / qMax<qint64>(1, m_scene.clips.size());
     for (const auto &clip : m_scene.clips)
         m_sources.push_back({std::make_unique<VideoSource>(clip.path, share), {}});
+    updateCacheBudgets();
     if (m_scene.primary == m_scene.reference && m_sources.size() > 1)
         m_scene.reference = m_scene.primary ? 0 : 1;
     m_canvas->setMode(CompareMode(m_scene.mode));
@@ -268,6 +294,10 @@ bool ReviewWindow::allowReplace() {
     return answer == QMessageBox::Discard || (answer == QMessageBox::Save && saveDialog());
 }
 void ReviewWindow::newProject() {
+    if (m_tabs) {
+        m_tabs->newTab();
+        return;
+    }
     if (!allowReplace())
         return;
     setPlayback(0);
@@ -305,11 +335,21 @@ void ReviewWindow::markDirty() {
         updateTitle();
     }
 }
+QString ReviewWindow::projectName() const {
+    if (!m_path.isEmpty())
+        return QFileInfo(m_path).completeBaseName();
+    if (!m_scene.clips.isEmpty())
+        return QFileInfo(m_scene.clips.front().path).completeBaseName();
+    return QStringLiteral("未命名工程");
+}
 void ReviewWindow::updateTitle() {
-    const auto name = m_path.isEmpty() ? QString("未命名工程") : QFileInfo(m_path).completeBaseName();
+    const auto name = projectName();
     m_project->setText(name + (m_dirty ? "  •" : ""));
     setWindowTitle(name + "[*] — FrameViewer");
-    setWindowModified(m_dirty);
+    if (m_tabs)
+        m_tabs->refreshTitle(this);
+    else
+        setWindowModified(m_dirty);
 }
 void ReviewWindow::select(int index) {
     if (!source(index) || editorIndex() == index)
@@ -368,9 +408,11 @@ void ReviewWindow::updateTransformFields() {
     m_resetTransform->setEnabled(t != ClipTransform{});
 }
 void ReviewWindow::removeSelected() {
-    const int index = editorIndex();
+    removeClip(editorIndex());
+}
+bool ReviewWindow::removeClip(int index) {
     if (!source(index))
-        return;
+        return false;
     setPlayback(0);
     stopAudio();
     m_sources.erase(m_sources.begin() + index);
@@ -379,7 +421,8 @@ void ReviewWindow::removeSelected() {
         --m_scene.primary;
     else if (index == m_scene.primary)
         m_scene.primary = qMin(index, qMax(0, int(m_sources.size()) - 1));
-    m_editReference = false;
+    if (index == m_scene.reference)
+        m_editReference = false;
     m_scene.reference = qMax(0, m_scene.reference - (m_scene.reference >= index));
     if (m_scene.reference == m_scene.primary && m_sources.size() > 1)
         m_scene.reference = m_scene.primary ? 0 : 1;
@@ -387,14 +430,14 @@ void ReviewWindow::removeSelected() {
         m_followRate = true;
         m_scene.timelineStart = 0;
     }
-    for (auto &s : m_sources)
-        s.media->setCacheBudget(m_budget / m_sources.size());
+    updateCacheBudgets();
     m_canvas->setSources({});
     markDirty();
     rebuildList();
     updateRange();
     updateEditor();
     invalidate();
+    return true;
 }
 void ReviewWindow::relink() {
     const int index = editorIndex();
@@ -404,12 +447,25 @@ void ReviewWindow::relink() {
         this, "重新定位素材", QFileInfo(m_scene.clips[m_scene.primary].path).absolutePath(), videoFilter);
     if (path.isEmpty())
         return;
+    replaceMedia(index, path);
+}
+void ReviewWindow::replaceMedia(int index, const QString &path) {
     setPlayback(0);
+    if (m_player && m_audioPath == m_scene.clips[index].path) {
+        m_player->setSource({});
+        m_audioPath.clear();
+    }
     auto &clip = m_scene.clips[index];
-    clip.path = QFileInfo(path).absoluteFilePath();
-    m_sources[index] = {std::make_unique<VideoSource>(clip.path, m_budget / m_sources.size()), {}};
-    markDirty();
+    const auto absolutePath = QFileInfo(path).absoluteFilePath();
+    if (clip.path != absolutePath) {
+        clip.path = absolutePath;
+        markDirty();
+    } else {
+        ++m_reviewRevision;
+    }
+    m_sources[index] = {std::make_unique<VideoSource>(clip.path, cacheAllowance() / m_sources.size()), {}};
     rebuildList();
+    updateRange();
     updateEditor();
     invalidate();
 }
@@ -457,6 +513,7 @@ void ReviewWindow::rebuildList() {
     m_list->setFixedHeight(qBound(45, int(m_sources.size()) * 45 + 3, 181));
     m_list->setCurrentRow(editorIndex());
     m_stack->setCurrentIndex(m_sources.empty() ? 0 : 1);
+    updateTitle();
 }
 int ReviewWindow::outPoint(int index) const {
     int last = m_sources[index].info.frameCount - 1;
@@ -608,13 +665,29 @@ void ReviewWindow::setRate(double rate) {
     updateEditor();
     invalidate();
 }
-void ReviewWindow::setBudget(qint64 bytes) {
-    m_budget = bytes;
-    QSettings().setValue("cacheGiB", bytes >> 30);
+qint64 ReviewWindow::cacheAllowance() const {
+    return m_tabs ? m_tabs->cacheAllowance(this) : m_budget;
+}
+void ReviewWindow::applyCacheAllowance(qint64 bytes) {
     for (auto &s : m_sources)
         s.media->setCacheBudget(bytes / qint64(m_sources.size()));
     m_statTime = -1000;
     schedule();
+}
+void ReviewWindow::updateCacheBudgets() {
+    if (m_tabs)
+        m_tabs->rebalanceCaches();
+    else
+        applyCacheAllowance(m_budget);
+}
+void ReviewWindow::setBudget(qint64 bytes) {
+    QSettings().setValue("cacheGiB", bytes >> 30);
+    if (m_tabs)
+        m_tabs->setCacheLimit(bytes);
+    else {
+        m_budget = bytes;
+        applyCacheAllowance(bytes);
+    }
 }
 void ReviewWindow::setMode(CompareMode mode) {
     if (int(mode) == m_scene.mode)

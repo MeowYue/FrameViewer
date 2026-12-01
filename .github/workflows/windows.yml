@@ -118,6 +118,10 @@ jobs:
           $reply = $init | & "$package\FrameViewerMcp.exe" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $reply.result.serverInfo.name -ne 'frameviewer') { throw 'Packaged MCP handshake failed' }
 
+      - name: Exercise the packaged playback diagnostic with both renderers
+        timeout-minutes: 4
+        run: python tests/windows_playback_kit.py dist/FrameViewer-win64
+
       - name: Upload portable player
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

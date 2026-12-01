@@ -87,6 +87,7 @@ bool ReviewWindow::present() {
         CanvasSource entry;
         entry.label = sourceTag(i) + "   " + QFileInfo(c.path).completeBaseName();
         entry.projectIndex = i;
+        entry.sourceFrame = frame;
         entry.transform = c.transform;
         if (frame >= 0 && s.info.error.isEmpty()) {
             if (!m_direction)
@@ -114,7 +115,7 @@ bool ReviewWindow::present() {
         m_status->setText(loading ? "正在建立帧索引…" : QString("正在定位工程帧 %1…").arg(m_scene.frame));
         return false;
     }
-    m_canvas->setSources(std::move(frames));
+    m_canvas->setSources(std::move(frames), m_scene.frame, m_direction);
     m_presented = m_scene.frame;
     if (m_annotationFrame != m_presented) {
         m_annotationFrame = m_presented;
@@ -192,6 +193,7 @@ void ReviewWindow::pump() {
 void ReviewWindow::setPosition(int frame) {
     int before = m_scene.frame;
     m_scene.frame = std::clamp(frame, m_first, m_last);
+    m_canvas->tracePosition(m_scene.frame, m_direction);
     if (m_scene.frame > before)
         m_hint = 1;
     else if (m_scene.frame < before)

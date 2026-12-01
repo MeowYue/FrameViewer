@@ -33,6 +33,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
     $pack = Join-Path $PSScriptRoot "../packaging"
     Copy-Item (Join-Path $pack "THIRD-PARTY.txt") $stage
+    Copy-Item -LiteralPath (Join-Path $pack 'windows/Test-Playback.cmd') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $pack 'windows/diagnostics') -Destination $stage -Recurse
     $licenses = Join-Path $stage "licenses"
     Copy-Item (Join-Path $pack "licenses") $licenses -Recurse
     $shares = Join-Path $buildPath "vcpkg_installed/x64-windows/share"

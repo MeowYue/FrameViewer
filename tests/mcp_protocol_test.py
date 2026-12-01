@@ -98,8 +98,10 @@ def check_color(actual, expected):
     assert max(abs(a - b) for a, b in zip(actual, expected)) < 4, (actual, expected)
 
 
-def capture(client, frame, mode=None, max_width=256, *, swapped=False):
+def capture(client, frame, mode=None, max_width=256, *, swapped=False, tab_id=None):
     args = {"frame": frame, "max_width": max_width}
+    if tab_id is not None:
+        args["tab_id"] = tab_id
     if mode is not None:
         args["grease_pencil"] = mode
     result = client.call("capture_viewport", args)
@@ -107,6 +109,7 @@ def capture(client, frame, mode=None, max_width=256, *, swapped=False):
     meta, image = result["content"]
     assert meta["type"] == "text"
     description = json.loads(meta["text"])
+    assert tab_id is None or description["tab_id"] == tab_id
     assert description["frame"] == frame and image["type"] == "image"
     assert image["mimeType"] == "image/png"
     png = base64.b64decode(image["data"], validate=True)
@@ -227,6 +230,76 @@ def check_transforms(client):
     capture(client, 37)
 
 
+def check_tab_workflow(client, folder, original, project, legacy, marks):
+    visible = original["tab_id"]
+    tabs = client.text("list_tabs")
+    assert len(tabs["tabs"]) == 2 and tabs["active_tab_id"] == visible
+    assert client.text("open_project", path=str(project))["dirty"]
+    assert len(client.text("get_state")["clips"]) == 3
+    assert client.call("open_project", {"tab_id": visible, "path": str(legacy)}).get("isError")
+    assert client.call("close_tab", {"tab_id": visible}).get("isError")
+    expected = sorted((mark["frame"], len(mark["strokes"])) for mark in marks)
+    listed = client.text("list_annotations", tab_id=visible)
+    assert [(f["frame"], f["stroke_count"]) for f in listed["frames"]] == expected
+
+    background = client.text("new_tab", activate=False)["tab_id"]
+    assert client.text("get_state")["tab_id"] == visible
+    for bad in (None, 7, "", "no-such-tab"):
+        assert client.call("add_media", {"tab_id": bad, "paths": [original["clips"][0]["path"]]}).get("isError")
+    assert client.call("switch_tab").get("isError") and client.call("close_tab").get("isError")
+    assert client.call("save_project", {"tab_id": background}).get("isError")
+    # Read marks and actual pixels from a never-shown tab in the native renderer as well as offscreen.
+    copy = folder / "另一版.frameview"
+    copy.write_bytes(project.read_bytes())
+    client.text("open_project", tab_id=background, path=str(copy))
+    pencil, center, _ = capture(client, 3, tab_id=background)
+    assert pencil["has_strokes"]
+    check_color(center, (255, 0, 255))
+    assert client.text("get_state")["frame"] == original["frame"]
+    assert client.text("get_state")["tab_id"] == visible
+
+    for index in (-1, 2, 0.5, True):
+        assert client.call("remove_media", {"index": index, "tab_id": background}).get("isError")
+    removed = client.text("remove_media", index=0, tab_id=background)
+    assert removed["dirty"] and [c["path"] for c in removed["clips"]] == [original["clips"][1]["path"]]
+    assert Path(original["clips"][0]["path"]).is_file() and original["clips"][0]["path"] != original["clips"][1]["path"]
+    assert len(client.text("get_state", tab_id=visible)["clips"]) == 3
+    assert client.call("save_project", {"path": str(project), "tab_id": background}).get("isError")
+    broken = folder / "invalid.frameview"
+    broken.write_text("{}", encoding="utf-8")
+    assert client.call("open_project", {"path": str(broken)}).get("isError")
+    assert len(client.text("list_tabs")["tabs"]) == 3
+    assert client.call("save_project", {"tab_id": background, "path": str(broken)}).get("isError")
+    saved = folder / "复核.frameview"
+    state = client.text("save_project", tab_id=background, path=str(saved))
+    assert not state["dirty"] and Path(state["project"]).resolve() == saved.resolve()
+    client.text("seek_frame", frame=12, tab_id=background)
+    client.text("save_project", tab_id=background)
+    assert json.loads(saved.read_text(encoding="utf-8"))["frame"] == 12
+    assert client.text("close_tab", tab_id=background)["active_tab_id"] == visible
+    assert client.call("get_state", {"tab_id": background}).get("isError")
+    reopened = client.text("open_project", path=str(saved))
+    assert reopened["active"] and reopened["tab_id"] != background and len(reopened["clips"]) == 1
+    assert client.text("list_annotations")["frames"] == listed["frames"]
+    assert client.text("switch_tab", tab_id=visible)["dirty"]
+
+    # A new render at the same path must replace the pixels in the decoder cache.
+    take = client.text("new_tab", activate=False)["tab_id"]
+    preview = folder / "playblast.y4m"
+    write_ramp(preview, 60, 50)
+    client.text("add_media", tab_id=take, paths=[str(preview)])
+    def center_gray():
+        result = client.call("capture_viewport", {"tab_id": take, "frame": 4, "max_width": 128})
+        assert not result.get("isError"), result
+        image = base64.b64decode(result["content"][1]["data"])
+        return inspect_png(image)[2][1]
+    check_color(center_gray(), (44,) * 3)
+    write_ramp(preview, 60, 120)
+    client.text("reload_media", tab_id=take, index=0)
+    check_color(center_gray(), (126,) * 3)
+    assert client.text("get_state")["tab_id"] == visible
+
+
 def run(bridge, player, media, work, native=False):
     endpoint = "FrameViewer-test-" + uuid.uuid4().hex if os.name == "nt" else str(work / "review.sock")
     env = {**os.environ, "FRAMEVIEWER_MCP_ENDPOINT": endpoint}
@@ -247,7 +320,8 @@ def run(bridge, player, media, work, native=False):
         listing = client.rpc("tools/list")["result"]["tools"]
         names = {t["name"] for t in listing}
         assert {"get_state", "add_media", "open_project", "set_compare", "set_transforms",
-                "seek_frame", "capture_viewport"} == names
+                "seek_frame", "capture_viewport", "list_tabs", "new_tab", "switch_tab", "close_tab",
+                "remove_media", "reload_media", "save_project", "list_annotations"} == names
         transform_schema = next(t["inputSchema"] for t in listing if t["name"] == "set_transforms")
         assert transform_schema["required"] == ["clips"]
         item = transform_schema["properties"]["clips"]["items"]
@@ -307,8 +381,7 @@ def run(bridge, player, media, work, native=False):
         assert client.call("capture_viewport", {"frame": "bad"}).get("isError")
         state = client.text("add_media", paths=[str(media / "reference24.mp4")])
         assert len(state["clips"]) == 3 and state["dirty"]
-        assert client.call("open_project", {"path": str(project)}).get("isError")
-        assert len(client.text("get_state")["clips"]) == 3
+        check_tab_workflow(client, work, state, project, legacy, marks)
     finally:
         try:
             client.close()

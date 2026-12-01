@@ -1,9 +1,9 @@
 #pragma once
+#include "DisplayWindow.h"
 #include "Scene.h"
 #include "media/VideoSource.h"
 #include "view/VideoCanvas.h"
 #include <QElapsedTimer>
-#include <QMainWindow>
 #include <QTimer>
 #include <array>
 #include <memory>
@@ -26,11 +26,17 @@ class QAction;
 
 namespace fv {
 class Timeline;
-class ReviewWindow final : public QMainWindow {
+class ProjectTabs;
+class ReviewWindow final : public DisplayWindow {
   public:
-    explicit ReviewWindow(QWidget *parent = nullptr);
+    explicit ReviewWindow(QWidget *parent = nullptr, ProjectTabs *tabs = nullptr);
+    QString projectName() const;
+    void prepareCaptureLayout();
+    const QString &projectPath() const { return m_path; }
+    bool isDirty() const { return m_dirty; }
     void openPaths(const QStringList &paths);
     void addMedia(const QStringList &paths);
+    bool removeClip(int index);
     bool openProject(const QString &path, QString &error);
     bool writeProject(const QString &path, QString &error);
     void seek(int frame);
@@ -43,15 +49,14 @@ class ReviewWindow final : public QMainWindow {
     void setPlayback(int direction);
 
   protected:
-    bool event(QEvent *event) override;
-#ifdef Q_OS_WIN
-    bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override;
-#endif
     bool eventFilter(QObject *object, QEvent *event) override;
     void closeEvent(QCloseEvent *) override;
 
   private:
     friend class ReviewControl;
+    friend class ProjectTabs;
+    ProjectTabs *m_tabs{};
+    QList<QMenu *> m_projectMenus;
     struct Source {
         std::unique_ptr<VideoSource> media;
         VideoInfo info;
@@ -60,8 +65,6 @@ class ReviewWindow final : public QMainWindow {
     quint64 m_reviewRevision = 0;
     std::vector<Source> m_sources;
     QString m_path;
-    bool m_displayRefreshQueued = false;
-    void scheduleDisplayRefresh();
     bool m_dirty = false, m_followRate = true, m_updating = false, m_renderDirty = true;
     bool m_editReference = false;
     int m_scrubStartFrame = 0;
@@ -121,6 +124,7 @@ class ReviewWindow final : public QMainWindow {
     void applyTransform(int index, const ClipTransform &transform);
     void removeSelected();
     void relink();
+    void replaceMedia(int index, const QString &path);
     void markDirty();
     void updateTitle();
     void rebuildList();
@@ -131,6 +135,9 @@ class ReviewWindow final : public QMainWindow {
     std::pair<int, int> playbackRange() const;
     void setOverlap(bool enabled);
     void setBudget(qint64 bytes);
+    void updateCacheBudgets();
+    qint64 cacheAllowance() const;
+    void applyCacheAllowance(qint64 bytes);
     void editClip(int field);
     void setClipStart(int frame, bool preserveTimelineStart);
     void nudgeClip(int frames);

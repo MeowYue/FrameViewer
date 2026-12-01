@@ -1,0 +1,10 @@
+{
+  "format": "FrameViewer",
+  "version": 1,
+  "clips": [{ "path": "FrameOrder60.mp4" }],
+  "fps": 60,
+  "frame": 0,
+  "mode": 0,
+  "loop": false,
+  "sound": false
+}

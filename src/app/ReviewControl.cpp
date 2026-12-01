@@ -1,5 +1,6 @@
 #include "ReviewControl.h"
 #include "ReviewWindow.h"
+#include "ProjectTabs.h"
 #include "mcp/ReviewEndpoint.h"
 
 #include <QApplication>
@@ -88,7 +89,7 @@ QString stageTransforms(const QJsonObject &args, const Scene &scene, QMap<int, C
 }
 } // namespace
 
-ReviewControl::ReviewControl(ReviewWindow &view) : window(view) {
+ReviewControl::ReviewControl(ProjectTabs &host) : tabs(host) {
     connect(&server, &QLocalServer::newConnection, this, &ReviewControl::accept);
     listen();
 }
@@ -154,15 +155,25 @@ void ReviewControl::accept() {
                 finish(*s, failure("Expected a tool name and arguments object."));
                 return;
             }
-            dispatch(*s, json["tool"].toString(), json["arguments"].toObject());
+            const auto name = json["tool"].toString();
+            dispatch(*s, name.startsWith("tab/") ? name.mid(4) : name, json["arguments"].toObject());
         };
         connect(s, &QLocalSocket::readyRead, s, readRequest);
         readRequest();
     }
 }
 
-QJsonObject ReviewControl::state() const {
-    const auto &v = window;
+QJsonObject ReviewControl::tabList() const {
+    QJsonArray items;
+    for (const auto *v : tabs.projects()) {
+        items.append(QJsonObject{{"tab_id", tabs.idFor(v)}, {"name", v->projectName()},
+                                 {"project", v->projectPath().isEmpty() ? QJsonValue::Null : QJsonValue(v->projectPath())},
+                                 {"dirty", v->isDirty()}, {"clip_count", v->scene().clips.size()}});
+    }
+    return {{"active_tab_id", tabs.idFor(tabs.activeProject())}, {"tabs", items}};
+}
+
+QJsonObject ReviewControl::state(const ReviewWindow &v) const {
     const auto &sc = v.scene();
     QJsonArray clips;
     for (int i = 0; i < sc.clips.size(); ++i) {
@@ -173,7 +184,8 @@ QJsonObject ReviewControl::state() const {
             {"transform", transformState(sc.clips[i].transform)},
             {"source_frame", shown >= 0 ? QJsonValue(shown) : QJsonValue::Null}});
     }
-    return {{"project", v.m_path.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(v.m_path)},
+    return {{"tab_id", tabs.idFor(&v)}, {"name", v.projectName()}, {"active", tabs.activeProject() == &v},
+        {"project", v.m_path.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(v.m_path)},
         {"dirty", v.m_dirty}, {"fps", sc.fps}, {"frame", sc.frame},
         {"presented_frame", v.m_annotationFrame ? QJsonValue(*v.m_annotationFrame) : QJsonValue::Null},
         {"first_frame", v.m_first}, {"last_frame", v.m_last}, {"playing", v.m_direction},
@@ -181,29 +193,99 @@ QJsonObject ReviewControl::state() const {
         {"mix", sc.mix}, {"clips", clips}};
 }
 
-void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJsonObject &args) {
+void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJsonObject &arguments) {
     auto reject = [&](const QString &error) { finish(socket, failure(error)); };
-    auto &v = window;
-    if (tool == "get_state") {
-        finish(socket, success(state()));
+    if (tool == "list_tabs") {
+        finish(socket, success(tabList()));
         return;
     }
-    if (positioning || QApplication::activeModalWidget()) {
-        reject("The viewer is busy. Finish the open dialog or pending frame request and retry.");
+    auto args = arguments;
+    const auto targetId = args.take("tab_id");
+    ReviewWindow *project = targetId.isUndefined() ? tabs.activeProject() : tabs.findProject(targetId.toString());
+    if (!project || ((tool == "switch_tab" || tool == "close_tab") && targetId.isUndefined())) {
+        reject("Supply a valid tab_id from list_tabs.");
+        return;
+    }
+    if (tool == "get_state") {
+        finish(socket, success(state(*project)));
+        return;
+    }
+    if (tool == "list_annotations") {
+        QJsonArray frames;
+        const auto &marks = project->scene().annotations.frames;
+        for (auto it = marks.cbegin(); it != marks.cend(); ++it) {
+            if (!it.value().isEmpty())
+                frames.append(QJsonObject{{"frame", it.key()}, {"stroke_count", it.value().size()}});
+        }
+        finish(socket, success({{"tab_id", tabs.idFor(project)}, {"frames", frames}}));
+        return;
+    }
+    if (QApplication::activeModalWidget()) {
+        reject("Finish the open dialog in FrameViewer and retry.");
+        return;
+    }
+    if (tool == "new_tab") {
+        const auto activate = args.value("activate");
+        if (!activate.isUndefined() && !activate.isBool()) { reject("activate must be a boolean."); return; }
+        finish(socket, success(state(*tabs.newTab(activate.toBool(true)))));
+        return;
+    }
+    if (tool == "switch_tab") {
+        tabs.activateTab(targetId.toString());
+        finish(socket, success(state(*project)));
+        return;
+    }
+    if (positioning.value(tabs.idFor(project)) || project->m_canvas->gestureActive()) {
+        reject("Finish the pending frame request or viewport gesture in this tab and retry.");
+        return;
+    }
+    if (tool == "close_tab") {
+        QString error;
+        if (!tabs.closeTab(targetId.toString(), false, error)) { reject(error); return; }
+        finish(socket, success(tabList()));
         return;
     }
     if (tool == "open_project") {
         const auto path = args["path"].toString();
-        if (v.m_dirty) {
-            reject("The current project has unsaved changes. Save or close it in FrameViewer first.");
-            return;
-        }
         if (!validFile(path) || !path.endsWith(".frameview", Qt::CaseInsensitive)) {
             reject("Expected a readable absolute .frameview file path.");
             return;
         }
         QString error;
-        if (!v.openProject(path, error)) { reject(error); return; }
+        project = tabs.openInTab(path, targetId.isUndefined() ? nullptr : project, error);
+        if (!project) { reject(error); return; }
+        finish(socket, success(state(*project)));
+        return;
+    }
+    auto &v = *project;
+    if (tool == "save_project") {
+        const QString path = args.contains("path") ? args.value("path").toString() : v.projectPath();
+        const QFileInfo file(path);
+        if (!file.isAbsolute() || !path.endsWith(".frameview", Qt::CaseInsensitive)) {
+            reject("Supply an absolute .frameview path for the first save or Save As.");
+            return;
+        }
+        for (const auto *other : tabs.projects()) {
+            if (other != project && !other->projectPath().isEmpty() && QFileInfo(other->projectPath()) == file) {
+                reject("This destination belongs to another open tab.");
+                return;
+            }
+        }
+        if (file.exists() && (v.projectPath().isEmpty() || QFileInfo(v.projectPath()) != file)) {
+            reject("Choose a new path for Save As. A different project already exists at this path.");
+            return;
+        }
+        QString error;
+        if (!v.writeProject(path, error)) { reject(error); return; }
+    } else if (tool == "remove_media") {
+        const auto index = integer(args["index"]);
+        if (!index || !v.removeClip(*index)) { reject("Supply a valid zero-based clip index from get_state."); return; }
+    } else if (tool == "reload_media") {
+        const auto index = integer(args["index"]);
+        if (!index || !v.source(*index)) { reject("Supply a valid clip index from get_state."); return; }
+        const auto path = v.scene().clips[*index].path;
+        if (!validFile(path)) { reject("The clip source file is missing or unreadable."); return; }
+        v.replaceMedia(*index, path);
     } else if (tool == "add_media") {
         const auto paths = args["paths"].toArray();
         if (paths.isEmpty() || paths.size() > 64) { reject("Supply 1 to 64 video paths."); return; }
@@ -261,16 +343,17 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
         for (auto it = updates.cbegin(); it != updates.cend(); ++it)
             v.applyTransform(it.key(), it.value());
     } else if (tool == "seek_frame" || tool == "capture_viewport") {
-        positionForRequest(socket, args, tool == "capture_viewport");
+        positionForRequest(v, socket, args, tool == "capture_viewport");
         return;
     } else {
         reject("Unknown review tool: " + tool);
         return;
     }
-    finish(socket, success(state()));
+    finish(socket, success(state(v)));
 }
 
-QJsonObject ReviewControl::captureViewport(int frame, int maxWidth, const QString &pencilMode) const {
+QJsonObject ReviewControl::captureViewport(ReviewWindow &window, int frame, int maxWidth, const QString &pencilMode) const {
+    window.prepareCaptureLayout();
     auto &canvas = *window.m_canvas;
     QImage image = canvas.captureFrame(pencilMode == "overlay");
     if (image.isNull()) return failure("Could not capture the viewport.");
@@ -282,12 +365,11 @@ QJsonObject ReviewControl::captureViewport(int frame, int maxWidth, const QStrin
     if (!image.save(&buffer, "PNG")) return failure("PNG encoding failed.");
     auto pencil = canvas.pencilMetadata(image.size(), pencilMode != "omit");
     pencil.insert("mode", pencilMode);
-    return success({{"frame", frame}, {"width", image.width()}, {"height", image.height()}, {"grease_pencil", pencil},
+    return success({{"tab_id", tabs.idFor(&window)}, {"frame", frame}, {"width", image.width()}, {"height", image.height()}, {"grease_pencil", pencil},
                     {"mimeType", "image/png"}, {"data", QString::fromLatin1(png.toBase64())}});
 }
 
-void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &args, bool capture) {
-    auto &v = window;
+void ReviewControl::positionForRequest(ReviewWindow &v, QLocalSocket &socket, const QJsonObject &args, bool capture) {
     const auto frame = capture && !args.contains("frame")
         ? std::optional<int>(v.m_annotationFrame.value_or(v.currentFrame()))
         : integer(args["frame"]);
@@ -307,20 +389,23 @@ void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &
     }
 
     v.setPlayback(0);
-    positioning = &socket;
+    const auto tabId = tabs.idFor(&v);
+    positioning.insert(tabId, &socket);
     auto *poll = new QTimer(&socket);
     poll->setInterval(12);
     QElapsedTimer elapsed;
     elapsed.start();
     // Defer seeking until metadata fixes the true mixed-rate timeline range.
-    auto advance = [this, poll, &socket, capture, frame = *frame, width = *width, pencilMode, elapsed,
+    auto advance = [this, poll, &socket, tabId, capture, frame = *frame, width = *width, pencilMode, elapsed,
                     revision = v.m_reviewRevision, sought = false]() mutable {
         auto done = [&](const QJsonObject &reply) {
             poll->stop();
-            positioning = nullptr;
+            positioning.remove(tabId);
             finish(socket, reply);
         };
-        auto &v = window;
+        auto *project = tabs.findProject(tabId);
+        if (!project) { done(failure("The requested tab was closed.")); return; }
+        auto &v = *project;
         if (elapsed.elapsed() >= 30000) { done(failure("Timed out waiting for the requested frame.")); return; }
         if (v.m_reviewRevision != revision || v.m_direction || v.m_canvas->pencilGestureActive() ||
             QApplication::activeModalWidget()) {
@@ -342,7 +427,7 @@ void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &
         }
         if (v.currentFrame() != frame) { done(failure("The playhead moved during the request.")); return; }
         if (v.m_renderDirty || v.m_annotationFrame != frame) return;
-        done(capture ? captureViewport(frame, width, pencilMode) : success(state()));
+        done(capture ? captureViewport(v, frame, width, pencilMode) : success(state(v)));
     };
     connect(poll, &QTimer::timeout, &socket, std::move(advance));
     poll->start();

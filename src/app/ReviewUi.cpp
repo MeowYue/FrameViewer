@@ -2,6 +2,7 @@
 #include "Diagnostics.h"
 #include "Icons.h"
 #include "ReviewWindow.h"
+#include "ProjectTabs.h"
 #include "Timeline.h"
 
 #include <QApplication>
@@ -201,7 +202,7 @@ void ReviewWindow::buildUi() {
     mh->addSpacing(6);
     auto *full = button("", Glyph::Expand, "全屏 / 退出全屏 (F)");
     mh->addWidget(full);
-    connect(full, &QPushButton::clicked, this, [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+    connect(full, &QPushButton::clicked, this, [this] { window()->isFullScreen() ? window()->showNormal() : window()->showFullScreen(); });
     auto *inspectorToggle = button("", Glyph::Sidebar, "收起或展开素材检查器");
     inspectorToggle->setObjectName("toggleInspector");
     inspectorToggle->setCheckable(true);
@@ -602,7 +603,8 @@ void ReviewWindow::buildUi() {
     m_cache = label("已缓存 0 MiB", "mono");
     foot->addWidget(m_cache);
     m_budgetBox = new QComboBox;
-    m_budgetBox->setToolTip("总帧缓存上限");
+    m_budgetBox->setObjectName("cacheBudget");
+    m_budgetBox->setToolTip("全部工程共享的帧缓存上限");
     for (int gib : {1, 2, 4, 8, 16, 32})
         m_budgetBox->addItem(QString("%1 GiB").arg(gib), qint64(gib) << 30);
     foot->addWidget(m_budgetBox);
@@ -801,14 +803,27 @@ void ReviewWindow::customRateDialog() {
 }
 
 void ReviewWindow::buildMenus() {
-    m_fileMenu = menuBar()->addMenu("文件");
-    m_fileMenu->addAction("新建工程…", QKeySequence::New, this, &ReviewWindow::newProject);
+    const auto makeMenu = [this](const QString &name) {
+        auto *menu = new QMenu(name, this);
+        m_projectMenus.append(menu);
+        if (!m_tabs)
+            menuBar()->addMenu(menu);
+        return menu;
+    };
+    m_fileMenu = makeMenu("文件");
+    auto *create = m_fileMenu->addAction(m_tabs ? "新建工程标签" : "新建工程…", QKeySequence::New,
+                                         this, &ReviewWindow::newProject);
+    if (m_tabs) {
+        create->setShortcuts({QKeySequence::New, QKeySequence("Ctrl+T")});
+        auto *close = m_fileMenu->addAction("关闭工程标签", this, [this] { m_tabs->requestClose(this); });
+        close->setShortcuts(QKeySequence::Close);
+    }
     m_fileMenu->addAction("打开工程…", QKeySequence("Ctrl+Shift+O"), this, &ReviewWindow::projectDialog);
     m_fileMenu->addAction("导入视频…", QKeySequence::Open, this, &ReviewWindow::openDialog);
     m_fileMenu->addSeparator();
     m_fileMenu->addAction("保存工程", QKeySequence::Save, this, [this] { saveDialog(); });
     m_fileMenu->addAction("工程另存为…", QKeySequence::SaveAs, this, [this] { saveDialog(true); });
-    auto *play = menuBar()->addMenu("播放");
+    auto *play = makeMenu("播放");
     play->addAction("播放 / 暂停", QKeySequence(Qt::Key_Space), this,
                     [this] { setPlayback(m_direction ? 0 : 1); });
     play->addAction("正放", QKeySequence("L"), this, [this] { setPlayback(1); });
@@ -829,13 +844,13 @@ void ReviewWindow::buildMenus() {
     m_overlapAction = play->addAction("仅播放当前视图的公共区间");
     m_overlapAction->setCheckable(true);
     connect(m_overlapAction, &QAction::triggered, this, &ReviewWindow::setOverlap);
-    auto *clip = menuBar()->addMenu("素材");
+    auto *clip = makeMenu("素材");
     clip->addAction("当前素材帧设为入点", QKeySequence("I"), this, [this] { trimAtPlayhead(true); });
     clip->addAction("当前素材帧设为出点", QKeySequence("O"), this, [this] { trimAtPlayhead(false); });
     clip->addSeparator();
     clip->addAction("向前移动一工程帧", QKeySequence("["), this, [this] { nudgeClip(-1); });
     clip->addAction("向后移动一工程帧", QKeySequence("]"), this, [this] { nudgeClip(1); });
-    auto *view = menuBar()->addMenu("视图");
+    auto *view = makeMenu("视图");
     view->addAction("逐帧工具", QKeySequence("A"), this, [this] { setTool(ViewportTool::Scrub); });
     view->addAction("选取与变换工具", QKeySequence("V"), this, [this] { setTool(ViewportTool::Transform); });
     view->addAction("画笔工具", QKeySequence("B"), this, [this] { setTool(ViewportTool::Pencil); });
@@ -856,15 +871,15 @@ void ReviewWindow::buildMenus() {
         view->addAction(modes[i], this, [this, i] { setMode(CompareMode(i)); });
     }
     view->addAction("全屏", QKeySequence("F"), this,
-                    [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+                    [this] { window()->isFullScreen() ? window()->showNormal() : window()->showFullScreen(); });
     auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(esc, &QShortcut::activated, this, [this] {
-        if (isFullScreen())
-            showNormal();
+        if (window()->isFullScreen())
+            window()->showNormal();
         else
             setPlayback(0);
     });
-    auto *help = menuBar()->addMenu("帮助");
+    auto *help = makeMenu("帮助");
     auto *about = new QAction("关于 FrameViewer", this);
     about->setObjectName("aboutFrameViewer");
     about->setMenuRole(QAction::AboutRole);

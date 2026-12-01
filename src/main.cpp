@@ -1,6 +1,7 @@
 #include "app/Diagnostics.h"
 #include "app/Icons.h"
-#include "app/ReviewWindow.h"
+#include "app/ProjectTabs.h"
+#include "view/VideoCanvas.h"
 #include "app/ReviewControl.h"
 #include "app/Theme.h"
 #include <QApplication>
@@ -11,7 +12,7 @@
 class FrameViewerApp final : public QApplication {
   public:
     using QApplication::QApplication;
-    fv::ReviewWindow *window = nullptr;
+    fv::ProjectTabs *window = nullptr;
     QStringList pending;
     bool event(QEvent *e) override {
         if (e->type() == QEvent::FileOpen) {
@@ -45,7 +46,7 @@ int main(int argc, char **argv) {
         qCritical() << "Icon export failed:" << args.last();
         return 1;
     }
-    fv::ReviewWindow window;
+    fv::ProjectTabs window;
     fv::ReviewControl control(window);
     app.window = &window;
     app.setWindowIcon(fv::brandIcon());

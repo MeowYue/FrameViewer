@@ -4,6 +4,7 @@
 #include <QString>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 namespace fv {
@@ -14,6 +15,8 @@ enum class YuvMatrix { Bt601, Bt709, Bt2020 };
 // Plane pointers stay valid for the lifetime of the shared frame.
 // All strides are positive bytes per row. RGBA is in R, G, B, A byte order.
 struct VideoFrame {
+    int ordinal = -1;
+    qint64 pts = std::numeric_limits<qint64>::min(); // FFmpeg stream ticks, if available.
     PixelLayout layout = PixelLayout::Rgba;
     int width = 0;
     int height = 0;

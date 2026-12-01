@@ -1,4 +1,5 @@
 #include "VideoCanvas.h"
+#include "FrameTrace.h"
 
 #include "media/VideoSource.h"
 
@@ -56,6 +57,9 @@ struct PencilGesture {
 struct CanvasScene {
     std::vector<CanvasSource> sources;
     quint64 videoRevision = 0, displayedRevision = 0;
+    int projectFrame = 0, direction = 0;
+    FrameTrace trace;
+    PaintStamp stamp() const { return {videoRevision, projectFrame, direction}; }
     ViewportTool tool = ViewportTool::Scrub;
     int selected = -1;
     CompareMode mode = CompareMode::Single;
@@ -172,7 +176,12 @@ public:
 #ifdef Q_OS_WIN
         // We clear the entire target ourselves, after the compositor's read fence.
         setUpdateBehavior(QOpenGLWidget::PartialUpdate);
+#else
+        setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+#endif
         connect(this, &QOpenGLWidget::aboutToCompose, this, [this] {
+            composing_ = drawn_;
+#ifdef Q_OS_WIN
             if (!paintPending_) return;
             // Qt hands this shared FBO to a second WGL context. glFlush only
             // submits the producer's draw, and some Windows drivers still
@@ -181,16 +190,16 @@ public:
             if (QOpenGLContext::currentContext() == context())
                 glFinish();
             paintPending_ = false;
-        });
-#else
-        setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
 #endif
+        });
         connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
 #ifdef Q_OS_WIN
             fenceCompositorRead();
 #endif
-            // UI-only swaps also emit this signal. Only acknowledge what paintGL actually drew.
-            scene_.displayedRevision = drawnRevision_;
+            // Acknowledge the picture handed to this composition. A UI-only swap or
+            // a later paint is not evidence that a newer picture reached this swap.
+            scene_.displayedRevision = composing_.revision;
+            scene_.trace.record("qt_swap", composing_);
         });
     }
 
@@ -281,6 +290,9 @@ protected:
         };
         info_ = {GraphicsBackend::OpenGL, driverString(GL_VENDOR), driverString(GL_RENDERER),
                  driverString(GL_VERSION), {}};
+        if (scene_.trace.enabled())
+            scene_.trace.record("backend", scene_.stamp(), nullptr,
+                                "OpenGL / " + info_.vendor + " / " + info_.renderer + " / " + info_.version);
         emit canvas_->graphicsInfoChanged();
     }
 
@@ -325,6 +337,7 @@ protected:
             if (slot.uploaded.lock() != source.frame) {
                 upload(slot, frame);
                 slot.uploaded = source.frame;
+                scene_.trace.record("gl_upload", scene_.stamp(), &source);
             }
             const int planes = planeCount(frame.layout);
             for (int p = 0; p < 3; ++p) {
@@ -359,7 +372,8 @@ protected:
         glDisable(GL_SCISSOR_TEST);
         glBindVertexArray(0);
         program_->release();
-        drawnRevision_ = scene_.videoRevision;
+        drawn_ = scene_.stamp();
+        scene_.trace.record("gl_paint", drawn_);
 #ifdef Q_OS_WIN
         paintPending_ = true;
 #endif
@@ -460,7 +474,7 @@ private:
     GraphicsInfo info_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
     std::vector<TextureFrame> frames_;
-    quint64 drawnRevision_ = 0;
+    PaintStamp drawn_, composing_;
     GLuint vao_ = 0;
     int origin_, axes_, crop_, turns_, layoutId_, coefficients_, yuvScale_, opacity_;
     QMetaObject::Connection cleanupConnection_;
@@ -639,31 +653,44 @@ public:
         setFocusPolicy(Qt::NoFocus);
     }
 
-protected:
-    void paintEvent(QPaintEvent *) override {
+    void draw(QPainter &p, QSize extent) const {
+        if (scene_.trace.enabled() && !scene_.sources.empty()) {
+            const auto &first = scene_.sources.front();
+            const auto text = QString("P %1    S[%2] %3").arg(scene_.projectFrame)
+                .arg(first.projectIndex).arg(first.sourceFrame);
+            p.save();
+            QFont f = font();
+            f.setPixelSize(20);
+            f.setBold(true);
+            p.setFont(f);
+            const QRect box(8, extent.height() - 38, p.fontMetrics().horizontalAdvance(text) + 18, 30);
+            p.fillRect(box, QColor(0, 0, 0, 220));
+            p.setPen(Qt::white);
+            p.drawText(box, Qt::AlignCenter, text);
+            p.restore();
+        }
         const bool labels = scene_.sources.size() >= 2 && scene_.mode != CompareMode::Single;
         const bool controls = labels || scene_.tool == ViewportTool::Transform;
         if (!controls && scene_.annotations.frames.isEmpty() && !scene_.drawing) return;
-        QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        drawAnnotations(p, scene_, size());
+        drawAnnotations(p, scene_, extent);
         if (!controls) return;
         QFont labelFont = font();
         labelFont.setPixelSize(11);
         labelFont.setWeight(QFont::Medium);
         p.setFont(labelFont);
 
-        for (const auto &layer : scene_.layers(size())) {
+        for (const auto &layer : scene_.layers(extent)) {
             const auto &source = scene_.sources[layer.source];
             if (scene_.tool == ViewportTool::Transform && source.projectIndex == scene_.selected &&
                 source.projectIndex >= 0 && layer.opacity > 0)
-                drawSelection(p, layerPolygon(scene_, layer, size(), devicePixelRatioF()), layer.clip);
+                drawSelection(p, layerPolygon(scene_, layer, extent, devicePixelRatioF()), layer.clip);
             if (!labels) continue;
             const bool right = scene_.mode == CompareMode::Wipe && layer.source == 1;
             const bool sharedCell = scene_.mode == CompareMode::Overlay;
             QRectF placement = layer.clip;
             if (scene_.mode == CompareMode::Tiles && source.transform != ClipTransform{})
-                placement = layerPolygon(scene_, layer, size(), devicePixelRatioF()).boundingRect().intersected(layer.clip);
+                placement = layerPolygon(scene_, layer, extent, devicePixelRatioF()).boundingRect().intersected(layer.clip);
             if (sharedCell) {
                 placement.setWidth(placement.width() / 2);
                 if (layer.source == 1) placement.moveRight(layer.clip.right());
@@ -684,19 +711,25 @@ protected:
         }
 
         if (scene_.mode == CompareMode::Wipe) {
-            const double x = width() * scene_.mix + scene_.canvasOffset.x();
+            const double x = extent.width() * scene_.mix + scene_.canvasOffset.x();
             const double y = scene_.canvasOffset.y();
             p.setPen(QPen(QColor(12, 16, 19, 150), 3));
-            p.drawLine(QPointF(x, y), QPointF(x, y + height()));
+            p.drawLine(QPointF(x, y), QPointF(x, y + extent.height()));
             p.setPen(QPen(QColor(237, 239, 242, 220), 1));
-            p.drawLine(QPointF(x, y), QPointF(x, y + height()));
-            const QRectF handle = wipeGrip(scene_, size());
+            p.drawLine(QPointF(x, y), QPointF(x, y + extent.height()));
+            const QRectF handle = wipeGrip(scene_, extent);
             p.setBrush(QColor(33, 37, 42, 235));
             p.setPen(QPen(QColor(215, 221, 226, 200), 1));
             p.drawRoundedRect(handle, 6, 6);
             p.drawLine(QPointF(x - 2, handle.center().y() - 4), QPointF(x - 2, handle.center().y() + 4));
             p.drawLine(QPointF(x + 2, handle.center().y() - 4), QPointF(x + 2, handle.center().y() + 4));
         }
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        draw(p, size());
     }
 
 private:
@@ -736,6 +769,7 @@ struct VideoCanvas::Impl {
     GpuSurface *gpu = nullptr;
     CanvasOverlay *overlay = nullptr;
     std::vector<RasterFrame> raster;
+    std::optional<std::pair<bool, bool>> traceVisibility;
     Drag drag = Drag::None;
     bool spaceDown = false, spaceUsed = false;
     Qt::MouseButton button = Qt::NoButton;
@@ -764,6 +798,8 @@ VideoCanvas::VideoCanvas(QWidget *parent) : QWidget(parent), d(std::make_unique<
     d->softwareReason = softwareReason();
     if (d->softwareReason.isEmpty())
         d->gpu = new GpuSurface(d->scene, [this](const QString &reason) { switchToSoftware(reason); }, this);
+    else if (d->scene.trace.enabled())
+        d->scene.trace.record("backend", {}, nullptr, "raster / " + d->softwareReason);
     d->overlay = new CanvasOverlay(d->scene, this);
 }
 
@@ -772,9 +808,13 @@ VideoCanvas::~VideoCanvas() {
     delete d->gpu;
 }
 
-void VideoCanvas::setSources(std::vector<CanvasSource> sources) {
+void VideoCanvas::tracePosition(int projectFrame, int direction) {
+    d->scene.trace.record("request", {d->scene.videoRevision, projectFrame, direction});
+}
+
+void VideoCanvas::setSources(std::vector<CanvasSource> sources, int projectFrame, int direction) {
     bool sourcesChanged = sources.size() != d->scene.sources.size();
-    bool overlayChanged = sourcesChanged;
+    bool overlayChanged = sourcesChanged || (d->scene.trace.enabled() && projectFrame != d->scene.projectFrame);
     bool framesChanged = sourcesChanged;
     for (size_t i = 0; i < sources.size(); ++i) {
         auto &source = sources[i];
@@ -793,9 +833,23 @@ void VideoCanvas::setSources(std::vector<CanvasSource> sources) {
                               source.frame->rotation != before.frame->rotation;
         }
     }
+    if (sourcesChanged || framesChanged) ++d->scene.videoRevision;
+    d->scene.projectFrame = projectFrame;
+    d->scene.direction = direction;
+    if (d->scene.trace.enabled()) {
+        const auto *handle = window()->windowHandle();
+        const auto visibility = std::pair{isVisible(), handle && handle->isExposed()};
+        if (d->traceVisibility != visibility) {
+            d->traceVisibility = visibility;
+            d->scene.trace.record("visibility", d->scene.stamp(), nullptr,
+                                  QString("canvas_visible=%1 window_exposed=%2")
+                                  .arg(visibility.first).arg(visibility.second));
+        }
+        for (const auto &source : sources)
+            d->scene.trace.record("ready", d->scene.stamp(), &source);
+    }
     if (!sourcesChanged && !overlayChanged && !framesChanged) return;
     if (sourcesChanged) cancelGesture();
-    if (sourcesChanged || framesChanged) ++d->scene.videoRevision;
     if (sources.empty()) d->scene.canvasOffset = {};
     d->scene.sources = std::move(sources);
     repaintSurfaces(sourcesChanged || overlayChanged);
@@ -828,10 +882,21 @@ bool VideoCanvas::pencilGestureActive() const {
 }
 
 QImage VideoCanvas::captureFrame(bool drawPencil) {
-    // grab() paints the child overlay into a separate pixmap synchronously.
-    // Its next screen paint will see the ordinary pencil setting.
     QScopedValueRollback guard(d->scene.drawPencil, drawPencil);
-    return grab().toImage();
+    if (isVisible())
+        return grab().toImage();
+
+    // A background tab may never have had a GL context or framebuffer.
+    // Composite its current decoded frames and annotation layers offscreen.
+    const auto dpr = devicePixelRatioF();
+    QImage image((QSizeF(size()) * dpr).toSize(), QImage::Format_RGB32);
+    if (image.isNull()) return {};
+    image.setDevicePixelRatio(dpr);
+    image.fill(background);
+    QPainter painter(&image);
+    drawRaster(painter);
+    d->overlay->draw(painter, size());
+    return image;
 }
 
 QJsonObject VideoCanvas::pencilMetadata(QSize imageSize, bool includeStrokes) const {
@@ -957,6 +1022,8 @@ void VideoCanvas::switchToSoftware(const QString &reason) {
     auto *gpu = std::exchange(d->gpu, nullptr);
     if (!gpu) return;
     d->softwareReason = reason;
+    if (d->scene.trace.enabled())
+        d->scene.trace.record("backend", d->scene.stamp(), nullptr, "raster / " + reason);
     qCWarning(renderLog) << "Switched to software rendering:" << reason;
     gpu->hide();
     gpu->deleteLater();
@@ -968,6 +1035,12 @@ void VideoCanvas::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.fillRect(rect(), background);
     if (d->gpu) return;
+    drawRaster(p);
+    d->scene.displayedRevision = d->scene.videoRevision;
+    d->scene.trace.record("raster_paint", d->scene.stamp());
+}
+
+void VideoCanvas::drawRaster(QPainter &p) {
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     const auto layers = d->scene.layers(size());
     d->raster.resize(layers.size());
@@ -989,7 +1062,6 @@ void VideoCanvas::paintEvent(QPaintEvent *) {
         p.drawImage(QRectF(-0.5, -0.5, 1, 1), image, crop);
         p.restore();
     }
-    d->scene.displayedRevision = d->scene.videoRevision;
 }
 
 void VideoCanvas::resizeEvent(QResizeEvent *event) {

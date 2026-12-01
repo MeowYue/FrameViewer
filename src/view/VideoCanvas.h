@@ -34,6 +34,7 @@ struct CanvasSource {
     QRectF crop{0.0, 0.0, 1.0, 1.0};
     ClipTransform transform;
     int projectIndex = -1;
+    int sourceFrame = -1;
 };
 
 class VideoCanvas final : public QWidget {
@@ -44,7 +45,8 @@ public:
     explicit VideoCanvas(QWidget *parent = nullptr);
     ~VideoCanvas() override;
 
-    void setSources(std::vector<CanvasSource> sources);
+    void tracePosition(int projectFrame, int direction);
+    void setSources(std::vector<CanvasSource> sources, int projectFrame = 0, int direction = 0);
     bool awaitingVideoPresentation() const;
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
@@ -92,6 +94,7 @@ protected:
 private:
     struct Impl;
     std::unique_ptr<Impl> d;
+    void drawRaster(QPainter &p);
     void cancelGesture();
     void updateGesture(QPointF point);
     void updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifiers);

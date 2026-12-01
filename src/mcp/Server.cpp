@@ -25,16 +25,20 @@ const QJsonArray legacyProtocols{"2025-11-25", "2025-06-18", "2025-03-26", "2024
 const QJsonObject serverInfo{{"name", "frameviewer"}, {"version", FRAMEVIEWER_VERSION}};
 const QJsonObject capabilities{{"tools", QJsonObject{}}};
 const QString instructions = QStringLiteral(
-    "Control the running local FrameViewer desktop window. Use get_state to identify clip indices, "
-    "set_compare to choose a layout, set_transforms to position clips, and capture_viewport to read a project "
-    "frame and its Grease Pencil data.");
+    "Use list_tabs to locate reviews and new_tab to create one per animation version. Supply tab_id to "
+    "edit or capture a background review without changing the visible tab. Use get_state for clip indices, "
+    "set_compare and set_transforms for layout, list_annotations for marked frames, and capture_viewport "
+    "for the image and Grease Pencil stroke data. Save a review with save_project.");
 
 QJsonObject tool(QString name, QString description, QJsonObject properties = {},
                  QJsonArray required = {}) {
+    if (name != "list_tabs" && name != "new_tab")
+        properties.insert("tab_id", QJsonObject{{"type", "string"}, {"minLength", 1},
+            {"description", "Tab identifier from list_tabs. Defaults to the visible tab for project operations."}});
     QJsonObject schema{{"type", "object"}, {"properties", properties}, {"additionalProperties", false}};
     if (!required.isEmpty()) schema.insert("required", required);
     return {{"name", name}, {"description", description}, {"inputSchema", schema},
-            {"annotations", QJsonObject{{"readOnlyHint", name == "get_state"},
+            {"annotations", QJsonObject{{"readOnlyHint", name == "get_state" || name == "list_tabs" || name == "list_annotations"},
                                         {"openWorldHint", false}}}};
 }
 
@@ -66,10 +70,22 @@ QJsonArray tools() {
         "overlay draws the visible strokes on the PNG and returns them as JSON. separate returns a pencil-free "
         "PNG with the same stroke JSON. omit returns a pencil-free PNG and stroke presence flags only."}};
     return {
+        tool("list_tabs", "List open tabs in display order and identify the visible tab."),
+        tool("new_tab", "Create an empty project tab and return its state. Use activate=false to prepare a preview in the background.",
+             {{"activate", QJsonObject{{"type", "boolean"}, {"default", true}}}}),
+        tool("switch_tab", "Show a project tab in the viewer and return its state.", {}, {"tab_id"}),
+        tool("close_tab", "Close a saved or empty tab. Save unsaved edits first. Returns the remaining tabs.", {}, {"tab_id"}),
         tool("get_state", "Read the project, timeline, active comparison and each clip's index and Inspector transform."),
         tool("add_media", "Append local video files to the open review in the given order.",
              {{"paths", QJsonObject{{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"items", path}}}}, {"paths"}),
-        tool("open_project", "Open a local .frameview project. Unsaved changes must be resolved in the window first.",
+        tool("remove_media", "Remove one clip from this project by index and return the updated indices. The source file stays on disk.",
+             {{"index", index}}, {"index"}),
+        tool("reload_media", "Reopen a clip from its source path after a new preview render. Keeps its project placement, timing settings and annotations.",
+             {{"index", index}}, {"index"}),
+        tool("list_annotations", "List project frames containing Grease Pencil marks and the stroke count on each. Use capture_viewport to read them."),
+        tool("save_project", "Save this project. Supply a new absolute .frameview path for the first save or Save As. Omit path to update its current file.",
+             {{"path", path}}),
+        tool("open_project", "Open a local .frameview in its own tab, or show its existing tab. With tab_id, load into that tab without switching focus. Save dirty target tabs first.",
              {{"path", path}}, {"path"}),
         tool("set_compare", "Choose the layout. Tiles show all clips; wipe and overlay compare the selected pair.",
              {{"mode", mode}, {"primary", index}, {"reference", index}, {"mix", mix}}, {"mode"}),
@@ -106,7 +122,9 @@ QJsonObject callViewer(const QString &name, const QJsonObject &arguments) {
     socket.connectToServer(fv::reviewEndpointName());
     if (!socket.waitForConnected(1500))
         return toolError("Open FrameViewer on this computer and retry. " + socket.errorString());
-    const QJsonObject request{{"tool", name}, {"arguments", arguments}};
+    // A pre-tab viewer would silently apply an addressed edit to its visible project.
+    const auto wireName = arguments.contains("tab_id") ? "tab/" + name : name;
+    const QJsonObject request{{"tool", wireName}, {"arguments", arguments}};
     const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
     // Drive a single exchange to its reply. A Windows pipe write can already be complete
     // when waitForBytesWritten() checks for a pending write. Never replay a review command.
@@ -133,8 +151,12 @@ QJsonObject callViewer(const QString &name, const QJsonObject &arguments) {
     }
 
     const auto reply = QJsonDocument::fromJson(response).object();
-    if (!reply.value("ok").toBool())
-        return toolError(reply.value("error").toString("Invalid response from FrameViewer."));
+    if (!reply.value("ok").toBool()) {
+        const auto reason = reply.value("error").toString("Invalid response from FrameViewer.");
+        if (reason.startsWith("Unknown review tool: tab/"))
+            return toolError("This command needs project tabs. Open the FrameViewer app supplied with this MCP helper.");
+        return toolError(reason);
+    }
     if (!reply.value("result").isObject()) return toolError("Missing FrameViewer result.");
     auto result = reply.value("result").toObject();
     QJsonArray content;

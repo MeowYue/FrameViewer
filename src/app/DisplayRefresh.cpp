@@ -1,4 +1,6 @@
-#include "ReviewWindow.h"
+#include "DisplayWindow.h"
+
+#include <QTimer>
 
 #include <QCoreApplication>
 #include <QLoggingCategory>
@@ -14,8 +16,8 @@ namespace {
 Q_LOGGING_CATEGORY(displayLog, "frameviewer.display")
 }
 
-void ReviewWindow::scheduleDisplayRefresh() {
-    if (m_displayRefreshQueued) return;
+void DisplayWindow::scheduleDisplayRefresh() {
+    if (!isWindow() || m_displayRefreshQueued) return;
     m_displayRefreshQueued = true;
     // Let the platform apply the new scale and its suggested client rectangle first.
     QTimer::singleShot(0, this, [this] {
@@ -40,7 +42,7 @@ void ReviewWindow::scheduleDisplayRefresh() {
     });
 }
 
-bool ReviewWindow::event(QEvent *event) {
+bool DisplayWindow::event(QEvent *event) {
     const auto type = event->type();
     const bool handled = QMainWindow::event(event);
     if (type == QEvent::DevicePixelRatioChange || type == QEvent::ScreenChangeInternal ||
@@ -51,7 +53,7 @@ bool ReviewWindow::event(QEvent *event) {
 }
 
 #ifdef Q_OS_WIN
-bool ReviewWindow::nativeEvent(const QByteArray &type, void *message, qintptr *result) {
+bool DisplayWindow::nativeEvent(const QByteArray &type, void *message, qintptr *result) {
     const auto id = static_cast<MSG *>(message)->message;
     if (id == WM_DISPLAYCHANGE || id == WM_DPICHANGED)
         scheduleDisplayRefresh();

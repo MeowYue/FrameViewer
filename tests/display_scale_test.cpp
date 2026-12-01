@@ -1,3 +1,4 @@
+#include "app/ProjectTabs.h"
 #include "app/ReviewWindow.h"
 
 #include <QApplication>
@@ -43,7 +44,7 @@ bool displayedMark(QBackingStore *store, QSize nativeSize, QPoint position, QCol
 void run() {
     setDisplayDpi(96);
     QApplication::processEvents();
-    fv::ReviewWindow window;
+    fv::ProjectTabs window;
     const QSize nativePixels(1800, 1100);
     window.resize(nativePixels);
     window.show();

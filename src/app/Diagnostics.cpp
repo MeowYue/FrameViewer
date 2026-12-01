@@ -42,6 +42,9 @@ void ffmpegMessage(void *source, int level, const char *format, va_list args) {
 Diagnostics *Diagnostics::active = nullptr;
 
 QString logDirectory() {
+    const auto session = qEnvironmentVariable("FRAMEVIEWER_LOG_DIR");
+    if (QDir::isAbsolutePath(session))
+        return session;
     return QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("logs");
 }
 
