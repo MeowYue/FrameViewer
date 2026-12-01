@@ -34,9 +34,19 @@ Write-Host "结果 ZIP 将放在 $desktop，里面包含本轮渲染记录、警
 try {
     $system = [ordered]@{
         started = (Get-Date).ToString('o')
-        executable_sha256 = (Get-FileHash -LiteralPath $player -Algorithm SHA256).Hash
         input = if ($sample) { 'bundled 960x540 H.264 60fps 720 frames' } else { [IO.Path]::GetFileName($MediaPath) }
         session_type = if ($env:SESSIONNAME -match '^RDP-') { 'RDP' } else { 'console or other remote software' }
+    }
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [IO.File]::OpenRead($player)
+            try {
+                $system.executable_sha256 = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+            } finally { $stream.Dispose() }
+        } finally { $sha.Dispose() }
+    } catch {
+        $system.hash_error = $_.Exception.Message
     }
     try {
         $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 6

@@ -86,7 +86,8 @@ def main():
                     names = {p.replace("\\", "/"): p for p in report.namelist()}
                     def read(suffix, encoding):
                         return report.read(names[f"{root.name}/{suffix}"]).decode(encoding)
-                    assert json.loads(read("system.json", "utf-8-sig"))["input"] == project.name
+                    system = json.loads(read("system.json", "utf-8-sig"))
+                    assert system["input"] == project.name and re.fullmatch(r"[A-Fa-f0-9]{64}", system["executable_sha256"])
                     for mode in ("default", "software"):
                         trial = json.loads(read(mode + "/trial.json", "utf-8-sig"))
                         assert trial["exit_code"] == 0 and trial["trace_bytes"] > 0
@@ -94,7 +95,7 @@ def main():
                         assert any(r["stage"] == "ready" and r["decoded_frame"] == "719" for r in rows)
                         backends = [r["detail"] for r in rows if r["stage"] == "backend"]
                         assert backends and (mode == "default" or any("raster" in x for x in backends)), backends
-                        print(f"{mode} / {backends} / {len(rows)} trace rows")
+                        print(f"{mode} / {ascii(backends)} / {len(rows)} trace rows")
             finally:
                 archive.unlink(missing_ok=True)
         finally:
