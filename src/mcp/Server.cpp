@@ -1,13 +1,14 @@
 #include "ReviewEndpoint.h"
 
 #include <QCoreApplication>
-#include <QDeadlineTimer>
+#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <algorithm>
 #include <QLocalSocket>
+#include <QTimer>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -25,7 +26,7 @@ const QJsonObject serverInfo{{"name", "frameviewer"}, {"version", FRAMEVIEWER_VE
 const QJsonObject capabilities{{"tools", QJsonObject{}}};
 const QString instructions = QStringLiteral(
     "Control the running local FrameViewer desktop window. Use get_state to identify clip indices, "
-    "set_compare to choose a layout, and capture_viewport with a project frame to inspect its image.");
+    "set_compare to choose a layout, and capture_viewport with a project frame to read its image and Grease Pencil data.");
 
 QJsonObject tool(QString name, QString description, QJsonObject properties = {},
                  QJsonArray required = {}) {
@@ -47,6 +48,10 @@ QJsonArray tools() {
     const QJsonObject mix{{"type", "number"}, {"minimum", 0}, {"maximum", 1},
                           {"description", "Wipe position or overlay mix, from 0 to 1."}};
     const QJsonObject width{{"type", "integer"}, {"minimum", 64}, {"maximum", 2048}, {"default", 1280}};
+    const QJsonObject pencil{{"type", "string"}, {"enum", QJsonArray{"overlay", "separate", "omit"}},
+        {"default", "overlay"}, {"description",
+        "overlay draws the visible strokes on the PNG and returns them as JSON. separate returns a pencil-free "
+        "PNG with the same stroke JSON. omit returns a pencil-free PNG and stroke presence flags only."}};
     return {
         tool("get_state", "Read the project, timeline, clips and active comparison from the desktop window."),
         tool("add_media", "Append local video files to the open review in the given order.",
@@ -56,9 +61,13 @@ QJsonArray tools() {
         tool("set_compare", "Choose the layout. Tiles show all clips; wipe and overlay compare the selected pair.",
              {{"mode", mode}, {"primary", index}, {"reference", index}, {"mix", mix}}, {"mode"}),
         tool("seek_frame", "Pause the player and move the playhead to a project frame.", {{"frame", frame}}, {"frame"}),
-        tool("capture_viewport", "Pause and return an actual PNG of the composited review viewport, including visible "
-             "drawings. Optionally seek to an exact project frame first. Returns frame and image dimensions.",
-             {{"frame", frame}, {"max_width", width}})
+        tool("capture_viewport", "Pause and read the current or specified project frame. The first content block is "
+             "JSON text with frame, image dimensions, and grease_pencil metadata. has_strokes describes the exact "
+             "frame and has_ghosts describes visible neighboring frames. Layers are in paint order with their "
+             "source project frame and opacity. Each stroke has #AARRGGBB color, width and flat [x,y,...] points "
+             "in reference_size coordinates. For each axis, PNG coordinate = reference coordinate * scale + offset "
+             "using reference_to_image. The second content block is the PNG.",
+             {{"frame", frame}, {"max_width", width}, {"grease_pencil", pencil}})
     };
 }
 
@@ -82,19 +91,28 @@ QJsonObject callViewer(const QString &name, const QJsonObject &arguments) {
         return toolError("Open FrameViewer on this computer and retry. " + socket.errorString());
     const QJsonObject request{{"tool", name}, {"arguments", arguments}};
     const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
-    if (socket.write(bytes) != bytes.size() ||
-        (socket.bytesToWrite() && !socket.waitForBytesWritten(2000)))
-        return toolError("FrameViewer did not receive the request. " + socket.errorString());
-
+    // Drive a single exchange to its reply. A Windows pipe write can already be complete
+    // when waitForBytesWritten() checks for a pending write. Never replay a review command.
+    QEventLoop wait;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&socket, &QLocalSocket::readyRead, &wait, &QEventLoop::quit);
+    QObject::connect(&socket, &QLocalSocket::disconnected, &wait, &QEventLoop::quit);
+    QObject::connect(&deadline, &QTimer::timeout, &wait, &QEventLoop::quit);
+    if (socket.write(bytes) != bytes.size())
+        return toolError("Could not queue the FrameViewer request. " + socket.errorString());
+    deadline.start(45000);
     QByteArray response;
-    QDeadlineTimer deadline(45000);
     constexpr qsizetype maxResponse = 48 * 1024 * 1024;
-    while (!response.endsWith('\n')) {
-        if (socket.bytesAvailable() == 0 &&
-            (deadline.hasExpired() || !socket.waitForReadyRead(static_cast<int>(deadline.remainingTime()))))
-            return toolError("FrameViewer did not complete the request. " + socket.errorString());
+    for (;;) {
         response += socket.readAll();
         if (response.size() > maxResponse) return toolError("FrameViewer response is too large.");
+        if (response.endsWith('\n')) break;
+        if (socket.state() == QLocalSocket::UnconnectedState)
+            return toolError("The FrameViewer connection closed before the complete reply arrived.");
+        if (!deadline.isActive())
+            return toolError("Timed out waiting for the FrameViewer reply.");
+        wait.exec();
     }
 
     const auto reply = QJsonDocument::fromJson(response).object();
@@ -104,6 +122,11 @@ QJsonObject callViewer(const QString &name, const QJsonObject &arguments) {
     auto result = reply.value("result").toObject();
     QJsonArray content;
     if (name == "capture_viewport") {
+        const auto pencil = result.value("grease_pencil").toObject();
+        const auto mode = arguments.value("grease_pencil").toString("overlay");
+        if (pencil.value("mode") != mode || !pencil.value("has_strokes").isBool() || !pencil.value("has_ghosts").isBool())
+            return toolError("The running viewer did not confirm the requested Grease Pencil mode. "
+                             "Restart FrameViewer with the version supplied with this MCP helper.");
         const auto data = result.take("data");
         if (result.value("mimeType") != "image/png" || !data.isString() || data.toString().isEmpty())
             return toolError("FrameViewer did not return a PNG image.");

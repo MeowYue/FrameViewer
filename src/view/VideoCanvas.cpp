@@ -3,6 +3,7 @@
 #include "media/VideoSource.h"
 
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QLineF>
 #include <QLoggingCategory>
 #include <QMouseEvent>
@@ -12,6 +13,7 @@
 #include <QOpenGLWidget>
 #include <QPainter>
 #include <QPolygonF>
+#include <QScopedValueRollback>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QVector4D>
@@ -64,6 +66,7 @@ struct CanvasScene {
     Annotations annotations;
     std::optional<int> annotationFrame;
     std::optional<PencilGesture> drawing;
+    bool drawPencil = true;
 
     QTransform pencilTransform(QSizeF reference, QSize viewport) const {
         if (reference.isEmpty() || viewport.isEmpty()) return {};
@@ -587,7 +590,8 @@ void drawStroke(QPainter &p, const PencilStroke &stroke) {
         p.drawPolyline(stroke.points.constData(), int(stroke.points.size()));
 }
 
-void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
+template <typename Visit>
+void visitPencilLayers(const CanvasScene &scene, Visit visit) {
     if (!scene.annotationFrame) return;
     const auto &notes = scene.annotations;
     const auto &settings = notes.settings;
@@ -596,11 +600,6 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
     const int after = settings.ghosting ? settings.after : 0;
     auto first = notes.frames.lowerBound(int(std::max<qint64>(std::numeric_limits<int>::min(), frame - before)));
     auto end = notes.frames.upperBound(int(std::min<qint64>(std::numeric_limits<int>::max(), frame + after)));
-    if (first == end && !scene.drawing) return;
-
-    p.save();
-    const QSizeF reference = scene.drawing ? scene.drawing->referenceSize : notes.referenceSize;
-    p.setWorldTransform(scene.pencilTransform(reference, viewport), true);
     // Walk from both ends so we only visit annotated frames, painting the nearest last.
     while (first != end) {
         const auto last = std::prev(end);
@@ -611,9 +610,20 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
             it = --end;
         const qint64 distance = std::abs(qint64(it.key()) - frame);
         const int range = it.key() < frame ? before : after;
-        p.setOpacity(settings.fade ? 1. - distance / (1. + range) : 1.);
-        for (const auto &stroke : it.value()) drawStroke(p, stroke);
+        if (!it.value().isEmpty())
+            visit(it.key(), settings.fade ? 1. - distance / (1. + range) : 1., it.value());
     }
+}
+
+void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
+    if (!scene.annotationFrame || !scene.drawPencil || (scene.annotations.frames.isEmpty() && !scene.drawing)) return;
+    p.save();
+    const QSizeF reference = scene.drawing ? scene.drawing->referenceSize : scene.annotations.referenceSize;
+    p.setWorldTransform(scene.pencilTransform(reference, viewport), true);
+    visitPencilLayers(scene, [&](int, double opacity, const QVector<PencilStroke> &strokes) {
+        p.setOpacity(opacity);
+        for (const auto &stroke : strokes) drawStroke(p, stroke);
+    });
     if (scene.drawing) {
         p.setOpacity(1.);
         drawStroke(p, scene.drawing->stroke);
@@ -807,6 +817,50 @@ void VideoCanvas::setAnnotationFrame(std::optional<int> frame) {
     if (d->scene.drawing) cancelGesture();
     d->scene.annotationFrame = frame;
     if (!d->scene.annotations.frames.isEmpty()) d->overlay->update();
+}
+
+bool VideoCanvas::pencilGestureActive() const {
+    return d->scene.drawing.has_value();
+}
+
+QImage VideoCanvas::captureFrame(bool drawPencil) {
+    // grab() paints the child overlay into a separate pixmap synchronously.
+    // Its next screen paint will see the ordinary pencil setting.
+    QScopedValueRollback guard(d->scene.drawPencil, drawPencil);
+    return grab().toImage();
+}
+
+QJsonObject VideoCanvas::pencilMetadata(QSize imageSize, bool includeStrokes) const {
+    const auto &scene = d->scene;
+    bool hasStrokes = false, hasGhosts = false;
+    QJsonArray layers;
+    visitPencilLayers(scene, [&](int frame, double opacity, const QVector<PencilStroke> &strokes) {
+        if (scene.annotationFrame == frame) hasStrokes = true;
+        else hasGhosts = true;
+        if (includeStrokes)
+            layers.append(QJsonObject{{"frame", frame}, {"opacity", opacity}, {"strokes", pencilStrokesJson(strokes)}});
+    });
+    QJsonObject result{{"has_strokes", hasStrokes}, {"has_ghosts", hasGhosts}};
+    if (!includeStrokes) return result;
+
+    result.insert("layers", layers);
+    const auto reference = scene.annotations.referenceSize;
+    result.insert("reference_size", reference.isEmpty() ? QJsonValue::Null :
+                  QJsonValue(QJsonArray{reference.width(), reference.height()}));
+    QJsonValue mapping = QJsonValue::Null;
+    const qreal dpr = devicePixelRatioF();
+    const QSize grabSize = (QSizeF(size()) * dpr).toSize();
+    if (!reference.isEmpty() && !grabSize.isEmpty() && !imageSize.isEmpty()) {
+        const auto transform = scene.pencilTransform(reference, size());
+        // QWidget::grab rounds the physical dimensions; QImage::scaled then
+        // resamples them to the actual (integer) output dimensions on each axis.
+        const double sx = dpr * imageSize.width() / grabSize.width();
+        const double sy = dpr * imageSize.height() / grabSize.height();
+        mapping = QJsonObject{{"scale_x", transform.m11() * sx}, {"scale_y", transform.m22() * sy},
+                              {"offset_x", transform.dx() * sx}, {"offset_y", transform.dy() * sy}};
+    }
+    result.insert("reference_to_image", mapping);
+    return result;
 }
 
 void VideoCanvas::setMode(CompareMode mode) {

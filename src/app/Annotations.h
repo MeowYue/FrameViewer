@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include <QJsonArray>
 #include <QMap>
 #include <QPointF>
 #include <QSizeF>
@@ -13,6 +14,8 @@ struct PencilStroke {
     double width = 3;
     QVector<QPointF> points;
 };
+
+QJsonArray pencilStrokesJson(const QVector<PencilStroke> &strokes);
 
 struct PencilSettings {
     static constexpr double minWidth = 0.25, maxWidth = 256;

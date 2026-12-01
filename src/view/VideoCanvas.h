@@ -3,6 +3,8 @@
 #include "app/Annotations.h"
 #include "app/ClipTransform.h"
 
+#include <QImage>
+#include <QJsonObject>
 #include <QRectF>
 #include <QString>
 #include <QWidget>
@@ -46,6 +48,9 @@ public:
     bool awaitingVideoPresentation() const;
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
+    bool pencilGestureActive() const;
+    QImage captureFrame(bool drawPencil);
+    QJsonObject pencilMetadata(QSize imageSize, bool includeStrokes) const;
     void setTool(ViewportTool tool);
     ViewportTool tool() const;
     void setSelectedSource(int projectIndex);

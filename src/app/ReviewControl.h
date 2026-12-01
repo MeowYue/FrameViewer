@@ -20,7 +20,7 @@ private:
     void dispatch(QLocalSocket &socket, const QString &tool, const QJsonObject &args);
     void positionForRequest(QLocalSocket &socket, const QJsonObject &args, bool capture);
     QJsonObject state() const;
-    QJsonObject captureViewport(int frame, int maxWidth) const;
+    QJsonObject captureViewport(int frame, int maxWidth, const QString &pencilMode) const;
 
     ReviewWindow &window;
     std::unique_ptr<QLockFile> lease;

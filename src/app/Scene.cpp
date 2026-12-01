@@ -31,6 +31,20 @@ void Annotations::retime(double oldRate, double newRate) {
     frames = std::move(converted);
 }
 
+QJsonArray pencilStrokesJson(const QVector<PencilStroke> &strokes) {
+    QJsonArray result;
+    for (const auto &stroke : strokes) {
+        QJsonArray points;
+        for (const auto &point : stroke.points) {
+            points.append(point.x());
+            points.append(point.y());
+        }
+        result.append(QJsonObject{{"color", stroke.color.name(QColor::HexArgb)}, {"width", stroke.width},
+                                  {"points", points}});
+    }
+    return result;
+}
+
 namespace {
 QJsonObject writeAnnotations(const Annotations &annotations) {
     const auto &settings = annotations.settings;
@@ -43,17 +57,7 @@ QJsonObject writeAnnotations(const Annotations &annotations) {
     for (auto it = annotations.frames.cbegin(); it != annotations.frames.cend(); ++it) {
         if (it.value().isEmpty())
             continue;
-        QJsonArray strokes;
-        for (const auto &stroke : it.value()) {
-            QJsonArray points;
-            for (const auto &point : stroke.points) {
-                points.append(point.x());
-                points.append(point.y());
-            }
-            strokes.append(QJsonObject{{"color", stroke.color.name(QColor::HexArgb)}, {"width", stroke.width},
-                                       {"points", points}});
-        }
-        frames.append(QJsonObject{{"frame", it.key()}, {"strokes", strokes}});
+        frames.append(QJsonObject{{"frame", it.key()}, {"strokes", pencilStrokesJson(it.value())}});
     }
     object.insert("frames", frames);
     return object;

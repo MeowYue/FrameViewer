@@ -24,7 +24,13 @@ QJsonObject failure(const QString &error) { return {{"ok", false}, {"error", err
 
 void finish(QLocalSocket &s, const QJsonObject &reply) {
     s.write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
-    s.disconnectFromServer(); // Qt drains buffered bytes before closing.
+#ifdef Q_OS_WIN
+    // DisconnectNamedPipe can discard unread bytes even after the write completes.
+    // The helper closes after reading the newline. Reclaim abandoned requests too.
+    QTimer::singleShot(45000, &s, &QLocalSocket::abort);
+#else
+    s.disconnectFromServer();
+#endif
 }
 
 bool validFile(const QString &path) {
@@ -211,8 +217,9 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
     finish(socket, success(state()));
 }
 
-QJsonObject ReviewControl::captureViewport(int frame, int maxWidth) const {
-    QImage image = window.m_canvas->grab().toImage();
+QJsonObject ReviewControl::captureViewport(int frame, int maxWidth, const QString &pencilMode) const {
+    auto &canvas = *window.m_canvas;
+    QImage image = canvas.captureFrame(pencilMode == "overlay");
     if (image.isNull()) return failure("Could not capture the viewport.");
     if (image.width() > maxWidth || image.height() > 2048)
         image = image.scaled(maxWidth, 2048, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -220,7 +227,9 @@ QJsonObject ReviewControl::captureViewport(int frame, int maxWidth) const {
     QBuffer buffer(&png);
     buffer.open(QIODevice::WriteOnly);
     if (!image.save(&buffer, "PNG")) return failure("PNG encoding failed.");
-    return success({{"frame", frame}, {"width", image.width()}, {"height", image.height()},
+    auto pencil = canvas.pencilMetadata(image.size(), pencilMode != "omit");
+    pencil.insert("mode", pencilMode);
+    return success({{"frame", frame}, {"width", image.width()}, {"height", image.height()}, {"grease_pencil", pencil},
                     {"mimeType", "image/png"}, {"data", QString::fromLatin1(png.toBase64())}});
 }
 
@@ -230,6 +239,15 @@ void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &
         ? std::optional<int>(v.m_annotationFrame.value_or(v.currentFrame()))
         : integer(args["frame"]);
     const auto width = args.contains("max_width") ? integer(args["max_width"]) : std::optional<int>(1280);
+    const QString pencilMode = args.contains("grease_pencil") ? args["grease_pencil"].toString() : QStringLiteral("overlay");
+    if (capture && pencilMode != "overlay" && pencilMode != "separate" && pencilMode != "omit") {
+        finish(socket, failure("grease_pencil must be overlay, separate, or omit."));
+        return;
+    }
+    if (v.m_canvas->pencilGestureActive()) {
+        finish(socket, failure("Finish the current Grease Pencil stroke and retry."));
+        return;
+    }
     if (!frame || !width || *width < 64 || *width > 2048 || v.m_sources.empty()) {
         finish(socket, failure("Open media and supply an integer frame and a max_width of 64 to 2048 pixels."));
         return;
@@ -242,7 +260,7 @@ void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &
     QElapsedTimer elapsed;
     elapsed.start();
     // Defer seeking until metadata fixes the true mixed-rate timeline range.
-    auto advance = [this, poll, &socket, capture, frame = *frame, width = *width, elapsed,
+    auto advance = [this, poll, &socket, capture, frame = *frame, width = *width, pencilMode, elapsed,
                     revision = v.m_reviewRevision, sought = false]() mutable {
         auto done = [&](const QJsonObject &reply) {
             poll->stop();
@@ -251,7 +269,8 @@ void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &
         };
         auto &v = window;
         if (elapsed.elapsed() >= 30000) { done(failure("Timed out waiting for the requested frame.")); return; }
-        if (v.m_reviewRevision != revision || v.m_direction || QApplication::activeModalWidget()) {
+        if (v.m_reviewRevision != revision || v.m_direction || v.m_canvas->pencilGestureActive() ||
+            QApplication::activeModalWidget()) {
             done(failure("The review session changed while waiting for the frame."));
             return;
         }
@@ -270,7 +289,7 @@ void ReviewControl::positionForRequest(QLocalSocket &socket, const QJsonObject &
         }
         if (v.currentFrame() != frame) { done(failure("The playhead moved during the request.")); return; }
         if (v.m_renderDirty || v.m_annotationFrame != frame) return;
-        done(capture ? captureViewport(frame, width) : success(state()));
+        done(capture ? captureViewport(frame, width, pencilMode) : success(state()));
     };
     connect(poll, &QTimer::timeout, &socket, std::move(advance));
     poll->start();

@@ -50,7 +50,19 @@ codex mcp add frameviewer -- (Resolve-Path .\FrameViewerMcp.exe).Path
 | `add_media` | 按给定顺序追加本机视频。 |
 | `set_compare` | 选择单画面、并排、擦除或叠化。可指定从 0 开始的主素材和参考素材编号，以及 0 至 1 的混合比例。 |
 | `seek_frame` | 暂停并定位到指定工程帧，等待可见素材就绪。 |
-| `capture_viewport` | 暂停后返回当前或指定工程帧的 PNG，包含素材变换、裁切、笔迹和 Ghosting。默认最大宽度 1280 像素，可调至 2048。 |
+| `capture_viewport` | 暂停并读取当前或指定工程帧，返回一段 JSON 文本和一张视口 PNG。保留素材排布、变换和裁切，默认最大宽度 1280 像素，可调至 2048。 |
+
+从 0.3.2 起，读取时可用 `grease_pencil` 选择笔迹的交付方式。逐帧读取时，先用 `get_state` 获取 `first_frame` 和 `last_frame`，再按工程帧号依次调用。例如 `capture_viewport({"frame": 60, "grease_pencil": "separate"})` 会返回第 60 工程帧的干净画面和笔迹文本。
+
+| `grease_pencil` | PNG 里的笔迹 | JSON 文本里的笔迹 |
+| --- | --- | --- |
+| `overlay`（默认） | 显示本帧笔迹和按工程设置可见的前后帧笔迹 | 完整笔划 |
+| `separate` | 干净画面 | 与 `overlay` 相同的完整笔划，可独立分析或重绘 |
+| `omit` | 干净画面 | 只报告是否有笔迹，省去坐标数据 |
+
+返回的 `grease_pencil.has_strokes` 表示这一工程帧自身有笔迹，`has_ghosts` 单独表示有可见的相邻帧笔迹。完整数据的 `layers` 按绘制顺序列出来源工程帧 `frame`、图层不透明度 `opacity` 和 `strokes`。每一笔包含 `#AARRGGBB` 颜色、参考画布上的线宽，以及按 `[x0, y0, x1, y1, …]` 排列的点。单点是一枚圆点。无笔迹时图层数组为空。
+
+坐标从参考画布 `reference_size` 左上角起算，向右、向下为正。使用 `reference_to_image` 可映射到本次返回 PNG 的像素位置，`px = x * scale_x + offset_x`，`py = y * scale_y + offset_y`。尚未建立笔迹参考画布时，这两个字段为 `null`。
 
 ## 性能与媒体格式
 

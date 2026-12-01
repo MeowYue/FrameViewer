@@ -94,20 +94,88 @@ def write_ramp(path, fps, first_luma):
                        bytes([128]) * (32 * 18 // 2))
 
 
-def capture(client, frame, color):
-    result = client.call("capture_viewport", {"frame": frame, "max_width": 256})
+def check_color(actual, expected):
+    assert max(abs(a - b) for a, b in zip(actual, expected)) < 4, (actual, expected)
+
+
+def capture(client, frame, mode=None, max_width=256):
+    args = {"frame": frame, "max_width": max_width}
+    if mode is not None:
+        args["grease_pencil"] = mode
+    result = client.call("capture_viewport", args)
     assert not result.get("isError"), result
     meta, image = result["content"]
+    assert meta["type"] == "text"
     description = json.loads(meta["text"])
     assert description["frame"] == frame and image["type"] == "image"
     assert image["mimeType"] == "image/png"
-    width, height, pixels = inspect_png(base64.b64decode(image["data"], validate=True))
-    assert 0 < width <= 256 and (width, height) == (description["width"], description["height"])
+    png = base64.b64decode(image["data"], validate=True)
+    width, height, pixels = inspect_png(png)
+    assert 0 < width <= max_width and (width, height) == (description["width"], description["height"])
     left = round((30 + frame * 24 // 60 - 16) * 255 / 219)
     right = round((145 + frame - 16) * 255 / 219)
-    expected = [(left,) * 3, color, (right,) * 3]
-    for actual, target in zip(pixels, expected):
-        assert max(abs(a - b) for a, b in zip(actual, target)) < 4, (frame, pixels, expected)
+    check_color(pixels[0], (left,) * 3)
+    check_color(pixels[2], (right,) * 3)
+    pencil = description["grease_pencil"]
+    assert pencil["mode"] == (mode or "overlay")
+    if mode == "omit":
+        assert {"layers", "reference_size", "reference_to_image"}.isdisjoint(pencil)
+    elif pencil["reference_size"] is not None:
+        assert pencil["reference_size"] == [100, 100]
+        transform = pencil["reference_to_image"]
+        for axis, extent in (("x", width), ("y", height)):
+            scale, offset = transform["scale_" + axis], transform["offset_" + axis]
+            assert abs(100 * scale - min(width, height)) <= 1
+            assert abs(50 * scale + offset - extent / 2) <= 1
+    return pencil, pixels[1], png
+
+
+def over(background, color, alpha):
+    return tuple((1 - alpha) * b + alpha * c for b, c in zip(background, color))
+
+
+def check_pencil_modes(client, marks):
+    magenta, cyan = (255, 0, 255), (0, 255, 255)
+    separate, clean_pixel, clean_png = capture(client, 4, "separate", max_width=192)
+    assert separate["has_strokes"] is False and separate["has_ghosts"] is True
+    # Both neighbors are one tick away. Frame 3 is painted first, then frame 5.
+    assert separate["layers"] == [dict(mark, opacity=0.5) for mark in marks[:2]]
+    ignored, _, omitted_png = capture(client, 4, "omit", max_width=192)
+    assert ignored["has_strokes"] is False and ignored["has_ghosts"] is True
+    assert omitted_png == clean_png
+    ghosted, ghost_pixel, _ = capture(client, 4, max_width=192)
+    assert ghosted["layers"] == separate["layers"]
+    # The second stroke also has its own alpha byte, independent of ghost fading.
+    check_color(ghost_pixel, over(over(clean_pixel, magenta, 0.5), cyan, 0.5 * 128 / 255))
+
+    current, _, clean_png = capture(client, 3, "separate")
+    assert current["has_strokes"] is True and current["has_ghosts"] is True
+    layers_at_3 = [dict(marks[3], opacity=0.5), dict(marks[0], opacity=1)]
+    assert current["layers"] == layers_at_3
+    ignored, _, omitted_png = capture(client, 3, "omit")
+    assert ignored["has_strokes"] is True and ignored["has_ghosts"] is True
+    assert clean_png == omitted_png
+    layers_at_37 = [dict(marks[2], opacity=1)]
+    for frame, color, layers in ((3, magenta, layers_at_3), (37, (0, 255, 0), layers_at_37), (3, magenta, layers_at_3)):
+        pencil, center, png = capture(client, frame, "overlay")
+        assert pencil["layers"] == layers and pencil["has_strokes"] is True
+        assert pencil["has_ghosts"] == (frame == 3)
+        check_color(center, color)
+        if frame == 3:
+            assert png != clean_png
+    empty, _, _ = capture(client, 0)
+    assert empty["has_strokes"] is False and empty["has_ghosts"] is False and empty["layers"] == []
+    # A single detailed stroke crosses the bridge's 64 KiB socket read buffer.
+    # Compare every coordinate after the text and PNG have both arrived.
+    detailed = marks[-1]
+    pencil, _, _ = capture(client, detailed["frame"], "separate", max_width=128)
+    assert pencil["layers"] == [dict(detailed, opacity=1)]
+    assert len(json.dumps(pencil["layers"], separators=(",", ":"))) > 64 * 1024
+    for bad_mode in (None, True, "guess"):
+        assert client.call("capture_viewport", {"frame": 3, "grease_pencil": bad_mode}).get("isError")
+    assert client.call("capture_viewport", {"frame": -100000}).get("isError")
+    state = client.text("get_state")
+    assert state["frame"] == detailed["frame"] == state["presented_frame"] and not state["dirty"]
 
 
 def run(bridge, player, media, work, native=False):
@@ -130,6 +198,10 @@ def run(bridge, player, media, work, native=False):
         listing = client.rpc("tools/list")["result"]["tools"]
         names = {t["name"] for t in listing}
         assert {"get_state", "add_media", "open_project", "set_compare", "seek_frame", "capture_viewport"} == names
+        schema = next(t["inputSchema"] for t in listing if t["name"] == "capture_viewport")
+        pencil_option = schema["properties"]["grease_pencil"]
+        assert pencil_option["type"] == "string" and pencil_option["default"] == "overlay"
+        assert set(pencil_option["enum"]) == {"overlay", "separate", "omit"}
         assert client.rpc("tools/call", {"name": "unknown"})["error"]["code"] == -32602
         assert client.call("get_state").get("isError")  # No player listening on test endpoint.
 
@@ -144,22 +216,39 @@ def run(bridge, player, media, work, native=False):
             path = work / f"ramp-{fps}.y4m"
             write_ramp(path, fps, luma)
             clip["path"] = str(path)
-        marks = [{"frame": frame, "strokes": [{"color": color, "width": 22, "points": [50, 50]}]}
-                 for frame, color in ((3, "#ffff00ff"), (37, "#ff00ff00"))]
-        template.update(version=2, annotations={"color": "#ffff00ff", "width": 22, "ghosting": False,
-                        "fade": False, "before": 1, "after": 1, "referenceSize": [100, 100], "frames": marks})
+        # Older, unannotated projects have no pencil reference coordinate system yet.
+        legacy = work / "legacy.frameview"
+        legacy.write_text(json.dumps(template), encoding="utf-8")
+        client.text("open_project", path=str(legacy))
+        empty, _, _ = capture(client, 0)
+        assert empty["reference_size"] is None and empty["reference_to_image"] is None
+        assert empty["layers"] == [] and not empty["has_strokes"] and not empty["has_ghosts"]
+
+        marks = [
+            {"frame": 3, "strokes": [{"color": "#ffff00ff", "width": 22, "points": [50, 50]}]},
+            {"frame": 5, "strokes": [{"color": "#8000ffff", "width": 12.5, "points": [43.25, 50, 56.5, 50]}]},
+            {"frame": 37, "strokes": [{"color": "#ff00ff00", "width": 22, "points": [50, 50]}]},
+            {"frame": 2, "strokes": [{"color": "#ffffff00", "width": 13, "points": [50, 50]}]},
+        ]
+        points = []
+        for i in range(6500):
+            points.extend((i % 97 + 0.125, i // 97 + 0.375))
+        marks.append({"frame": 45, "strokes": [{"color": "#ff123456", "width": 1.25, "points": points}]})
+        template.update(version=2, annotations={"color": "#ffff00ff", "width": 22, "ghosting": True,
+                        "fade": True, "before": 1, "after": 1, "referenceSize": [100, 100], "frames": marks})
         project = work / "带标记的对比.frameview"
         project.write_text(json.dumps(template, ensure_ascii=False), encoding="utf-8")
         state = client.text("open_project", path=str(project))
         assert len(state["clips"]) == 2 and Path(state["project"]).resolve() == project.resolve()
+        check_pencil_modes(client, marks)
         state = client.text("set_compare", mode="wipe", primary=1, reference=0, mix=0.3)
         assert state["mode"] == "wipe" and state["primary"] == 1 and state["reference"] == 0
         assert abs(state["mix"] - 0.3) < 0.01
         state = client.text("seek_frame", frame=37)
         assert state["frame"] == 37 and state["presented_frame"] == 37
         client.text("set_compare", mode="tiles")
-        for frame, color in ((3, (255, 0, 255)), (37, (0, 255, 0)), (3, (255, 0, 255))):
-            capture(client, frame, color)
+        _, center, _ = capture(client, 37)
+        check_color(center, (0, 255, 0))
         assert client.call("capture_viewport", {"frame": "bad"}).get("isError")
         state = client.text("add_media", paths=[str(media / "reference24.mp4")])
         assert len(state["clips"]) == 3 and state["dirty"]
