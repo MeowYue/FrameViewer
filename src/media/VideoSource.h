@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QString>
 
 #include <cstdint>
@@ -28,6 +29,7 @@ struct VideoFrame {
 
 struct VideoInfo {
     bool ready = false;
+    bool fileMissing = false;
     quint64 indexRevision = 0;
     QString error;
     int width = 0;
@@ -48,6 +50,8 @@ public:
     VideoSource &operator=(const VideoSource &) = delete;
 
     VideoInfo info() const;
+    // Snapshot from the decoder worker; missing fields were unavailable when probed.
+    QJsonObject mediaDetails() const;
     bool hasIndex(quint64 revision) const;
     void request(int frame, int direction = 0);
     std::shared_ptr<const VideoFrame> image(int frame) const;

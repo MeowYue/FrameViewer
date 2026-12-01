@@ -1,19 +1,70 @@
 #include "GraphicsAdapters.h"
 #include "Icons.h"
+#include "MediaReport.h"
 #include "ReviewWindow.h"
 
 #include <QApplication>
 #include <QClipboard>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSaveFile>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSysInfo>
+#include <QTabWidget>
 #include <QVBoxLayout>
 
 namespace fv {
+namespace {
+class ReportView final : public QPlainTextEdit {
+public:
+    QString snapshot;
+
+    void display(QString value) {
+        if (value == snapshot) return;
+        snapshot = std::move(value);
+        const auto previous = textCursor();
+        const int anchor = previous.anchor(), position = previous.position();
+        const int top = verticalScrollBar()->value();
+        setPlainText(snapshot);
+        auto cursor = textCursor();
+        const int last = document()->characterCount() - 1;
+        cursor.setPosition(qMin(anchor, last));
+        cursor.setPosition(qMin(position, last), QTextCursor::KeepAnchor);
+        setTextCursor(cursor);
+        verticalScrollBar()->setValue(top);
+    }
+};
+
+void exportReport(QDialog *parent, const QString &snapshot) {
+    auto *picker = new QFileDialog(parent, "导出诊断报告");
+    picker->setObjectName("diagnosticsExportDialog");
+    picker->setAttribute(Qt::WA_DeleteOnClose);
+    picker->setAcceptMode(QFileDialog::AcceptSave);
+    picker->setNameFilter("文本文件 (*.txt)");
+    picker->setDefaultSuffix("txt");
+    picker->selectFile("FrameViewer-诊断报告.txt");
+    QObject::connect(picker, &QFileDialog::fileSelected, parent, [parent, snapshot](const QString &path) {
+        QSaveFile file(path);
+        const QByteArray bytes = snapshot.toUtf8();
+        if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit()) return;
+        qWarning() << "Could not export diagnostic report:" << path << file.errorString();
+        auto *notice = new QMessageBox(QMessageBox::Warning, "导出失败", file.errorString(), QMessageBox::Ok, parent);
+        notice->setAttribute(Qt::WA_DeleteOnClose);
+        notice->open();
+    });
+    picker->open();
+}
+} // namespace
+
 void ReviewWindow::showAbout() {
     if (auto *open = findChild<QDialog *>("aboutDialog", Qt::FindDirectChildrenOnly)) {
         open->raise();
@@ -43,11 +94,17 @@ void ReviewWindow::showAbout() {
     header->addLayout(titles, 1);
     body->addLayout(header);
 
-    auto *form = new QFormLayout;
+    auto *tabs = new QTabWidget;
+    body->addWidget(tabs, 1);
+    auto *summary = new QWidget;
+    auto *summaryScroll = new QScrollArea;
+    summaryScroll->setWidgetResizable(true);
+    summaryScroll->setWidget(summary);
+    tabs->addTab(summaryScroll, "运行环境");
+    auto *form = new QFormLayout(summary);
     form->setHorizontalSpacing(18);
     form->setVerticalSpacing(9);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    body->addLayout(form);
     QList<QPair<QString, QLabel *>> rows;
     auto addRow = [&](const QString &key, const QString &value, const char *id) {
         auto *name = new QLabel(key);
@@ -89,24 +146,49 @@ void ReviewWindow::showAbout() {
         }
         form->setRowVisible(driver, gl);
     };
-    connect(m_canvas, &VideoCanvas::graphicsInfoChanged, dialog, updateRenderer);
-    updateRenderer();
+    auto *report = new ReportView;
+    report->setObjectName("aboutReport");
+    report->setAccessibleName("完整诊断报告");
+    report->setReadOnly(true);
+    report->setUndoRedoEnabled(false);
+    tabs->addTab(report, "完整诊断报告");
+    if (!m_scene.clips.isEmpty()) tabs->setCurrentWidget(report);
 
-    body->addStretch();
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-    buttons->button(QDialogButtonBox::Close)->setText("关闭");
-    auto *copy = buttons->addButton("复制信息", QDialogButtonBox::ActionRole);
-    copy->setObjectName("copyAbout");
-    connect(copy, &QPushButton::clicked, dialog, [rows, version] {
+    auto refresh = [this, version, rows, driver, report, updateRenderer] {
+        updateRenderer();
         QStringList lines{"FrameViewer " + version};
         for (const auto &[name, value] : rows) {
-            if (!value->isHidden()) lines.append(name + "  " + value->text());
+            if (value == driver && m_canvas->graphicsInfo().backend != GraphicsBackend::OpenGL) continue;
+            lines << name + "  " + value->text();
         }
-        QApplication::clipboard()->setText(lines.join('\n'));
+        lines << "";
+        lines.append(mediaReport(*this, m_path, m_first));
+        report->display(lines.join('\n'));
+    };
+    refresh();
+    connect(m_canvas, &VideoCanvas::graphicsInfoChanged, dialog, refresh);
+    auto *timer = new QTimer(dialog);
+    timer->setInterval(1000);
+    connect(timer, &QTimer::timeout, dialog, refresh);
+    timer->start();
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setText("关闭");
+    auto *copy = buttons->addButton("复制诊断报告", QDialogButtonBox::ActionRole);
+    copy->setObjectName("copyAbout");
+    connect(copy, &QPushButton::clicked, dialog, [refresh, report] {
+        refresh();
+        QApplication::clipboard()->setText(report->snapshot);
+    });
+    auto *save = buttons->addButton("导出 .txt…", QDialogButtonBox::ActionRole);
+    save->setObjectName("exportAbout");
+    connect(save, &QPushButton::clicked, dialog, [dialog, refresh, report] {
+        refresh();
+        exportReport(dialog, report->snapshot);
     });
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
     body->addWidget(buttons);
-    dialog->resize(480, dialog->sizeHint().height());
+    dialog->resize(QSize(690, 520).boundedTo(screen()->availableGeometry().size() - QSize(24, 54)));
     dialog->show();
 }
 } // namespace fv

@@ -68,6 +68,87 @@ QByteArray digest(const fv::VideoFrame &frame)
     return md5.result().toHex();
 }
 
+void verifyDetails(const fv::VideoSource &source, const Fixture &fixture, const QString &ffprobe)
+{
+    const auto doc = QJsonDocument::fromJson(run(ffprobe, {"-v", "error", "-show_streams", "-show_format",
+                                                         "-of", "json", fixture.path})).object();
+    const auto format = doc["format"].toObject();
+    const auto report = source.mediaDetails();
+    require(report["formatName"] == format["format_name"] && report["formatLongName"] == format["format_long_name"],
+            "Wrong container name for " + fixture.path);
+    const auto tags = format["tags"].toObject();
+    QString brands;
+    for (const auto &brand : report["compatibleBrands"].toArray()) {
+        require(brand.toString().size() == 4, "Incomplete compatible brand");
+        brands += brand.toString();
+    }
+    require(report["majorBrand"] == tags["major_brand"] && brands == tags["compatible_brands"].toString(),
+            "Container brand values lost their FourCC padding or order");
+    require(report["fileSizeBytes"].toInteger() == QFileInfo(fixture.path).size(), "Wrong file size");
+    require(std::abs(report["durationSeconds"].toDouble() - format["duration"].toString().toDouble()) < 1e-6,
+            "Wrong container duration");
+    const auto bps = report["bitRateBps"].toInteger();
+    require(bps > 0 && (report["bitRateSource"] == "ffmpeg" || report["bitRateSource"] == "file_size/duration"),
+            "Missing container bitrate provenance");
+    if (report["bitRateSource"] == "file_size/duration")
+        require(std::abs(bps - QFileInfo(fixture.path).size() * 8. / report["durationSeconds"].toDouble()) <= 1.,
+                "Incorrect estimated average bitrate");
+
+    const auto streams = doc["streams"].toArray(), tracks = report["streams"].toArray();
+    require(tracks.size() == streams.size() && report["videoStreamIndex"] == 0, "Missing stream");
+    for (qsizetype i = 0; i < streams.size(); ++i) {
+        const auto ref = streams[i].toObject(), got = tracks[i].toObject();
+        require(got["index"] == ref["index"] && got["type"] == ref["codec_type"] && got["codec"] == ref["codec_name"] &&
+                    got["codecLongName"] == ref["codec_long_name"] && got["timeBase"] == ref["time_base"],
+                "Incorrect stream identity in " + fixture.path);
+        if (ref.contains("id"))
+            require(got["id"].toInt(-1) == ref["id"].toString().toInt(nullptr, 0), "Wrong container track ID");
+        if (ref.contains("profile") && ref["profile"] != "unknown")
+            require(got["profile"] == ref["profile"], "Incorrect stream profile");
+        require(got["bitRateBps"].toInteger() == ref["bit_rate"].toString().toLongLong(), "Wrong stream bitrate");
+        if (got["type"] == "audio") {
+            require(got["sampleRateHz"].toInt() == ref["sample_rate"].toString().toInt() &&
+                        got["channels"] == ref["channels"] && got["channelLayout"] == ref["channel_layout"] &&
+                        got["sampleFormat"] == ref["sample_fmt"] && got["language"] == ref["tags"].toObject()["language"],
+                    "Incorrect audio track details");
+            continue;
+        }
+        require(got["width"] == ref["width"] && got["height"] == ref["height"] && got["codedWidth"].toInt() > 0 &&
+                    got["codedHeight"].toInt() > 0 && got["pixelFormat"] == ref["pix_fmt"] &&
+                    got["reorderDepthFrames"] == ref["has_b_frames"] &&
+                    got["nominalFrameRate"] == ref["r_frame_rate"] && got["averageFrameRate"] == ref["avg_frame_rate"],
+                "Incorrect video dimensions, pixel format or rational rate for " + fixture.path);
+        double sar = 1.;
+        if (ref.contains("sample_aspect_ratio")) {
+            const auto ratio = ref["sample_aspect_ratio"].toString().split(':');
+            require(got["sampleAspectRatio"] == ratio.join('/'), "Incorrect pixel aspect ratio");
+            sar = ratio.front().toDouble() / ratio.back().toDouble();
+        }
+        int displayWidth = qRound(ref["width"].toInt() * sar), displayHeight = ref["height"].toInt();
+        if (fixture.rotation % 180) std::swap(displayWidth, displayHeight);
+        require(got["displayWidth"] == displayWidth && got["displayHeight"] == displayHeight &&
+                    got["rotationDegrees"].toInt() == fixture.rotation, "Incorrect rotated display size");
+        for (auto [name, field] : {std::pair{"colorSpace", "color_space"}, {"colorRange", "color_range"},
+                                   {"colorPrimaries", "color_primaries"}, {"colorTransfer", "color_transfer"}})
+            require(got[name] == ref[field], "Incorrect video color metadata for " + fixture.path);
+    }
+}
+
+void verifyUnavailable(const QString &path, bool missing, int audioTracks)
+{
+    fv::VideoSource source(path);
+    auto start = Clock::now();
+    while (source.info().error.isEmpty() && Clock::now() - start < 10s)
+        std::this_thread::sleep_for(1ms);
+    const auto info = source.info();
+    require(!info.ready && !info.error.isEmpty() && info.fileMissing == missing, "Incorrect failed source status");
+    const auto details = source.mediaDetails();
+    require(!details.contains("videoStreamIndex") && details["streams"].toArray().size() == audioTracks,
+            "Incorrect report for a source without playable video");
+    if (audioTracks)
+        require(details["streams"].toArray().first().toObject()["sampleRateHz"] == 48000, "Audio-only probe was lost");
+}
+
 void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprobe)
 {
     // The CLI decodes linearly. Its presentation-order output is the oracle
@@ -138,6 +219,18 @@ void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprob
         require(digest(*frame) == hashes[i], "Wrong pixels at frame " + QString::number(i));
         require(source.cachedBytes() <= std::max(budget, frame->bytes), "Cache exceeds budget");
     }
+    verifyDetails(source, fixture, ffprobe);
+    const auto video = source.mediaDetails()["streams"].toArray().first().toObject();
+    std::vector<double> ptsGaps;
+    for (qsizetype i = 1; i < frames.size(); ++i) {
+        const qint64 pts = frames[i].toObject()["best_effort_timestamp"].toInteger();
+        const qint64 previousPts = frames[i-1].toObject()["best_effort_timestamp"].toInteger();
+        if (pts > previousPts) ptsGaps.push_back(double(pts - previousPts) * num / den);
+    }
+    const auto [minGap, maxGap] = std::minmax_element(ptsGaps.begin(), ptsGaps.end());
+    require(!ptsGaps.empty() && video["ptsIntervalSamples"].toInt() == int(ptsGaps.size()) &&
+                std::abs(video["minPtsIntervalSeconds"].toDouble() - *minGap) < 1e-9 &&
+                std::abs(video["maxPtsIntervalSeconds"].toDouble() - *maxGap) < 1e-9, "Wrong measured PTS interval range");
     std::sort(latencies.begin(), latencies.end());
     std::cout << QFileInfo(fixture.path).fileName().toStdString() << "  frames=" << info.frameCount
               << "  index_ms=" << openMs << "  seek_p50_ms=" << latencies[latencies.size() / 2]
@@ -172,13 +265,19 @@ int main(int argc, char **argv)
         };
         fixtures.push_back({generate("comparison.mkv", {"-i", source, "-map", "0:v:0", "-c", "copy"})});
         fixtures.push_back({generate("audio.mp4", {"-i", source, "-filter_complex",
-            "sine=frequency=440:sample_rate=48000:duration=5.17[a]", "-map", "0:v:0", "-map", "[a]",
-            "-c:v", "copy", "-c:a", "aac"}), false, true});
+            "sine=frequency=440:sample_rate=48000:duration=5.17[a];sine=frequency=220:sample_rate=44100:duration=5.17[b]",
+            "-map", "0:v:0", "-map", "[a]", "-map", "[b]", "-c:v", "copy", "-c:a", "aac", "-ac:a:1", "2",
+            "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn"}), false, true});
+        verifyUnavailable(generate("audio-only.mp4", {"-i", fixtures.back().path, "-map", "0:a:0", "-c", "copy"}), false, 1);
+        verifyUnavailable(temp.filePath("missing.mp4"), true, 0);
         fixtures.push_back({generate("delayed.mp4", {"-itsoffset", "1.25", "-i", source, "-filter_complex",
             "sine=frequency=440:sample_rate=48000:duration=6.42[a]", "-map", "0:v:0", "-map", "[a]",
             "-c:v", "copy", "-c:a", "aac"}), false, true, 0, 1.25});
         fixtures.push_back({generate("rotation.mov", {"-display_rotation", "90", "-i", source,
             "-map", "0:v:0", "-c", "copy"}), false, false, 270});
+        fixtures.push_back({generate("anamorphic.mp4", {"-i", source, "-frames:v", "15",
+            "-vf", "scale=160:100", "-aspect", "32:15", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries",
+            "bt709", "-color_trc", "bt709", "-c:v", "mpeg4"})});
         fixtures.push_back({generate("prores.mov", {"-i", source, "-vf", "scale=513:289",
             "-frames:v", "45", "-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"}), true});
         fixtures.push_back({generate("variable.mp4", {"-i", samples.absoluteFilePath("frame60.mp4"),
