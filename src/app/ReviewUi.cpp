@@ -128,7 +128,7 @@ void ReviewWindow::buildUi() {
     header->setObjectName("header");
     auto *head = hbox(header, 18, 9, 10);
     auto *mark = new QLabel;
-    mark->setPixmap(icon(Glyph::Brand, mark->palette().color(QPalette::WindowText), 27).pixmap(27, 27));
+    mark->setPixmap(icon(Glyph::Brand, QColor("#8febc0"), 27).pixmap(27, 27));
     head->addWidget(mark);
     head->addWidget(label("FrameViewer", "brand"));
     head->addSpacing(7);
@@ -137,6 +137,7 @@ void ReviewWindow::buildUi() {
     m_project = label("未命名工程", "muted");
     head->addWidget(m_project, 1);
     auto *add = button("导入视频", Glyph::Plus, "添加视频到当前工程", "primary");
+    add->setIcon(icon(Glyph::Plus, QColor("#192a23")));
     head->addWidget(add);
     connect(add, &QPushButton::clicked, this, &ReviewWindow::openDialog);
     auto *save = button("保存工程", Glyph::Save);
@@ -217,7 +218,7 @@ void ReviewWindow::buildUi() {
     ev->setSpacing(12);
     auto *big = new QLabel;
     big->setAlignment(Qt::AlignCenter);
-    big->setPixmap(icon(Glyph::Film, big->palette().color(QPalette::PlaceholderText), 48).pixmap(48, 48));
+    big->setPixmap(icon(Glyph::Film, QColor("#7eada0"), 48).pixmap(48, 48));
     ev->addWidget(big);
     ev->addWidget(label("将视频拖到这里", "emptyTitle"), 0, Qt::AlignHCenter);
     ev->addWidget(label("多选文件即可在同一条时间线上对比", "muted"), 0, Qt::AlignHCenter);
@@ -421,8 +422,6 @@ void ReviewWindow::buildUi() {
     m_list = new QListWidget;
     m_list->setObjectName("sources");
     m_list->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_list->setIconSize(QSize(24, 24));
-    m_list->setTextElideMode(Qt::ElideMiddle);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_list->setMinimumHeight(62);
     m_list->setMaximumHeight(185);

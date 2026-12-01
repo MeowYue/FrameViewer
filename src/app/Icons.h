@@ -33,6 +33,6 @@ enum class Glyph {
     Pencil,
     Sidebar
 };
-QIcon icon(Glyph kind, QColor color = {}, int size = 20);
+QIcon icon(Glyph kind, QColor color = QColor("#c6ced0"), int size = 20);
 QIcon brandIcon();
 } // namespace fv

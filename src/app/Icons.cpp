@@ -1,15 +1,11 @@
 #include "Icons.h"
-#include <QGuiApplication>
 #include <QLinearGradient>
-#include <QPalette>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
 
 namespace fv {
 QIcon icon(Glyph kind, QColor color, int size) {
-    if (!color.isValid())
-        color = QGuiApplication::palette().color(QPalette::ButtonText);
     QPixmap pixmap(size * 3, size * 3);
     pixmap.fill(Qt::transparent);
     QPainter p(&pixmap);

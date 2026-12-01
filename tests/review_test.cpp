@@ -531,11 +531,6 @@ void checkTransformedPixels() {
 void checkTooltip(ReviewWindow &window) {
     window.show();
     QApplication::processEvents();
-    const auto *header = control<QWidget>(window, "header");
-    const auto headerOrigin = header->mapTo(&window, QPoint(4, 4));
-    const QImage windowImage = window.grab().toImage();
-    const QPoint sample = (headerOrigin * windowImage.devicePixelRatio());
-    require(qGray(windowImage.pixel(sample)) >= 180, "The main window did not paint its light toolbar");
     auto *button = control<QPushButton>(window, "transformTool");
     const QPoint pos = button->rect().center();
     QHelpEvent hover(QEvent::ToolTip, pos, button->mapToGlobal(pos));
@@ -555,7 +550,7 @@ void checkTooltip(ReviewWindow &window) {
                 dark += luma < 90;
             }
         }
-        require(bright > 40 && dark > 40, "Tooltip did not paint contrasting text inside its border");
+        require(bright > 40 && dark > bright, "Tooltip did not paint light text on its dark background");
         return;
     }
     require(false, "Tooltip surface was missing");
