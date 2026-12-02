@@ -26,7 +26,6 @@ void ProjectTabs::setupInbox(QToolButton *button) {
     m_badge->setObjectName("reviewUnreadBadge");
     m_badge->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_badge->setGeometry(25, 2, 9, 9);
-    m_badge->setStyleSheet("background:#ef6159;border:1px solid #251b1a;border-radius:4px");
     m_inboxDock = new QDockWidget("审阅列表", centralWidget());
     m_inboxDock->setFixedWidth(408);
     m_inboxDock->setAutoFillBackground(true);

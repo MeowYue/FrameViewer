@@ -52,7 +52,7 @@ def collect_screens(simulator, folder):
             print(f"Rotate the fully-open Duo inner display to {direction}. Current {signal.read_text()}.", flush=True)
             signal.rename(signal.with_suffix(".ready"))
     for request in folder.glob("*.capture"):
-        if request.stem not in {"Mirror", "Annotation", "Receipt", "OfflineProject", "PortraitWorkspace"}:
+        if request.stem not in {"Mirror", "Annotation", "InspectorCollapsed", "Receipt", "OfflineProject", "PortraitWorkspace"}:
             raise ValueError("Unknown simulator capture")
         image = request.with_suffix(".partial.png")
         subprocess.run(["xcrun", "simctl", "io", simulator, "screenshot", "--display=primary-1", image],

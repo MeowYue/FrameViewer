@@ -627,10 +627,9 @@ void ReviewWindow::rebuildList() {
         auto *badge = new QLabel(sourceTag(i));
         badge->setAlignment(Qt::AlignCenter);
         badge->setFixedSize(24, 24);
-        const QStringList fg = {"#a0ddc3", "#b2cbee", "#dec398", "#d2b9e0"};
-        const QStringList bg = {"#324c40", "#354250", "#493f32", "#44394d"};
-        badge->setStyleSheet(
-            QString("border-radius:4px;color:%1;background:%2;font-weight:600;").arg(fg[i % 4], bg[i % 4]));
+        const auto &track = theme::tracks[i % theme::tracks.size()];
+        badge->setStyleSheet(QString("border-radius:4px;color:%1;background:%2;font-weight:600;")
+                                 .arg(track.ink.name(), track.wash.name()));
         row->addWidget(badge);
         auto *labels = new QVBoxLayout;
         labels->setSpacing(0);
@@ -872,7 +871,7 @@ void ReviewWindow::updateEditor() {
     m_sound->setToolTip(hasAudio ? "播放主素材音频" : "主素材没有音轨");
     m_sound->setEnabled(hasAudio);
     m_loop->setEnabled(exists);
-    m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play, QColor("#16291e")));
+    m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play, theme::white));
     auto addRate = [this](double rate) {
         if (isValidProjectRate(rate) && m_fps->findData(rate) < 0)
             m_fps->insertItem(m_fps->count() - 1,

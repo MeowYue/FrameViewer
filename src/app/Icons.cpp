@@ -167,12 +167,12 @@ QIcon brandIcon() {
     QPainter p(&pix);
     p.setRenderHint(QPainter::Antialiasing);
     QLinearGradient g(0, 0, 512, 512);
-    g.setColorAt(0, QColor("#284941"));
-    g.setColorAt(1, QColor("#111c1b"));
+    g.setColorAt(0, theme::card);
+    g.setColorAt(1, theme::wash);
     p.setBrush(g);
-    p.setPen(QPen(QColor("#48665c"), 5));
+    p.setPen(QPen(theme::line, 5));
     p.drawRoundedRect(QRectF(29, 29, 454, 454), 103, 103);
-    const QPixmap mark = icon(Glyph::Brand, QColor("#8febc0"), 340).pixmap(340, 340);
+    const QPixmap mark = icon(Glyph::Brand, theme::accent, 340).pixmap(340, 340);
     p.drawPixmap(QRect(86, 86, 340, 340), mark);
     p.end();
     return QIcon(pix);

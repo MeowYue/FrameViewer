@@ -103,6 +103,7 @@ struct ReviewPlayer: View {
     @State private var infoSheet = false
     @State private var error: String?
     @State private var scrubStart: Int?
+    @AppStorage("review.inspectorExpanded") private var inspectorExpanded = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.dismiss) private var dismiss
@@ -123,29 +124,31 @@ struct ReviewPlayer: View {
             let wide = geometry.size.width >= 570 && !typeSize.isAccessibilitySize
             let sideways = wide && geometry.size.width > geometry.size.height
             VStack(spacing: 0) {
-                header
+                header(wide: wide, sideways: sideways)
                 Divider()
-                if sideways {
+                if sideways || !inspectorExpanded {
                     HStack(alignment: .top, spacing: 0) {
                         VStack(spacing: 0) {
                             stage
                             frameRuler.padding(.horizontal, 18).padding(.vertical, 10)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        Divider()
-                        VStack(spacing: 0) {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 14) {
-                                    transport
-                                    Divider()
-                                    markupControls
-                                    markedFrames
-                                }.padding(16)
+                        if inspectorExpanded {
+                            Divider()
+                            VStack(spacing: 0) {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 14) {
+                                        transport
+                                        Divider()
+                                        markupControls
+                                        markedFrames
+                                    }.padding(16)
+                                }
+                                sendButton.padding([.horizontal, .bottom], 14)
                             }
-                            sendButton.padding([.horizontal, .bottom], 14)
+                            .frame(width: min(234, max(196, geometry.size.width * 0.25)))
+                            .background(Palette.card)
                         }
-                        .frame(width: min(234, max(196, geometry.size.width * 0.25)))
-                        .background(Palette.card)
                     }
                 } else {
                     ScrollView {
@@ -217,7 +220,7 @@ struct ReviewPlayer: View {
         .onDisappear { timeline.stop() }
         .onChange(of: scenePhase) { _, phase in if phase != .active { timeline.stop() } }
     }
-    private var header: some View {
+    private func header(wide: Bool, sideways: Bool) -> some View {
         HStack(spacing: 12) {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.backward").font(.headline).frame(width: 44, height: 44)
@@ -228,9 +231,27 @@ struct ReviewPlayer: View {
             }
             Spacer(minLength: 2)
             Button { infoSheet = true } label: {
-                Label("工程备注", systemImage: "text.alignleft")
-                    .font(.subheadline.weight(.medium)).frame(minHeight: 44)
-            }.buttonStyle(.plain)
+                HStack(spacing: 6) {
+                    Image(systemName: "text.alignleft")
+                    if wide { Text("工程备注") }
+                }
+                .font(.subheadline.weight(.medium)).frame(minWidth: 44, minHeight: 44)
+            }.buttonStyle(.plain).accessibilityLabel("工程备注")
+            Button { inspectorExpanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: sideways ? "sidebar.right" : "rectangle.bottomthird.inset.filled")
+                    if wide { Text("检查器") }
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, wide ? 9 : 0)
+                .frame(minWidth: 44, minHeight: 44)
+                .foregroundStyle(inspectorExpanded ? Palette.accent : Palette.ink)
+                .background(inspectorExpanded ? Palette.wash : .clear, in: RoundedRectangle(cornerRadius: 9))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(inspectorExpanded ? "收起检查器" : "展开检查器")
+            .accessibilityIdentifier("review.inspectorToggle")
         }
         .padding(.leading, 4).padding(.trailing, 16).padding(.vertical, 4)
         .background(Palette.card)
@@ -283,12 +304,19 @@ struct ReviewPlayer: View {
 
     private var frameRuler: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
+            HStack(spacing: 7) {
                 Text("帧 \(timeline.frame)").font(.system(.title3, design: .monospaced).weight(.semibold))
                     .accessibilityIdentifier("review.frame")
                 Spacer()
+                if !inspectorExpanded && !typeSize.isAccessibilitySize {
+                    transportControls.frame(width: 146)
+                    Spacer()
+                }
                 Text("\(timeline.fps.formatted(.number.precision(.fractionLength(0...3)))) fps")
                     .font(.subheadline.monospacedDigit()).foregroundStyle(Palette.muted)
+            }
+            if !inspectorExpanded && typeSize.isAccessibilitySize {
+                transportControls
             }
             Slider(value: Binding(get: { Double(timeline.frame) }, set: { timeline.seek(Int($0.rounded())) }),
                    in: Double(timeline.first)...Double(max(timeline.first + 1, timeline.last)), step: 1)
@@ -304,15 +332,20 @@ struct ReviewPlayer: View {
     private var transport: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("播放").font(.headline)
-            HStack(spacing: 4) {
-                transportButton("上一帧", icon: "backward.frame") { timeline.seek(timeline.frame - 1) }
-                transportButton(timeline.playing ? "暂停" : "播放", icon: timeline.playing ? "pause.fill" : "play.fill") {
-                    tool = .view
-                    timeline.toggle()
-                }
-                transportButton("下一帧", icon: "forward.frame") { timeline.seek(timeline.frame + 1) }
-            }.padding(3).background(Palette.wash.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+            transportControls
         }
+    }
+
+    private var transportControls: some View {
+        HStack(spacing: 4) {
+            transportButton("上一帧", icon: "backward.frame") { timeline.seek(timeline.frame - 1) }
+            transportButton(timeline.playing ? "暂停" : "播放", icon: timeline.playing ? "pause.fill" : "play.fill") {
+                tool = .view
+                timeline.toggle()
+            }
+            transportButton("下一帧", icon: "forward.frame") { timeline.seek(timeline.frame + 1) }
+        }
+        .padding(3).background(Palette.wash.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
         .disabled(timeline.loading)
     }
 

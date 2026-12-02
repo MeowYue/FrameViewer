@@ -236,8 +236,8 @@ bool ReviewWindow::updatePlayback(int direction) {
             setPosition(last);
     }
     m_next = m_clock.nsecsElapsed() / 1.e6 + 1000. / m_scene.fps;
-    m_play->setIcon(icon(direction ? Glyph::Pause : Glyph::Play, QColor("#16291e")));
-    m_reverse->setIcon(icon(Glyph::Reverse, direction < 0 ? QColor("#a4ebc0") : QColor("#c6ced0")));
+    m_play->setIcon(icon(direction ? Glyph::Pause : Glyph::Play, theme::white));
+    m_reverse->setIcon(icon(Glyph::Reverse, direction < 0 ? theme::accent : theme::ink));
     m_renderDirty = true;
     if (direction <= 0)
         stopAudio();

@@ -587,7 +587,7 @@ void checkTooltip(ReviewWindow &window) {
                 dark += luma < 90;
             }
         }
-        require(bright > 40 && dark > bright, "Tooltip did not paint light text on its dark background");
+        require(dark > 40 && bright > dark, "Tooltip did not paint dark text on its light background");
         return;
     }
     require(false, "Tooltip surface was missing");

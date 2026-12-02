@@ -1,6 +1,7 @@
 #include "VideoCanvas.h"
 #include "FrameTrace.h"
 
+#include "app/ThemeColors.h"
 #include "media/VideoSource.h"
 
 #include <QGuiApplication>
@@ -585,13 +586,13 @@ void drawSelection(QPainter &p, const QPolygonF &corners, const QRectF &clip) {
     p.save();
     p.setClipRect(clip);
     p.setBrush(Qt::NoBrush);
-    p.setPen(QPen(QColor(19, 31, 27, 210), 3));
+    p.setPen(QPen(theme::ink, 3));
     p.drawPolygon(corners);
-    p.setPen(QPen(QColor(163, 237, 196), 1.25));
+    p.setPen(QPen(theme::wash, 1.25));
     p.drawPolygon(corners);
     const auto knob = rotationHandle(corners);
     p.drawLine((corners[0] + corners[1]) / 2, knob);
-    p.setBrush(QColor(34, 63, 50));
+    p.setBrush(theme::accent);
     p.drawEllipse(knob, 4.5, 4.5);
     for (const auto &corner : corners) p.drawRect(QRectF(corner - QPointF(3, 3), QSizeF(6, 6)));
     p.restore();

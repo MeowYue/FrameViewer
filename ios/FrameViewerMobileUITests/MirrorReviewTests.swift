@@ -70,6 +70,8 @@ final class MirrorReviewTests: XCTestCase {
 
         let currentFrame = app.staticTexts["review.frame"]
         XCTAssertTrue(currentFrame.waitForExistence(timeout: 45), app.debugDescription)
+        let inspector = app.buttons["review.inspectorToggle"]
+        if inspector.label == "展开检查器" { inspector.tap() }
         app.buttons["review.tool.查看"].tap()
         let next = app.buttons["下一帧"]
         let ready = NSPredicate(format: "enabled == YES")
@@ -98,6 +100,29 @@ final class MirrorReviewTests: XCTestCase {
         editor.typeText("Timing note")
         app.buttons["markupTextSave"].tap()
         try screenshot("Annotation")
+        let markedFrame = currentFrame.label
+        let widthWithInspector = canvas.frame.width
+        XCTAssertEqual(inspector.label, "收起检查器")
+        inspector.tap()
+        XCTAssertEqual(inspector.label, "展开检查器")
+        XCTAssertFalse(tools.exists)
+        XCTAssertEqual(currentFrame.label, markedFrame)
+        if sideBySide {
+            XCTAssertGreaterThan(canvas.frame.width, widthWithInspector + 32,
+                                 "Hiding the inspector should give the actual video and annotation canvas more width.")
+        }
+        XCTAssertTrue(app.buttons["播放"].isHittable)
+        try screenshot("InspectorCollapsed")
+        next.tap()
+        XCTAssertNotEqual(currentFrame.label, markedFrame)
+        app.buttons["上一帧"].tap()
+        XCTAssertEqual(currentFrame.label, markedFrame)
+        inspector.tap()
+        XCTAssertTrue(tools.isHittable)
+        XCTAssertEqual(canvas.frame.width, widthWithInspector, accuracy: 1)
+        XCTAssertEqual(currentFrame.label, markedFrame)
+        XCTAssertTrue(app.buttons["review.tool.文字"].isSelected)
+        XCTAssertTrue(app.buttons["撤销本帧最后一条批注"].isEnabled)
         app.buttons["review.send"].tap()
         let target = app.textFields["returnTarget"]
         XCTAssertTrue(target.waitForExistence(timeout: 8))
@@ -118,6 +143,17 @@ final class MirrorReviewTests: XCTestCase {
         try screenshot("OfflineProject")
         openReview.tap()
         XCTAssertTrue(currentFrame.waitForExistence(timeout: 10))
+        inspector.tap()
+        app.terminate()
+        app.launch()
+        app.buttons["savedShelf"].tap()
+        row.tap()
+        openReview.tap()
+        XCTAssertTrue(inspector.waitForExistence(timeout: 10))
+        XCTAssertEqual(inspector.label, "展开检查器")
+        XCTAssertFalse(tools.exists)
+        inspector.tap()
+        XCTAssertTrue(tools.isHittable)
     }
 
     @MainActor

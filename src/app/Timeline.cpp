@@ -1,5 +1,6 @@
 #include "Timeline.h"
 #include "Scene.h"
+#include "ThemeColors.h"
 #include <QMouseEvent>
 #include <QFontDatabase>
 #include <QPainter>
@@ -57,7 +58,7 @@ void Timeline::setFrame(int frame) {
 }
 void Timeline::paintEvent(QPaintEvent *) {
     QPainter p(this);
-    p.fillRect(rect(), QColor("#171b20"));
+    p.fillRect(rect(), theme::paper);
     QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     f.setStyleHint(QFont::Monospace);
     f.setPixelSize(10);
@@ -73,12 +74,12 @@ void Timeline::paintEvent(QPaintEvent *) {
     p.setClipRect(QRect(margin - 4, 0, width() - margin - right + 9, height()));
     for (qint64 frame = begin; frame <= m_left + m_span + 0.1; frame += step) {
         int x = qRound(xForFrame(frame));
-        p.setPen(QColor("#30373e"));
+        p.setPen(theme::line);
         p.drawLine(x, 20, x, height() - 5);
-        p.setPen(QColor("#9aa6ac"));
+        p.setPen(theme::muted);
         p.drawText(x + 4, 13, QString::number(frame));
         if (step >= 5) {
-            p.setPen(QColor("#3b4249"));
+            p.setPen(theme::line);
             for (int i = 1; i < 5; ++i) {
                 int mx = qRound(xForFrame(frame + step * i / 5.));
                 p.drawLine(mx, 20, mx, 23);
@@ -91,35 +92,35 @@ void Timeline::paintEvent(QPaintEvent *) {
         auto id = ids[i];
         int y = ruler + row * i;
         auto range = m_lanes[id];
-        static const QColor colors[] = {"#6bc7ac", "#7e9fc9", "#c1a06f", "#a994bd"};
-        auto c = colors[id % 4];
-        p.setPen(c);
+        const auto &track = theme::tracks[id % theme::tracks.size()];
+        p.setPen(track.ink);
         p.drawText(QRect(6, y - 2, 22, row), Qt::AlignCenter, sourceTag(id));
-        p.fillRect(margin, y, width() - margin - right, 9, QColor("#242a30"));
+        p.fillRect(margin, y, width() - margin - right, 9, theme::card);
         int x = qBound(margin, qRound(xForFrame(range.first)), width() - right);
         int end = qBound(margin, qRound(xForFrame(range.last)), width() - right);
         if (range.last >= range.first && range.last >= m_left && range.first <= m_left + m_span) {
-            p.fillRect(x, y, qMax(2, end - x + 1), 9, c.darker(id == m_selected ? 180 : 245));
-            p.fillRect(x, y, qMax(2, end - x + 1), 2, c);
+            p.fillRect(x, y, qMax(2, end - x + 1), 9, track.wash);
+            p.fillRect(x, y, qMax(2, end - x + 1), id == m_selected ? 3 : 1, track.ink);
         }
     }
     if (m_highlight && !m_lanes.isEmpty()) {
         const int a = qBound(margin, qRound(xForFrame(m_playFirst)), width() - right);
         const int b = qBound(margin, qRound(xForFrame(m_playLast)), width() - right);
-        const QColor shade(12, 15, 18, 145);
+        auto shade = theme::paper;
+        shade.setAlpha(185);
         if (m_playFirst > m_playLast)
             p.fillRect(margin, ruler, width() - right - margin, height() - ruler, shade);
         else {
             p.fillRect(margin, ruler, a - margin, height() - ruler, shade);
             p.fillRect(b + 1, ruler, width() - right - b, height() - ruler, shade);
-            p.fillRect(a, ruler - 3, qMax(1, b - a + 1), 2, QColor("#97ddb0"));
+            p.fillRect(a, ruler - 3, qMax(1, b - a + 1), 2, theme::accent);
         }
     }
     if (!m_lanes.isEmpty()) {
         int x = qRound(xForFrame(m_frame));
-        p.setPen(QColor("#b6ffdb"));
+        p.setPen(theme::accent);
         p.drawLine(x, 17, x, height() - 4);
-        p.setBrush(QColor("#9cebc1"));
+        p.setBrush(theme::accent);
         p.setPen(Qt::NoPen);
         p.drawPolygon(QPolygonF{
             {qreal(x - 4), 14}, {qreal(x + 4), 14}, {qreal(x + 4), 18}, {qreal(x), 22}, {qreal(x - 4), 18}});

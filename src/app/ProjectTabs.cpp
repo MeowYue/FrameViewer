@@ -116,11 +116,6 @@ ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent) {
     m_bar->setUsesScrollButtons(false);
     m_bar->setExpanding(false);
     m_bar->setElideMode(Qt::ElideMiddle);
-    m_bar->setStyleSheet(QStringLiteral(
-        "QTabBar::tab {background:#191e23;color:#a6b0b5;border:0;border-bottom:2px solid transparent;"
-        "padding:6px 10px;max-width:230px;}"
-        "QTabBar::tab:selected {background:#283a34;color:#ddf6e9;border-bottom-color:#91d6af;}"
-        "QTabBar::tab:hover:!selected {background:#262e33;}"));
     row->addWidget(m_bar);
     auto *add = new QToolButton(strip);
     add->setObjectName("newProjectTab");

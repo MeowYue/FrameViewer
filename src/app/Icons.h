@@ -1,5 +1,5 @@
 #pragma once
-#include <QColor>
+#include "ThemeColors.h"
 #include <QIcon>
 
 namespace fv {
@@ -34,6 +34,6 @@ enum class Glyph {
     Inbox,
     Sidebar
 };
-QIcon icon(Glyph kind, QColor color = QColor("#c6ced0"), int size = 20);
+QIcon icon(Glyph kind, QColor color = theme::ink, int size = 20);
 QIcon brandIcon();
 } // namespace fv
