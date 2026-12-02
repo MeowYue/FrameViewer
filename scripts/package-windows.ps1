@@ -30,6 +30,11 @@ try {
     $runtimeDlls | Copy-Item -Destination $stage
     & $deployer --release --no-translations (Join-Path $stage "FrameViewer.exe")
     if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
+    $tls = Join-Path $stage 'tls/qschannelbackend.dll'
+    if (!(Test-Path -LiteralPath $tls)) {
+        $null = New-Item -ItemType Directory -Force (Split-Path -Parent $tls)
+        Copy-Item -LiteralPath (Join-Path $qt 'plugins/tls/qschannelbackend.dll') -Destination $tls
+    }
     $pack = Join-Path $PSScriptRoot "../packaging"
     Copy-Item (Join-Path $pack "THIRD-PARTY.txt") $stage
     Copy-Item -LiteralPath (Join-Path $pack 'windows/Test-Playback.cmd') -Destination $stage

@@ -2,11 +2,16 @@
 #include "app/ReviewControl.h"
 #include "app/ReviewInbox.h"
 #include "app/ReviewPackage.h"
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <algorithm>
 #include <cmath>
 #include <limits>
+
+static void initializeReviewKit() {
+    Q_INIT_RESOURCE(review_kit);
+}
 
 namespace fv {
 namespace {
@@ -14,18 +19,39 @@ namespace {
 const QString currentProtocol = QStringLiteral("2026-07-28");
 const QJsonArray legacyProtocols{"2025-11-25", "2025-06-18", "2025-03-26"};
 const QJsonObject serverInfo{{"name", "frameviewer"}, {"version", FRAMEVIEWER_VERSION}};
-const QJsonObject capabilities{{"tools", QJsonObject{}}};
+const QJsonObject capabilities{{"tools", QJsonObject{}}, {"resources", QJsonObject{}}};
+const QString kitPrefix = QStringLiteral("frameviewer://review/");
+const struct KitFile { QString part, name, mime; } kitFiles[] = {
+    {"format", "Review package v1 specification and examples", "text/markdown"},
+    {"schema", "Review package manifest and scene JSON Schema", "application/schema+json"},
+    {"python", "frameviewer_review.py", "text/x-python"}
+};
+QJsonObject kitContent(const QString &uri) {
+    static const bool initialized = [] { initializeReviewKit(); return true; }();
+    Q_UNUSED(initialized);
+    for (const auto &file : kitFiles) {
+        if (uri != kitPrefix + file.part) continue;
+        QFile resource(":/review-kit/" + file.part);
+        if (resource.open(QIODevice::ReadOnly))
+            return {{"uri", uri}, {"mimeType", file.mime}, {"text", QString::fromUtf8(resource.readAll())}};
+    }
+    return {};
+}
 const QString instructions = QStringLiteral(
     "Use list_tabs to locate reviews and new_tab to create one per animation version. Supply tab_id to "
     "edit or capture a background review without changing the visible tab. Use get_state for clip indices, "
     "set_compare and set_transforms for layout, list_annotations for marked frames, and capture_viewport "
     "for the image and Grease Pencil text and stroke data. File paths belong to the connected viewer. "
-    "For review delivery to another machine, save a .frameviewpkg with the ORIGINAL media on the source, "
+    "For store-and-forward delivery, call send_review on the source viewer with the exchange server IP, "
+    "its bearer token and target IP. The server holds the package until the recipient confirms receipt. "
+    "Read get_review_kit (format, schema or python) or resources at frameviewer://review/{format,schema,python} "
+    "for the full archive layout, project/annotation schema and standalone Python pack/send client. "
+    "For direct delivery to another machine, save a .frameviewpkg with the ORIGINAL media on the source, "
     "call submit_review on the destination, then upload the file bytes using the returned path on that same "
     "authenticated HTTP origin. Use the bearer credential in the Authorization header only.");
 
 QJsonObject tool(QString name, QString description, QJsonObject properties = {}, QJsonArray required = {}) {
-    if (name != "list_tabs" && name != "new_tab" && name != "submit_review")
+    if (name != "list_tabs" && name != "new_tab" && name != "submit_review" && name != "get_review_kit")
         properties.insert(
             "tab_id",
             QJsonObject{
@@ -38,8 +64,8 @@ QJsonObject tool(QString name, QString description, QJsonObject properties = {},
             {"description", description},
             {"inputSchema", schema},
             {"annotations",
-             QJsonObject{{"readOnlyHint", name == "get_state" || name == "list_tabs" || name == "list_annotations"},
-                         {"openWorldHint", false}}}};
+             QJsonObject{{"readOnlyHint", name == "get_state" || name == "list_tabs" || name == "list_annotations" || name == "get_review_kit"},
+                         {"openWorldHint", name == "send_review"}}}};
 }
 
 QJsonArray tools() {
@@ -91,8 +117,23 @@ QJsonArray tools() {
     const QJsonObject color{{"type", "string"}, {"pattern", "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"}};
     const QJsonObject sizeBytes{{"type", "integer"}, {"minimum", 1}, {"maximum", maxReviewPackageBytes}};
     return {
+        tool("get_review_kit",
+             "Read the full .frameviewpkg binary format and examples (format), JSON Schema for its manifest and scene "
+             "(schema), or the exact source of the standalone Python 3 pack/send client (python). "
+             "Save the python text as frameviewer_review.py. All three are also listed as MCP resources.",
+             {{"part", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"format", "schema", "python"}},
+                                   {"default", "format"}}}}),
+        tool("send_review",
+             "Package a snapshot of this tab with its original media and send it to an exchange server. The target viewer "
+             "can be offline. server_ip accepts a bare IP (default port 45782) or an explicit HTTP(S) IP origin. "
+             "Use the exchange's server_token, or configure it in About and omit server_token for the same server. "
+             "target_ip is the recipient's routing IP. Use a stable request_id UUID when retrying the same snapshot. "
+             "Returns review_id and exchange status after upload. The tab's save path and edits are preserved.",
+             {{"server_ip", QJsonObject{{"type","string"}}}, {"server_token", QJsonObject{{"type","string"}}},
+              {"target_ip", QJsonObject{{"type","string"}}}, {"title", QJsonObject{{"type","string"},{"maxLength",256}}},
+              {"request_id", QJsonObject{{"type","string"},{"format","uuid"}}}}, {"server_ip","target_ip"}),
         tool("submit_review",
-             "Deliver a review to this viewer's inbox. On the source computer, save the project "
+             "Deliver a review directly to this viewer's inbox. For format, schema and a Python packer use get_review_kit. Save the project "
              "as a .frameviewpkg containing all original videos. Supply its exact file size in bytes and a title. "
              "Resolve upload_path relative to this MCP URL and PUT the raw file on the SAME origin, with the "
              "same Authorization: Bearer header, Content-Length, and Content-Type: application/octet-stream. "
@@ -306,6 +347,18 @@ void processMcpMessage(QObject &request, const QByteArray &body, const QHash<QBy
             reply(200, error(id, -32602, "Unrecognized tools cursor."));
         else
             complete({{"tools", catalog}});
+    } else if (method == "resources/list") {
+        QJsonArray resources;
+        for (const auto &file : kitFiles)
+            resources.append(QJsonObject{{"uri", kitPrefix + file.part}, {"name", file.name}, {"mimeType", file.mime}});
+        if (params.contains("cursor")) reply(200, error(id, -32602, "Unrecognized resource cursor."));
+        else complete({{"resources", resources}});
+    } else if (method == "resources/templates/list") {
+        complete({{"resourceTemplates", QJsonArray{}}});
+    } else if (method == "resources/read") {
+        auto resource = kitContent(params.value("uri").toString());
+        if (resource.isEmpty()) reply(200, error(id, -32002, "Unknown review resource."));
+        else complete({{"contents", QJsonArray{resource}}});
     } else if (method == "tools/call") {
         const auto name = params.value("name").toString();
         const auto entry = std::find_if(catalog.begin(), catalog.end(),
@@ -332,6 +385,13 @@ void processMcpMessage(QObject &request, const QByteArray &body, const QHash<QBy
                 complete(toolError("Missing argument: " + key.toString()));
                 return;
             }
+        }
+        if (name == "get_review_kit") {
+            const auto part = args.contains("part") ? args.value("part").toString() : QStringLiteral("format");
+            const auto content = kitContent(kitPrefix + part);
+            if (content.isEmpty()) complete(toolError("Choose format, schema or python."));
+            else complete({{"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", content.value("text")}}}}});
+            return;
         }
         if (name == "submit_review") {
             QString reason;

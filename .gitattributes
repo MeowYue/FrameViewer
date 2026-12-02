@@ -1,0 +1,4 @@
+# MCP distributes these files verbatim on all platforms.
+docs/review-package.md text eol=lf
+docs/review-package.schema.json text eol=lf
+tools/frameviewer_review.py text eol=lf

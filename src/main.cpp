@@ -3,6 +3,7 @@
 #include "app/ProjectTabs.h"
 #include "view/VideoCanvas.h"
 #include "app/ReviewControl.h"
+#include "app/ReviewExchange.h"
 #include "app/SingleInstance.h"
 #include "mcp/McpServer.h"
 #include "app/Theme.h"
@@ -70,6 +71,7 @@ int main(int argc, char **argv) {
     if (role == fv::SingleInstance::Failed) { qCritical() << error; return 1; }
 
     fv::ProjectTabs window;
+    fv::ReviewExchange exchange(window.inbox());
     fv::ReviewControl control(window);
     fv::McpServer mcp(control, window.inbox());
     app.window = &window;

@@ -1,4 +1,5 @@
 #include "ReviewControl.h"
+#include "ExchangeSend.h"
 #include "ReviewWindow.h"
 #include "ProjectTabs.h"
 #include "ReviewPackage.h"
@@ -172,6 +173,16 @@ void ReviewControl::dispatch(QObject &request, const QString &tool, const QJsonO
         return;
     }
     auto &v = *project;
+    if (tool == "send_review") {
+        if (pendingDeliveries >= 2) { reject("Two uploads are already in progress. Retry when one finishes."); return; }
+        ++pendingDeliveries;
+        sendExchangeReview(*this, v.scene(), v.projectName(), args,
+                           [this, context = QPointer(&request), reply = std::move(reply)](QJsonObject outcome) {
+            --pendingDeliveries;
+            if (context) reply(std::move(outcome));
+        });
+        return;
+    }
     if (tool == "rename_tab") {
         const auto name = args["name"].toString().trimmed();
         if (name.isEmpty() || name.size() > 160) { reject("Supply a tab name of 1 to 160 characters."); return; }

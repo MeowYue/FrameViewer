@@ -2,6 +2,8 @@
 #include "Icons.h"
 #include "MediaReport.h"
 #include "ReviewWindow.h"
+#include "ReviewExchange.h"
+#include <QCheckBox>
 #include "mcp/McpServer.h"
 #include <QComboBox>
 #include <QLineEdit>
@@ -46,6 +48,72 @@ public:
         verticalScrollBar()->setValue(top);
     }
 };
+
+QWidget *exchangeSettings(ReviewExchange &exchange) {
+    auto *page = new QWidget;
+    auto *form = new QFormLayout(page);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    auto *enabled = new QCheckBox("从交换服务器接收审阅");
+    enabled->setObjectName("exchangeEnabled");
+    enabled->setChecked(exchange.enabled());
+    form->addRow({}, enabled);
+
+    auto *address = new QLineEdit(exchange.origin().toString());
+    address->setObjectName("exchangeAddress");
+    address->setPlaceholderText("192.168.1.10 或 https://192.168.1.10:8443");
+    form->addRow("服务器地址", address);
+    auto *token = new QLineEdit(QString::fromUtf8(exchange.token()));
+    token->setObjectName("exchangeToken");
+    token->setEchoMode(QLineEdit::Password);
+    token->setMaxLength(1024);
+    form->addRow("服务器令牌", token);
+    auto *apply = new QPushButton("应用设置");
+    apply->setObjectName("applyExchange");
+    form->addRow({}, apply);
+
+    auto *status = new QLabel;
+    status->setObjectName("exchangeStatus");
+    status->setTextFormat(Qt::PlainText);
+    status->setWordWrap(true);
+    form->addRow("连接状态", status);
+    auto *ip = new QLineEdit;
+    ip->setObjectName("exchangeTargetIp");
+    ip->setReadOnly(true);
+    ip->setPlaceholderText("连接后显示");
+    auto *copy = new QPushButton("复制目标 IP");
+    auto *ipRow = new QHBoxLayout;
+    ipRow->addWidget(ip, 1);
+    ipRow->addWidget(copy);
+    form->addRow("本机收件 IP", ipRow);
+    auto *hint = new QLabel("将本机收件 IP 提供给发送方。播放器上线后会领取服务器为这个 IP 暂存的审阅。");
+    hint->setWordWrap(true);
+    form->addRow(hint);
+    auto update = [&exchange, ip, status, copy] {
+        status->setText(exchange.status());
+        ip->setText(exchange.targetIp());
+        copy->setEnabled(!exchange.targetIp().isEmpty());
+    };
+    QObject::connect(&exchange, &ReviewExchange::statusChanged, page, update);
+    update();
+    QObject::connect(copy, &QPushButton::clicked, ip, [ip] {
+        QApplication::clipboard()->setText(ip->text());
+    });
+    QObject::connect(apply, &QPushButton::clicked, page, [&exchange, enabled, address, token, status] {
+        QString error;
+        if (!exchange.configure(enabled->isChecked(), address->text(), token->text().toUtf8(), error))
+            status->setText(error);
+        else
+            address->setText(exchange.origin().toString());
+    });
+    if (exchange.environmentConfigured()) {
+        enabled->setEnabled(false);
+        address->setReadOnly(true);
+        token->setReadOnly(true);
+        apply->setEnabled(false);
+        hint->setText("当前连接由启动环境设置。将本机收件 IP 提供给发送方。");
+    }
+    return page;
+}
 
 void exportReport(QDialog *parent, const QString &snapshot) {
     auto *picker = new QFileDialog(parent, "导出诊断报告");
@@ -193,6 +261,8 @@ void ReviewWindow::showAbout() {
         connectionForm->addRow("连接状态", reason);
     }
     tabs->addTab(network, "MCP 连接");
+    if (auto *exchange = ReviewExchange::instance())
+        tabs->addTab(exchangeSettings(*exchange), "审阅交换服务器");
 
     auto *report = new ReportView;
     report->setObjectName("aboutReport");

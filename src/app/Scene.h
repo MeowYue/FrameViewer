@@ -36,6 +36,7 @@ struct Scene {
     int timelineStart = 0;
 };
 
+bool readSceneDocument(const QJsonObject &object, const QString &path, Scene &scene, QString &error);
 bool loadScene(const QString &path, Scene &scene, QString &error);
 bool isValidProjectRate(double fps);
 bool saveScene(const QString &path, const Scene &scene, QString &error);

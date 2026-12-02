@@ -231,11 +231,17 @@ bool loadScene(const QString &path, Scene &scene, QString &error) {
         error = file.errorString();
         return false;
     }
-    QJsonParseError parser;
-    const auto document = QJsonDocument::fromJson(file.readAll(), &parser);
-    const auto object = document.object();
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        error = file.errorString();
+        return false;
+    }
+    return readSceneDocument(QJsonDocument::fromJson(bytes).object(), path, scene, error);
+}
+
+bool readSceneDocument(const QJsonObject &object, const QString &path, Scene &scene, QString &error) {
     const int version = object.value("version").toInt();
-    if (parser.error != QJsonParseError::NoError || object.value("format") != "FrameViewer" ||
+    if (object.value("format") != "FrameViewer" ||
         (version < 1 || version > 3) || !object.value("clips").isArray()) {
         error = QStringLiteral("无法识别此工程文件或工程版本。");
         return false;

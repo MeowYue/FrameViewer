@@ -1,4 +1,7 @@
 #include "app/ReviewWindow.h"
+#include "app/ReviewExchange.h"
+#include "app/ReviewInbox.h"
+#include <QCheckBox>
 #include "app/Theme.h"
 #include <QAction>
 #include <QApplication>
@@ -7,6 +10,8 @@
 #include <QDialog>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -48,6 +53,11 @@ int main(int argc, char **argv) {
     app.setApplicationName("AboutTest");
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+    qputenv("FRAMEVIEWER_PROFILE_DIR", QFile::encodeName(settingsDir.path()));
+    qunsetenv("FRAMEVIEWER_EXCHANGE_URL");
+    qunsetenv("FRAMEVIEWER_EXCHANGE_TOKEN");
+    ReviewInbox inbox(nullptr, settingsDir.filePath("inbox"));
+    ReviewExchange exchange(inbox);
     ReviewWindow window;
     window.show();
     auto *action = window.findChild<QAction *>("aboutFrameViewer");
@@ -55,6 +65,25 @@ int main(int argc, char **argv) {
     action->trigger();
     auto *dialog = window.findChild<QDialog *>("aboutDialog");
     if (!dialog || !dialog->isVisible()) return 1;
+    auto *address = dialog->findChild<QLineEdit *>("exchangeAddress");
+    auto *token = dialog->findChild<QLineEdit *>("exchangeToken");
+    auto *enabled = dialog->findChild<QCheckBox *>("exchangeEnabled");
+    auto *apply = dialog->findChild<QPushButton *>("applyExchange");
+    if (!address || !token || !enabled || !apply || token->echoMode() != QLineEdit::Password || enabled->isChecked())
+        return 1;
+    address->setText("127.0.0.1");
+    token->setText("synthetic-test-credential");
+    enabled->setChecked(true);
+    apply->click();
+    if (!exchange.enabled() || exchange.origin().toString() != "http://127.0.0.1:45782") return 1;
+    enabled->setChecked(false);
+    apply->click();
+    QFile config(settingsDir.filePath("review-exchange.json"));
+    if (exchange.enabled() || !config.open(QIODevice::ReadOnly) ||
+        QJsonDocument::fromJson(config.readAll()).object()["enabled"].toBool(true)) return 1;
+#ifndef Q_OS_WIN
+    if (config.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther)) return 1;
+#endif
     auto *adapters = dialog->findChild<QLabel *>("aboutAdapters");
     auto *renderer = dialog->findChild<QLabel *>("aboutCanvas");
     auto *driver = dialog->findChild<QLabel *>("aboutDriver");
@@ -102,7 +131,7 @@ int main(int argc, char **argv) {
                    << QApplication::clipboard()->text().size() << shown.size();
         return 1;
     }
-    if (shown.contains(settingsDir.path()) || !shown.contains("系统显示适配器") || !shown.contains("工程帧率")) {
+    if (shown.contains(token->text()) || shown.contains(settingsDir.path()) || !shown.contains("系统显示适配器") || !shown.contains("工程帧率")) {
         qWarning().noquote() << "Report path privacy or hardware/project section check failed:" << shown;
         return 1;
     }

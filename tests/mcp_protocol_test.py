@@ -383,7 +383,7 @@ def run(player, media, work, native=False):
         assert {"get_state", "add_media", "open_project", "set_compare", "set_transforms",
                 "seek_frame", "capture_viewport", "list_tabs", "new_tab", "switch_tab", "close_tab",
                 "remove_media", "reload_media", "save_project", "list_annotations", "rename_tab",
-                "add_text_annotation", "add_stroke_annotation", "submit_review"} == names
+                "add_text_annotation", "add_stroke_annotation", "submit_review", "send_review", "get_review_kit"} == names
         transform_schema = next(t["inputSchema"] for t in listing if t["name"] == "set_transforms")
         assert transform_schema["required"] == ["clips"]
         item = transform_schema["properties"]["clips"]["items"]

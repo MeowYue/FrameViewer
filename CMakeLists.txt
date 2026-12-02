@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.23)
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(FrameViewer VERSION 0.5.0 LANGUAGES CXX)
+project(FrameViewer VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,8 @@ endforeach()
 file(GLOB_RECURSE REVIEW_SOURCES CONFIGURE_DEPENDS
     "src/app/*.cpp" "src/app/*.h" "src/media/*.cpp" "src/media/*.h"
     "src/view/*.cpp" "src/view/*.h" "src/mcp/*.cpp" "src/mcp/*.h")
-add_library(review_core STATIC ${REVIEW_SOURCES})
+qt_add_resources(review_kit_sources src/mcp/review_kit.qrc)
+add_library(review_core STATIC ${REVIEW_SOURCES} ${review_kit_sources})
 target_compile_definitions(review_core PRIVATE FRAMEVIEWER_VERSION="${PROJECT_VERSION}")
 target_include_directories(review_core PUBLIC src PRIVATE "${FFMPEG_INCLUDE_DIR}")
 target_link_libraries(review_core PRIVATE ZLIB::ZLIB PUBLIC Qt6::Widgets Qt6::OpenGL Qt6::OpenGLWidgets
@@ -71,6 +72,11 @@ if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME exchange_service COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/exchange/test_exchange.py")
+        foreach(test IN ITEMS review_sdk exchange_receiver exchange_delivery)
+            add_test(NAME ${test} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test}_test.py"
+                "$<TARGET_FILE:FrameViewer>")
+        endforeach()
         add_test(NAME mcp_protocol COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/mcp_protocol_test.py"
             "$<TARGET_FILE:FrameViewer>" "${CMAKE_CURRENT_SOURCE_DIR}/ExampleVideos")
     endif()

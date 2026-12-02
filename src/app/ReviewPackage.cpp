@@ -14,6 +14,7 @@
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtEndian>
 #include <zlib.h>
 
@@ -47,6 +48,7 @@ bool putAsset(QFile &source, qint64 count, QIODevice &out, QString &error) {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     QByteArray compressed(qsizetype(compressBound(blockSize)), Qt::Uninitialized);
     while (count > 0) {
+        if (QThread::currentThread()->isInterruptionRequested()) return fail(error, "审阅打包已取消。");
         const auto wanted = qMin<qint64>(count, blockSize);
         const auto data = source.read(wanted);
         if (data.size() != wanted) return fail(error, "读取素材时文件发生变化：" + source.fileName());
@@ -66,7 +68,14 @@ bool putAsset(QFile &source, qint64 count, QIODevice &out, QString &error) {
     return out.write(hash.result()) == 32 || fail(error, out.errorString());
 }
 
-bool getAsset(QIODevice &in, const QString &path, qint64 count, QCryptographicHash &identity, QString &error) {
+bool invalidData(QFile &input, bool *invalidPackage, QString &error, const QString &message) {
+    if (input.error() != QFileDevice::NoError) return fail(error, input.errorString());
+    if (invalidPackage) *invalidPackage = true;
+    return fail(error, message);
+}
+
+bool getAsset(QFile &in, const QString &path, qint64 count, QCryptographicHash &identity,
+              QString &error, bool *invalidPackage) {
     if (!QDir().mkpath(QFileInfo(path).absolutePath())) return fail(error, "无法创建审阅素材目录。");
     QFile out(path);
     if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail(error, out.errorString());
@@ -75,13 +84,13 @@ bool getAsset(QIODevice &in, const QString &path, qint64 count, QCryptographicHa
     while (count > 0) {
         const quint32 wanted = quint32(qMin<qint64>(count, blockSize));
         quint32 word;
-        if (!getWord(in, word)) return fail(error, "审阅包数据不完整。");
+        if (!getWord(in, word)) return invalidData(in, invalidPackage, error, "审阅包数据不完整。");
         const bool raw = (word & rawFlag) != 0;
         const quint32 length = word & ~rawFlag;
         if (raw ? length != wanted : length == 0 || length >= wanted)
-            return fail(error, "审阅包中的数据块长度无效。");
+            return invalidData(in, invalidPackage, error, "审阅包中的数据块长度无效。");
         const auto block = in.read(length);
-        if (block.size() != length) return fail(error, "审阅包数据不完整。");
+        if (block.size() != length) return invalidData(in, invalidPackage, error, "审阅包数据不完整。");
         const char *bytes = block.constData();
         if (!raw) {
             uLongf output = wanted;
@@ -89,7 +98,7 @@ bool getAsset(QIODevice &in, const QString &path, qint64 count, QCryptographicHa
             if (uncompress2(reinterpret_cast<Bytef *>(decoded.data()), &output,
                             reinterpret_cast<const Bytef *>(block.constData()), &input) != Z_OK ||
                 output != wanted || input != length)
-                return fail(error, "审阅包中的压缩数据无效。");
+                return invalidData(in, invalidPackage, error, "审阅包中的压缩数据无效。");
             bytes = decoded.constData();
         }
         hash.addData(QByteArrayView(bytes, wanted));
@@ -98,7 +107,7 @@ bool getAsset(QIODevice &in, const QString &path, qint64 count, QCryptographicHa
     }
     if (!out.flush()) return fail(error, out.errorString());
     const auto checksum = hash.result();
-    if (in.read(32) != checksum) return fail(error, "素材校验失败：" + QFileInfo(path).fileName());
+    if (in.read(32) != checksum) return invalidData(in, invalidPackage, error, "素材校验失败：" + QFileInfo(path).fileName());
     identity.addData(checksum);
     return true;
 }
@@ -175,20 +184,22 @@ bool saveReviewPackage(const QString &path, const Scene &scene, QString &error) 
     return output.commit() || fail(error, output.errorString());
 }
 
-bool extractReviewPackage(const QString &path, const QString &projectPath, QByteArray &digest, QString &error) {
+bool extractReviewPackage(const QString &path, const QString &projectPath, QByteArray &digest, QString &error,
+                          bool *invalidPackage) {
+    if (invalidPackage) *invalidPackage = false;
     QFile archive(path);
     if (!archive.open(QIODevice::ReadOnly)) return fail(error, archive.errorString());
     quint32 version, length;
     if (archive.read(magic.size()) != magic || !getWord(archive, version) || version != archiveVersion ||
         !getWord(archive, length) || length == 0 || length > maxManifest)
-        return fail(error, "无法识别审阅包格式或版本。");
+        return invalidData(archive, invalidPackage, error, "无法识别审阅包格式或版本。");
     const auto manifest = archive.read(length);
     if (manifest.size() != length || archive.read(32) != QCryptographicHash::hash(manifest, QCryptographicHash::Sha256))
-        return fail(error, "审阅包清单校验失败。");
+        return invalidData(archive, invalidPackage, error, "审阅包清单校验失败。");
     const auto root = QJsonDocument::fromJson(manifest).object();
-    if (!root["assets"].isArray() || !root["scene"].isObject()) return fail(error, "审阅包清单无效。");
+    if (!root["assets"].isArray() || !root["scene"].isObject()) return invalidData(archive, invalidPackage, error, "审阅包清单无效。");
     const auto assets = root["assets"].toArray();
-    if (assets.size() > maxAssets) return fail(error, "审阅包包含过多素材。");
+    if (assets.size() > maxAssets) return invalidData(archive, invalidPackage, error, "审阅包包含过多素材。");
     QStringList paths;
     QSet<QString> allowed;
     qint64 total = 0;
@@ -198,7 +209,7 @@ bool extractReviewPackage(const QString &path, const QString &projectPath, QByte
         const auto name = asset["name"].toString();
         const auto bytes = asset["bytes"].toInteger(-1);
         if (name.isEmpty() || name != reviewFileName(name) || bytes < 0 || bytes > maxReviewPackageBytes - total)
-            return fail(error, "审阅包中的素材信息无效。");
+            return invalidData(archive, invalidPackage, error, "审阅包中的素材信息无效。");
         total += bytes;
         const auto member = memberPath(paths.size(), name);
         paths << directory.filePath(member);
@@ -207,29 +218,32 @@ bool extractReviewPackage(const QString &path, const QString &projectPath, QByte
     QSet<QString> referenced;
     const auto scene = root["scene"].toObject();
     const auto clips = scene["clips"].toArray();
-    if (clips.size() > maxAssets) return fail(error, "审阅包包含过多素材。");
+    if (clips.size() > maxAssets) return invalidData(archive, invalidPackage, error, "审阅包包含过多素材。");
     for (const auto &clip : clips) {
         const auto member = clip.toObject()["path"].toString();
-        if (!allowed.contains(member)) return fail(error, "工程引用了包外素材。");
+        if (!allowed.contains(member)) return invalidData(archive, invalidPackage, error, "工程引用了包外素材。");
         referenced.insert(member);
     }
-    if (referenced != allowed) return fail(error, "审阅包中存在未使用的素材。");
+    if (referenced != allowed) return invalidData(archive, invalidPackage, error, "审阅包中存在未使用的素材。");
     const QStorageInfo storage(directory);
     if (storage.isValid() && storage.bytesAvailable() >= 0 && total > storage.bytesAvailable())
         return fail(error, "磁盘空间不足，无法展开审阅素材。");
+    Scene validated;
+    if (!readSceneDocument(scene, projectPath, validated, error)) {
+        if (invalidPackage) *invalidPackage = true;
+        return false;
+    }
     QFile project(projectPath);
     const auto json = QJsonDocument(scene).toJson(QJsonDocument::Compact);
     if (!project.open(QIODevice::WriteOnly | QIODevice::NewOnly) || project.write(json) != json.size() || !project.flush())
         return fail(error, project.errorString());
     project.close();
-    Scene validated;
-    if (!loadScene(projectPath, validated, error)) return false;
     QCryptographicHash identity(QCryptographicHash::Sha256);
     identity.addData(manifest);
     for (int i = 0; i < paths.size(); ++i) {
-        if (!getAsset(archive, paths[i], assets[i].toObject()["bytes"].toInteger(), identity, error)) return false;
+        if (!getAsset(archive, paths[i], assets[i].toObject()["bytes"].toInteger(), identity, error, invalidPackage)) return false;
     }
-    if (!archive.atEnd()) return fail(error, "审阅包末尾存在无效数据。");
+    if (!archive.atEnd()) return invalidData(archive, invalidPackage, error, "审阅包末尾存在无效数据。");
     digest = identity.result().toHex();
     return true;
 }

@@ -27,6 +27,32 @@
 
 笔迹、颜色、线宽与 Ghosting 设置随 `.frameview` 一起保存。带手绘数据的工程需要 FrameViewer 0.2 或更新版本。调整工程帧率时，标记按时间换算到最近的工程帧。若多帧落到同一帧，会保留所有笔迹。
 
+## 交换服务器与离线审阅
+
+FrameViewer 0.6 支持按局域网或 VPN 的唯一 IP 投递。发送成功后可以关闭发送端，接收端下次上线时会自动领取。原片和工程内容校验成功后，播放器才确认送达并在审阅列表亮起红点。
+
+| 角色 | 使用方式 |
+| --- | --- |
+| 交换服务器 | 在一台可直连、地址稳定的机器上解压交换服务包，或克隆本仓库。运行下方命令，在 `http://服务器IP:45782/` 输入服务器令牌可查看队列、接收端和投递状态。首次启动在指定数据目录生成 `exchange.token`。服务也支持原生 HTTPS。[服务器操作说明](exchange/README.md) |
+| 接收端播放器 | 在「关于 FrameViewer → 审阅交换服务器」填写服务器地址、服务器令牌，勾选接收并应用。将界面显示的「本机收件 IP」提供给发送方。该地址来自接收机连接服务器的实际网络接口。 |
+| 有播放器的发送端 | Agent 调用播放器 MCP 的 `send_review`，传 `server_ip`、`server_token`、`target_ip`，可选 `tab_id` 和标题。播放器直接把该标签的工程快照与原片打包上传。已在「关于」保存同一服务器的令牌时，可以省略 `server_token`。 |
+| 无播放器的发送端 | 用下方 Python 客户端从一份工程或若干视频快速打包，再调用 `send`。服务器令牌可在交互提示中输入，或使用环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN`。Python 3.9 及以上均可使用标准库运行。 |
+
+启动服务后，保留 `review-store` 目录作为队列和令牌的持久存储。示例地址应换成自己局域网或 VPN 的地址。
+
+```sh
+python3 exchange/server.py --data-dir ./review-store
+```
+
+用 Python 从两段原片制作审阅包并向目标 IP 投递，已有工程也可以作为 `pack` 的输入。Windows 可用 `py -3` 代替 `python3`。
+
+```sh
+python3 tools/frameviewer_review.py pack take-A.mp4 take-B.mp4 --fps 60 --store -o compare.frameviewpkg
+python3 tools/frameviewer_review.py send compare.frameviewpkg --server 192.168.1.10 --target 192.168.1.25
+```
+
+Agent 可以在桌面端或交换服务器的 MCP 中直接调用 `get_review_kit`。参数 `part` 取 `format` 得到逐字节格式及例子，取 `schema` 得到清单、工程和标注的 JSON Schema，取 `python` 得到可直接保存运行的完整脚本。这三份内容也可通过 `resources/list` 发现并通过 `resources/read` 读取。[包体规范](docs/review-package.md) · [JSON Schema](docs/review-package.schema.json) · [Python 客户端](tools/frameviewer_review.py)
+
 ## 让 Codex 查看对比画面
 
 FrameViewer 0.5 主程序内置 Streamable HTTP MCP。本机客户端默认连接 `http://127.0.0.1:45781/mcp`。远端客户端使用「关于 FrameViewer → MCP 连接」列出的局域网地址。从同一页面复制访问令牌，通过私密渠道交给客户端。服务随播放器启动和退出，适合可信局域网或加密 VPN。
@@ -53,6 +79,8 @@ codex mcp add frameviewer --url http://127.0.0.1:45781/mcp --bearer-token-env-va
 | `remove_media`、`reload_media` | 用 `index` 移除单项，源文件保留。若在原路径重新出片，可用 `reload_media` 清除该素材旧帧并重读，沿用排布与批注。移除后可在返回结果中核对新的素材编号。 |
 | `list_annotations` | 列出有标注的工程帧、各帧笔数和文字条数。 |
 | `add_text_annotation`、`add_stroke_annotation` | 给指定工程帧添加文字或笔划。输入截图的 `image_width`、`image_height`；文字用左上角 `x`、`y`、`text` 原文和 `font_size` 字号，笔划用平铺的像素坐标数组 `points` 和线宽。两者均可指定颜色。 |
+| `send_review` | 将当前或指定标签的快照连同原片投递到交换服务器。 |
+| `get_review_kit` | 获取格式规范、JSON Schema 或单文件 Python 客户端。 |
 | `submit_review` | 分配接收 ID 和上传路径，用于发送含原始素材的审阅包。 |
 | `set_compare` | 选择单画面、并排、擦除或叠化。可指定从 0 开始的主素材和参考素材编号，以及 0 至 1 的混合比例。 |
 | `set_transforms` | 从 0.3.3 起可按素材编号设置位置、旋转角和等比缩放，一次可调整多个素材。 |

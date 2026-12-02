@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/review-kit">
+    <file alias="format">../../docs/review-package.md</file>
+    <file alias="schema">../../docs/review-package.schema.json</file>
+    <file alias="python">../../tools/frameviewer_review.py</file>
+  </qresource>
+</RCC>

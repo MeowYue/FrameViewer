@@ -37,7 +37,7 @@ iconutil -c icns "$stage/FrameViewer.iconset" -o "$contents/Resources/FrameViewe
 # The app uses Cocoa widgets and Darwin audio. Include these plugins explicitly
 # so an alternate Qt FFmpeg build cannot shadow the review decoder.
 plugin_args=()
-for plugin in platforms/libqcocoa.dylib styles/libqmacstyle.dylib multimedia/libdarwinmediaplugin.dylib; do
+for plugin in platforms/libqcocoa.dylib styles/libqmacstyle.dylib multimedia/libdarwinmediaplugin.dylib tls/libqsecuretransportbackend.dylib; do
     mkdir -p "$contents/PlugIns/$(dirname "$plugin")"
     cp "$qt/plugins/$plugin" "$contents/PlugIns/$plugin"
     plugin_args+=("-executable=$contents/PlugIns/$plugin")

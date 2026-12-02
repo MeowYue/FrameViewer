@@ -1,0 +1,149 @@
+"""Ship reviews between independent processes, including an offline receiver and an exchange restart."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+import uuid
+
+from mcp_protocol_test import Client, write_ramp
+
+ROOT = Path(__file__).resolve().parents[1]
+RESOURCES = {"format": "docs/review-package.md", "schema": "docs/review-package.schema.json",
+             "python": "tools/frameviewer_review.py"}
+
+
+def wait_for(check, description, seconds=35):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        result = check()
+        if result:
+            return result
+        time.sleep(.08)
+    raise AssertionError(description)
+
+
+@contextmanager
+def process(args, env, **options):
+    app = subprocess.Popen(args, env=env, **options)
+    try:
+        yield app
+    finally:
+        app.terminate()
+        try:
+            app.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait(timeout=5)
+        if app.stdout:
+            app.stdout.close()
+
+
+@contextmanager
+def exchange(folder, token, port=0):
+    env = dict(os.environ, FRAMEVIEWER_EXCHANGE_TOKEN=token)
+    cmd = [sys.executable, "-u", str(ROOT / "exchange/server.py"), "--bind", "127.0.0.1", "--port", str(port),
+           "--data-dir", str(folder)]
+    with process(cmd, env, stdout=subprocess.PIPE, text=True) as relay:
+        line = relay.stdout.readline()
+        assert line.startswith("FrameViewer Exchange serving "), line
+        yield Client(urlsplit(line.split()[-1]).port, token)
+
+
+@contextmanager
+def player(executable, root, relay=None):
+    root.mkdir(exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    ready = root / "ready.json"
+    ready.unlink(missing_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FRAMEVIEWER_")}
+    env.update(QT_QPA_PLATFORM="offscreen", FRAMEVIEWER_SOFTWARE_RENDER="1",
+               FRAMEVIEWER_PROFILE_DIR=str(root / "profile"), FRAMEVIEWER_INBOX_DIR=str(root / "inbox"),
+               FRAMEVIEWER_LOG_DIR=str(root / "logs"), FRAMEVIEWER_MCP_BIND="127.0.0.1", FRAMEVIEWER_MCP_PORT="0",
+               FRAMEVIEWER_MCP_TOKEN=token, FRAMEVIEWER_MCP_READY_FILE=str(ready))
+    if relay:
+        env.update(FRAMEVIEWER_EXCHANGE_URL=f"http://127.0.0.1:{relay.port}", FRAMEVIEWER_EXCHANGE_TOKEN=relay.token)
+    with process([executable], env) as app:
+        wait_for(ready.is_file, "Player did not open its MCP port")
+        server = json.loads(ready.read_bytes())
+        assert server["pid"] == app.pid
+        yield Client(server["port"], token)
+
+
+def verify_kit(client):
+    uris = {item["uri"] for item in client.rpc("resources/list")["result"]["resources"]}
+    for part, file in RESOURCES.items():
+        uri = "frameviewer://review/" + part
+        assert uri in uris
+        text = (ROOT / file).read_text(encoding="utf-8")
+        assert client.rpc("resources/read", {"uri": uri})["result"]["contents"][0]["text"] == text
+        assert client.call("get_review_kit", {"part": part})["content"][0]["text"] == text
+    assert client.call("get_review_kit", {"part": "missing"}).get("isError")
+    assert client.rpc("resources/read", {"uri": "frameviewer://review/missing"})["error"]["code"] == -32002
+
+
+def statuses(relay):
+    code, body = relay.request("GET", "/v1/status", None, {"Authorization": "Bearer " + relay.token})
+    assert code == 200
+    return {r["review_id"]: r["status"] for r in body["reviews"]}
+
+
+def run(executable, work):
+    token = secrets.token_urlsafe(32)
+    movie = work / "镜头.y4m"
+    write_ramp(movie, 24, 30)
+    with exchange(work / "relay", token) as relay, player(executable, work / "source") as sender:
+        verify_kit(sender)
+        verify_kit(relay)
+        port = relay.port
+        addr = f"127.0.0.1:{port}"
+        sender.text("add_media", paths=[str(movie)])
+        sender.text("rename_tab", name="镜头复核")
+        tab = sender.text("get_state")["tab_id"]
+        sender_args = {"server_ip": addr, "target_ip": "127.0.0.1", "tab_id": tab,
+                       "request_id": str(uuid.uuid4())}
+        assert sender.call("send_review", {**sender_args, "server_token": "incorrect"}).get("isError")
+        result = sender.text("send_review", **sender_args, server_token=token)
+        review_id = result["review_id"]
+        assert result["status"] == "queued" and result["request_id"] == sender_args["request_id"]
+        assert sender.text("send_review", **sender_args, server_token=token)["review_id"] == review_id
+        state = sender.text("get_state")
+        assert state["tab_id"] == tab and state["dirty"] and not state["project"]
+
+        # Exercise the client source obtained through MCP, in an empty directory outside the repository.
+        script = work / "downloaded_client.py"
+        script.write_text(relay.call("get_review_kit", {"part":"python"})["content"][0]["text"], encoding="utf-8")
+        package = work / "另一份.frameviewpkg"
+        subprocess.run([sys.executable, str(script), "pack", str(movie), "-o", str(package)],
+                       cwd=work, check=True, stdout=subprocess.DEVNULL, timeout=25)
+        subprocess.run([sys.executable, str(script), "send", str(package), "--server", addr, "--target", "192.0.2.33"],
+                       cwd=work, env=dict(os.environ, FRAMEVIEWER_EXCHANGE_TOKEN=token),
+                       check=True, stdout=subprocess.DEVNULL, timeout=25)
+        other, = set(statuses(relay)) - {review_id}
+    with exchange(work / "relay", token, port) as restarted:
+        assert statuses(restarted) == {review_id: "queued", other: "queued"}
+        with player(executable, work / "destination", restarted) as receiver:
+            wait_for(lambda: statuses(restarted).get(review_id) == "delivered", "Receiver did not confirm storage")
+            assert statuses(restarted)[other] == "queued"
+            idle = receiver.text("list_tabs")
+            assert len(idle["tabs"]) == 1 and idle["tabs"][0]["clip_count"] == 0
+            receipt_file, = (work / "destination/inbox").glob("*/receipt.json")
+            receipt = json.loads(receipt_file.read_bytes())
+            assert receipt["exchange_id"] == review_id and receipt["unread"]
+            project, = receipt_file.parent.glob("*.frameview")
+            opened = receiver.text("open_project", path=str(project))
+            assert opened["name"] == "镜头复核"
+            assert Path(opened["clips"][0]["path"]).read_bytes() == movie.read_bytes()
+            # Saved credentials may only be reused for the configured origin.
+            denied = receiver.call("send_review", {"server_ip":"127.0.0.1:1", "target_ip":"127.0.0.1"})
+            assert denied.get("isError") and "token" in denied["content"][0]["text"].lower()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="fv-exchange-") as path:
+        run(str(Path(sys.argv[1]).resolve()), Path(path).resolve())

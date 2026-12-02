@@ -25,6 +25,7 @@ private:
     QJsonObject captureViewport(ReviewWindow &window, int frame, int maxWidth, const QString &pencilMode) const;
 
     ProjectTabs &tabs;
+    int pendingDeliveries = 0;
     QHash<QString, QPointer<QObject>> positioning;
 };
 } // namespace fv

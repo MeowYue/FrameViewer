@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>FrameViewer · 审阅交换服务器</title>
+  <link rel="stylesheet" href="/status.css">
+  <script src="/status.js" defer></script>
+</head>
+<body>
+<main>
+  <header><div class="brand">FrameViewer</div><div class="heading"><h1>审阅交换服务器</h1>
+    <button type="button" class="quiet" id="logout" hidden>断开</button></div></header>
+  <form id="login" method="post">
+    <label for="token">服务器令牌</label>
+    <div class="controls"><input type="password" id="token" required maxlength="1024"
+      spellcheck="false" autocomplete="off"><button type="submit">查看状态</button></div>
+  </form>
+  <p id="message" role="status"></p>
+  <section id="dashboard" hidden>
+    <div class="metrics">
+      <div><span>等待收取</span><strong id="queued"></strong></div>
+      <div><span>上传中</span><strong id="uploading"></strong></div>
+      <div><span>已送达</span><strong id="delivered"></strong></div>
+      <div><span>队列额度</span><strong id="storage"></strong></div>
+    </div>
+    <div class="panels">
+      <section class="card"><div class="card-head"><h2>最近审阅</h2><span id="time"></span></div>
+        <div class="scroll"><table><thead><tr><th>审阅名称</th><th>目标 IP</th><th>大小</th><th>状态</th></tr></thead>
+        <tbody id="reviews"></tbody></table></div><p class="empty" id="no-reviews">暂无审阅</p></section>
+      <section class="card"><div class="card-head"><h2>接收端</h2></div><ul id="receivers"></ul>
+        <p class="empty" id="no-receivers">暂无接收端连接</p></section>
+    </div>
+  </section>
+</main>
+</body>
+</html>

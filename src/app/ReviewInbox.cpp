@@ -30,10 +30,15 @@ QString defaultDirectory() {
 QString projectFile(const QString &title) { return reviewFileName(title) + ".frameview"; }
 bool writeReceipt(const QString &directory, const ReviewInboxItem &item, QString &error) {
     QSaveFile file(QDir(directory).filePath("receipt.json"));
-    const auto content = QJsonDocument(QJsonObject{
+    QJsonObject receipt{
         {"version", 1}, {"title", item.title}, {"received_at", item.receivedAt.toString(Qt::ISODateWithMs)},
         {"bytes", item.total}, {"unread", item.unread}
-    }).toJson(QJsonDocument::Compact);
+    };
+    if (!item.exchangeId.isEmpty()) {
+        receipt.insert("exchange_origin", item.exchangeOrigin);
+        receipt.insert("exchange_id", item.exchangeId);
+    }
+    const auto content = QJsonDocument(receipt).toJson(QJsonDocument::Compact);
     if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit())
         return reject(error, file.errorString());
     return true;
@@ -72,6 +77,8 @@ ReviewInbox::ReviewInbox(QObject *parent, const QString &directory)
         row.receivedAt = QDateTime::fromString(object["received_at"].toString(), Qt::ISODateWithMs);
         row.total = row.received = object["bytes"].toInteger();
         row.id = id;
+        row.exchangeOrigin = object["exchange_origin"].toString();
+        row.exchangeId = object["exchange_id"].toString();
         row.ready = true;
         row.unread = object["unread"].toBool(true);
         row.projectPath = stored.filePath(projectFile(row.title));
@@ -103,7 +110,13 @@ bool ReviewInbox::markRead(const QString &id, QString &error) {
     emit changed();
     return true;
 }
-QString ReviewInbox::reserve(const QString &title, qint64 total, QString &error) {
+bool ReviewInbox::delivered(const QString &origin, const QString &remoteId) const {
+    return !remoteId.isEmpty() && std::any_of(m_delivered.cbegin(), m_delivered.cend(), [&](const auto &row) {
+        return row.exchangeId == remoteId && row.exchangeOrigin == origin;
+    });
+}
+QString ReviewInbox::reserve(const QString &title, qint64 total, QString &error,
+                             const QString &origin, const QString &remoteId) {
     if (title.trimmed().isEmpty() || title.size() > 256 || total <= 0 || total > maxReviewPackageBytes) {
         error = "Supply a review title of 1–256 characters and the exact positive file length (up to 1 TiB).";
         return {};
@@ -112,9 +125,18 @@ QString ReviewInbox::reserve(const QString &title, qint64 total, QString &error)
         error = "Too many pending uploads. Retry when another upload completes.";
         return {};
     }
+    if (!remoteId.isEmpty() && (delivered(origin, remoteId) ||
+        std::any_of(m_transfers.cbegin(), m_transfers.cend(), [&](const auto &transfer) {
+            return transfer->item.exchangeId == remoteId && transfer->item.exchangeOrigin == origin;
+        }))) {
+        error = "This review is already being received.";
+        return {};
+    }
     const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     auto upload = std::make_shared<Transfer>();
     upload->item.id = id;
+    upload->item.exchangeOrigin = origin;
+    upload->item.exchangeId = remoteId;
     upload->item.title = title.trimmed();
     upload->item.total = total;
     m_transfers.insert(id, upload);
@@ -160,14 +182,19 @@ bool ReviewInbox::append(const QString &id, QByteArrayView bytes, QString &error
     return true;
 }
 void ReviewInbox::finish(const QString &id, std::function<void(bool, QString)> done) {
+    finishChecked(id, [done = std::move(done)](ReceiveResult result, QString error) {
+        done(result == ReceiveResult::Delivered, std::move(error));
+    });
+}
+void ReviewInbox::finishChecked(const QString &id, std::function<void(ReceiveResult, QString)> done) {
     const auto upload = m_transfers.value(id);
     if (!upload || upload->item.verifying || !upload->file.isOpen()) {
-        done(false, "Upload is not active.");
+        done(ReceiveResult::Retry, "Upload is not active.");
         return;
     }
     if (upload->item.received != upload->item.total || !upload->file.flush()) {
         abort(id);
-        done(false, "Incomplete review upload or disk write failure.");
+        done(ReceiveResult::Retry, "Incomplete review upload or disk write failure.");
         return;
     }
     upload->file.close();
@@ -185,10 +212,13 @@ void ReviewInbox::finish(const QString &id, std::function<void(bool, QString)> d
         QString error;
         QByteArray digest;
         const QDir stage(folder);
-        bool ok = extractReviewPackage(stage.filePath("original.frameviewpkg"), stage.filePath(projectFile(row.title)), digest, error)
+        bool invalidPackage = false;
+        bool ok = extractReviewPackage(stage.filePath("original.frameviewpkg"), stage.filePath(projectFile(row.title)), digest, error, &invalidPackage)
                   && writeReceipt(folder, row, error);
         if (ok && !QDir().rename(folder, destination)) ok = reject(error, "Could not publish the received package.");
-        QMetaObject::invokeMethod(this, [this, row, ok, error, done] {
+        const auto result = ok ? ReceiveResult::Delivered : invalidPackage ? ReceiveResult::InvalidPackage : ReceiveResult::Retry;
+        QMetaObject::invokeMethod(this, [this, row, result, error, done] {
+            const bool ok = result == ReceiveResult::Delivered;
             if (ok) {
                 m_transfers.value(row.id)->stage->setAutoRemove(false);
                 m_delivered.insert(row.id, row);
@@ -198,7 +228,7 @@ void ReviewInbox::finish(const QString &id, std::function<void(bool, QString)> d
             m_transfers.remove(row.id);
             emit changed();
             if (ok) emit reviewReceived(row.id);
-            done(ok, error);
+            done(result, error);
         }, Qt::QueuedConnection);
     });
 }

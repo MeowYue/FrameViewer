@@ -1,0 +1,417 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FrameViewer review package v1 manifest",
+  "description": "UTF-8 JSON manifest inside a .frameviewpkg. See the companion specification for binary framing, cross-field constraints and compatibility.",
+  "type": "object",
+  "required": [
+    "scene",
+    "assets"
+  ],
+  "properties": {
+    "scene": {
+      "$ref": "#/$defs/scene"
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/asset"
+      },
+      "maxItems": 4096
+    }
+  },
+  "$defs": {
+    "portableName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[^\\u0000-\\u001F\\u007F<>:\"/\\\\|?*]+$",
+      "description": "One NFC path component; maximum 160 UTF-8 bytes. Trim whitespace; no trailing periods/spaces or NTFS device names (see specification)."
+    },
+    "asset": {
+      "type": "object",
+      "required": [
+        "name",
+        "bytes"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/portableName"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        }
+      }
+    },
+    "clip": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^media/(0|[1-9][0-9]*)/[^/]+$",
+          "description": "Must exactly match media/{zero-based-ordinal}/{assets[ordinal].name}."
+        },
+        "in": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 0
+        },
+        "out": {
+          "type": "integer",
+          "minimum": -1,
+          "maximum": 2147483647,
+          "default": -1
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000,
+          "default": 0
+        },
+        "phaseSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "Strictly less than 1 / scene.fps."
+        },
+        "crop": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "default": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "description": "Source pixels [left,top,right,bottom]."
+        },
+        "transform": {
+          "$ref": "#/$defs/transform"
+        }
+      }
+    },
+    "transform": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "minimum": -10000,
+          "maximum": 10000,
+          "default": 0
+        },
+        "y": {
+          "type": "number",
+          "minimum": -10000,
+          "maximum": 10000,
+          "default": 0
+        },
+        "rotation": {
+          "type": "number",
+          "default": 0
+        },
+        "scale": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 100,
+          "default": 1
+        }
+      }
+    },
+    "color": {
+      "type": "string",
+      "pattern": "^#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})$",
+      "description": "Portable sRGB #AARRGGBB or opaque #RRGGBB."
+    },
+    "stroke": {
+      "type": "object",
+      "required": [
+        "color",
+        "width",
+        "points"
+      ],
+      "properties": {
+        "color": {
+          "$ref": "#/$defs/color"
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "description": "Even-length flat coordinate array in reference pixels."
+        }
+      }
+    },
+    "text": {
+      "type": "object",
+      "required": [
+        "index",
+        "x",
+        "y",
+        "color",
+        "font_size",
+        "text"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "color": {
+          "$ref": "#/$defs/color"
+        },
+        "font_size": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Nonblank Unicode; at most 4096 UTF-16 code units."
+        }
+      }
+    },
+    "markFrame": {
+      "type": "object",
+      "required": [
+        "frame",
+        "strokes"
+      ],
+      "properties": {
+        "frame": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "strokes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stroke"
+          }
+        },
+        "texts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text"
+          }
+        }
+      }
+    },
+    "annotations": {
+      "type": "object",
+      "required": [
+        "color",
+        "width",
+        "before",
+        "after",
+        "ghosting",
+        "fade",
+        "frames"
+      ],
+      "properties": {
+        "color": {
+          "$ref": "#/$defs/color"
+        },
+        "width": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 256,
+          "default": 3
+        },
+        "font_size": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 24
+        },
+        "before": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 2
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 2
+        },
+        "ghosting": {
+          "type": "boolean",
+          "default": false
+        },
+        "fade": {
+          "type": "boolean",
+          "default": true
+        },
+        "referenceSize": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 1
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "frames": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/markFrame"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "frames": {
+                "minItems": 1
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "referenceSize"
+            ]
+          }
+        }
+      ]
+    },
+    "scene": {
+      "type": "object",
+      "required": [
+        "format",
+        "version",
+        "clips"
+      ],
+      "properties": {
+        "format": {
+          "const": "FrameViewer"
+        },
+        "version": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            3
+          ]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "clips": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/clip"
+          },
+          "maxItems": 4096
+        },
+        "fps": {
+          "type": "number",
+          "minimum": 0.001,
+          "maximum": 1000,
+          "default": 24
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647,
+          "default": 0
+        },
+        "timelineStart": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 0,
+          "default": 0
+        },
+        "primary": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 0
+        },
+        "reference": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 1
+        },
+        "mode": {
+          "type": "integer",
+          "enum": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "default": 1
+        },
+        "mix": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        },
+        "loop": {
+          "type": "boolean",
+          "default": true
+        },
+        "sound": {
+          "type": "boolean",
+          "default": true
+        },
+        "overlapOnly": {
+          "type": "boolean",
+          "default": false
+        },
+        "annotations": {
+          "$ref": "#/$defs/annotations"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "version": {
+                "enum": [
+                  2,
+                  3
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "annotations"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
