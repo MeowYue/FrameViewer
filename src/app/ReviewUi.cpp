@@ -244,8 +244,10 @@ void ReviewWindow::buildUi() {
     connect(m_canvas, &VideoCanvas::zoomChanged, zoom,
             [zoom](double v) { zoom->setCurrentIndex(zoom->findData(v)); });
     connect(m_canvas, &VideoCanvas::scrubStarted, this, [this] {
-        setPlayback(0);
         m_scrubStartFrame = m_scene.frame;
+        // Let a queued move replace the playback target before presenting again.
+        if (updatePlayback(0))
+            schedule();
     });
     connect(m_canvas, &VideoCanvas::scrubOffsetChanged, this, [this](int offset) {
         int next = int(qBound(qint64(m_first), qint64(m_scrubStartFrame) + offset, qint64(m_last)));

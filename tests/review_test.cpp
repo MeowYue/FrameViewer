@@ -253,6 +253,27 @@ void benchmarkPlayback(ReviewWindow &window, Monitor &monitor, int count, int ra
     std::puts("");
 }
 
+void checkPlaybackAfterTimerDelay(ReviewWindow &window, Monitor &monitor, int direction) {
+    constexpr int rate = 24;
+    constexpr int start = 20;
+    setProjectRate(window, rate);
+    monitor.seek(start + direction * 2);
+    monitor.seek(start);
+    window.setPlayback(direction);
+
+    // Resume the event loop late in the interval before the second frame is due.
+    QThread::msleep(70);
+    const int first = start + direction;
+    waitFor([&] { return window.presentedFrame() == first; }, "presenting the delayed playback frame");
+    QElapsedTimer hold;
+    hold.start();
+    waitFor([&] { return window.presentedFrame() != first; }, "presenting the frame after the delay");
+    const double elapsedMs = hold.nsecsElapsed() / 1.e6;
+    window.setPlayback(0);
+    require(window.presentedFrame() == start + direction * 2, "Playback skipped a frame after a timer delay");
+    require(elapsedMs >= 500. / rate, QString("Playback held a late frame for only %1 ms").arg(elapsedMs));
+}
+
 void selectMode(ReviewWindow &window, CompareMode mode, const QString &label) {
     const auto buttons = window.findChildren<QPushButton *>();
     const auto it = std::find_if(buttons.begin(), buttons.end(), [&](auto *b) {
@@ -355,6 +376,22 @@ void checkViewportScrub(ReviewWindow &window) {
     require(window.currentFrame() == 0, "Scrubbing escaped the start of the timeline");
     canvasMouse(*canvas, QEvent::MouseButtonRelease, start + QPointF(16, 0), Qt::LeftButton, Qt::NoButton);
     require(window.currentFrame() == 2, "Scrub failed to recover from the lower bound at the final cursor position");
+
+    window.seek(20);
+    window.setPlayback(1);
+    waitFor([&] { return window.presentedFrame() >= 22; }, "playing before the viewport drag");
+    const int anchor = window.currentFrame();
+    canvasMouse(*canvas, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    for (int offset : {1, 8, 17}) {
+        canvasMouse(*canvas, QEvent::MouseMove, start + QPointF(offset * 8, 0), Qt::NoButton, Qt::LeftButton);
+        require(window.currentFrame() == anchor + offset, "Fast dragging lost its playback handoff position");
+    }
+    canvasMouse(*canvas, QEvent::MouseButtonRelease, start + QPointF(160, 0), Qt::LeftButton, Qt::NoButton);
+    const int target = anchor + 20;
+    waitFor([&] { return window.presentedFrame() == target; }, "showing the final frame of the fast drag");
+    QTest::qWait(75);
+    require(window.currentFrame() == target && window.presentedFrame() == target,
+            "Playback moved the playhead after the viewport drag");
 }
 
 void checkViewportTransform(ReviewWindow &window) {
@@ -840,6 +877,8 @@ void review(ReviewWindow &window, const QString &root) {
     inPoint->setValue(0);
     verifyTiles(window, monitor, 17, {17, 42});
     verifyTiles(window, monitor, 42, {42, 105});
+    checkPlaybackAfterTimerDelay(window, monitor, 1);
+    checkPlaybackAfterTimerDelay(window, monitor, -1);
     benchmarkSeeks(window, monitor, 2);
     benchmarkPlayback(window, monitor, 2, 24, 1);
     benchmarkPlayback(window, monitor, 2, 60, 1);

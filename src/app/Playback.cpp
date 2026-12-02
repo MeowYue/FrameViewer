@@ -149,7 +149,8 @@ void ReviewWindow::schedule() {
 }
 void ReviewWindow::pump() {
     updateMetadata();
-    double now = double(m_clock.nsecsElapsed()) / 1.e6;
+    const double now = double(m_clock.nsecsElapsed()) / 1.e6;
+    const double frameInterval = 1000. / m_scene.fps;
     if (m_direction && !m_renderDirty && now >= m_next && !m_canvas->awaitingVideoPresentation()) {
         int next = m_scene.frame + m_direction;
         auto [first, last] = playbackRange();
@@ -166,14 +167,15 @@ void ReviewWindow::pump() {
             m_audioNeedsSeek = true;
         }
         setPosition(next);
-        m_next += 1000. / m_scene.fps;
-        if (m_next < now)
-            m_next = now + 1000. / m_scene.fps;
+        m_next += frameInterval;
     }
     if (m_renderDirty) {
         if (present()) {
-            if (m_direction && now >= m_next)
-                m_next = now + 1000. / m_scene.fps;
+            const double committedAt = double(m_clock.nsecsElapsed()) / 1.e6;
+            // A short catch-up interval can submit adjacent frames in the same refresh.
+            // Restart the cadence after a late commit so that frame gets time on screen.
+            if (m_direction && m_next - committedAt < frameInterval / 2)
+                m_next = committedAt + frameInterval;
         } else if (m_player && m_player->playbackState() == QMediaPlayer::PlayingState)
             m_player->pause();
     }
@@ -204,18 +206,21 @@ void ReviewWindow::setPosition(int frame) {
     m_frame->setValue(m_scene.frame);
 }
 void ReviewWindow::seek(int frame) {
-    if (m_direction)
-        setPlayback(0);
+    updatePlayback(0);
     setPosition(frame);
     pump();
 }
 void ReviewWindow::setPlayback(int direction) {
+    if (updatePlayback(direction))
+        pump();
+}
+bool ReviewWindow::updatePlayback(int direction) {
     direction = std::clamp(direction, -1, 1);
     if (direction && (m_sources.empty() ||
                       std::none_of(m_sources.begin(), m_sources.end(), [](auto &s) { return s.info.ready; })))
-        return;
+        return false;
     if (direction == m_direction)
-        return;
+        return false;
     m_direction = direction;
     m_hint = direction;
     if (direction) {
@@ -223,7 +228,7 @@ void ReviewWindow::setPlayback(int direction) {
         if (first > last) {
             m_direction = 0;
             m_status->setText("当前素材没有公共播放区间");
-            return;
+            return false;
         }
         if (direction > 0 && (m_scene.frame >= last || m_scene.frame < first))
             setPosition(first);
@@ -236,7 +241,7 @@ void ReviewWindow::setPlayback(int direction) {
     m_renderDirty = true;
     if (direction <= 0)
         stopAudio();
-    pump();
+    return true;
 }
 void ReviewWindow::stopAudio() {
     if (m_player)

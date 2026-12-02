@@ -146,6 +146,7 @@ class ReviewWindow final : public DisplayWindow {
     void pump();
     void schedule();
     void setPosition(int frame);
+    bool updatePlayback(int direction);
     void syncAudio(bool force);
     void stopAudio();
     bool updateMetadata();
