@@ -38,7 +38,9 @@ FrameViewer 0.6 支持按局域网或 VPN 的唯一 IP 投递。发送成功后�
 | 有播放器的发送端 | Agent 调用播放器 MCP 的 `send_review`，传 `server_ip`、`server_token`、`target_ip`，可选 `tab_id` 和标题。播放器直接把该标签的工程快照与原片打包上传。已在「关于」保存同一服务器的令牌时，可以省略 `server_token`。 |
 | 无播放器的发送端 | 用下方 Python 客户端从一份工程或若干视频快速打包，再调用 `send`。服务器令牌可在交互提示中输入，或使用环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN`。Python 3.9 及以上均可使用标准库运行。 |
 
-启动服务后，保留 `review-store` 目录作为队列和令牌的持久存储。示例地址应换成自己局域网或 VPN 的地址。
+Windows x64 部署包内置运行时。解压整个 `FrameViewer-exchange-windows-x64.zip`，打开根目录的 `Start-Exchange.cmd` 即可启动。交给其他 Codex 部署时，让它从同目录的 `DEPLOY-CODEX.md` 开始。根目录的 `Review-Client.cmd` 支持同样的 `pack` 和 `send` 命令。[Windows 部署手册](packaging/exchange-windows/DEPLOY-CODEX.md) · [Windows 服务端构建](https://github.com/MeowYue/FrameViewer/actions/workflows/exchange-windows.yml)
+
+从源码或跨平台包启动服务时，保留 `review-store` 目录作为队列和令牌的持久存储。示例地址应换成自己局域网或 VPN 的地址。
 
 ```sh
 python3 exchange/server.py --data-dir ./review-store

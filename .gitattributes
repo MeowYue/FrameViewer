@@ -2,3 +2,5 @@
 docs/review-package.md text eol=lf
 docs/review-package.schema.json text eol=lf
 tools/frameviewer_review.py text eol=lf
+
+packaging/exchange-windows/*.cmd text eol=crlf

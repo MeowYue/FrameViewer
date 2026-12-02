@@ -5,11 +5,7 @@ import tempfile
 import zipfile
 
 
-FILES = (
-    "exchange/README.md", "exchange/server.py", "exchange/storage.py", "exchange/protocol.py",
-    "exchange/status.html", "exchange/status.css", "exchange/status.js",
-    "docs/review-package.md", "docs/review-package.schema.json", "tools/frameviewer_review.py",
-)
+from exchange_bundle import FILES
 
 
 def build(output):
