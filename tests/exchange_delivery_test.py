@@ -1,6 +1,8 @@
 """Ship reviews between independent processes, including an offline receiver and an exchange restart."""
-from contextlib import contextmanager
+import base64
+from contextlib import ExitStack, contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -11,7 +13,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-from mcp_protocol_test import Client, write_ramp
+from mcp_protocol_test import Client, inspect_png, write_ramp
 
 ROOT = Path(__file__).resolve().parents[1]
 RESOURCES = {"format": "docs/review-package.md", "schema": "docs/review-package.schema.json",
@@ -93,6 +95,52 @@ def statuses(relay):
     return {r["review_id"]: r["status"] for r in body["reviews"]}
 
 
+def check_live_feedback(reviewer, project, tab, exchange_token):
+    authored = project.read_bytes()
+    frame = 6
+
+    def capture(client, tab_id):
+        reply = client.call("capture_viewport", {"frame": frame, "tab_id": tab_id,
+                                                "max_width": 192, "grease_pencil": "separate"})
+        assert not reply.get("isError"), reply
+        meta, image = reply["content"]
+        assert meta["type"] == "text" and image["mimeType"] == "image/png"
+        return json.loads(meta["text"]), base64.b64decode(image["data"], validate=True)
+
+    wait_for(lambda: reviewer.text("get_state", tab_id=tab)["clips"][0]["ready"], "Review media not ready")
+    _, original = capture(reviewer, tab)
+    w, h, _ = inspect_png(original)
+    common = dict(frame=frame, tab_id=tab, image_width=w, image_height=h)
+    points = [w // 4, h // 3, w // 2, h // 2]
+    note = "肩膀晚两帧 ↗\n保持弧线 🐈"
+    reviewer.text("add_stroke_annotation", **common, points=points, color="#ff00ff", width=4)
+    reviewer.text("add_text_annotation", **common, x=5, y=8, text=note)
+
+    wrong = Client(reviewer.port, exchange_token)
+    code, _ = wrong.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tabs"}})
+    assert code == 401
+    maker = Client(reviewer.port, reviewer.token)
+    tabs = maker.text("list_tabs")["tabs"]
+    received, = [item for item in tabs if item["name"] == "镜头复核"]
+    assert received["tab_id"] == tab and received["dirty"]
+    assert maker.text("list_annotations", tab_id=received["tab_id"])["frames"] == [
+        {"frame": frame, "stroke_count": 1, "text_count": 1}]
+    meta, clean = capture(maker, received["tab_id"])
+    pencil = meta["grease_pencil"]
+    assert meta["tab_id"] == tab and meta["frame"] == frame and clean == original
+    assert pencil["mode"] == "separate" and pencil["has_strokes"] and pencil["has_text"]
+    layer, = pencil["layers"]
+    assert layer["frame"] == frame and layer["texts"][0]["text"] == note
+    stroke, = layer["strokes"]
+    transform = pencil["reference_to_image"]
+    assert len(stroke["points"]) == len(points) and stroke["color"] == "#ffff00ff"
+    for index, (value, expected) in enumerate(zip(stroke["points"], points)):
+        axis = "xy"[index % 2]
+        actual = value * transform["scale_" + axis] + transform["offset_" + axis]
+        assert math.isclose(actual, expected, abs_tol=1e-6)
+    assert project.read_bytes() == authored
+
+
 def run(executable, work):
     token = secrets.token_urlsafe(32)
     movie = work / "镜头.y4m"
@@ -125,9 +173,10 @@ def run(executable, work):
                        cwd=work, env=dict(os.environ, FRAMEVIEWER_EXCHANGE_TOKEN=token),
                        check=True, stdout=subprocess.DEVNULL, timeout=25)
         other, = set(statuses(relay)) - {review_id}
-    with exchange(work / "relay", token, port) as restarted:
-        assert statuses(restarted) == {review_id: "queued", other: "queued"}
-        with player(executable, work / "destination", restarted) as receiver:
+    with ExitStack() as desktop:
+        with exchange(work / "relay", token, port) as restarted:
+            assert statuses(restarted) == {review_id: "queued", other: "queued"}
+            receiver = desktop.enter_context(player(executable, work / "destination", restarted))
             wait_for(lambda: statuses(restarted).get(review_id) == "delivered", "Receiver did not confirm storage")
             assert statuses(restarted)[other] == "queued"
             idle = receiver.text("list_tabs")
@@ -142,6 +191,8 @@ def run(executable, work):
             # Saved credentials may only be reused for the configured origin.
             denied = receiver.call("send_review", {"server_ip":"127.0.0.1:1", "target_ip":"127.0.0.1"})
             assert denied.get("isError") and "token" in denied["content"][0]["text"].lower()
+        # The exchange has exited; the reviewer and maker both talk directly to the open desktop.
+        check_live_feedback(receiver, project, opened["tab_id"], token)
 
 
 if __name__ == "__main__":

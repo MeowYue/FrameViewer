@@ -18,6 +18,8 @@ Windows 可将 `python3` 换为 `py -3`。首次启动时，服务器会在当�
 
 内建 HTTP 适合可信局域网或加密 VPN。需要 HTTPS 时，可同时指定 `--tls-cert` 和 `--tls-key` 使用 PEM 证书及私钥。客户端需要信任此证书，按 IP 连接时证书需要包含该 IP。文件接收身份来自直连 TCP 对端地址，每个接收端应具备在服务器看来唯一而稳定的 IP。接收端设置显示服务器看到的地址，也可在状态页「接收端」中核对。经 NAT 或反向代理共享同一来源地址的多台设备需要使用各自的 VPN 地址。
 
+制作端 Agent 查看批注时，直连正在运行的审阅端播放器。使用审阅机「关于 → MCP 连接」里的 LAN/VPN URL（默认端口 `45781`）和该页的播放器访问令牌。审阅者打开收到的工程后，Agent 调用 `list_tabs`、`list_annotations` 和 `capture_viewport` 即可读取当前工程的批注和画面。
+
 ## 发送
 
 Agent 连接交换机的 `/mcp` 并提供 `Authorization: Bearer` 请求头。通过 `get_review_kit` 获取完整包体说明（`format`）、清单及工程 JSON Schema（`schema`），或独立 Python 脚本（`python`）。同样的三个文件可通过 `resources/list` 与 `resources/read` 读取。

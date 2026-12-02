@@ -22,7 +22,10 @@ INSTRUCTIONS = (
     'manifest schema, and ready-to-run Python client. Send to the IP the receiver sees from /v1/whoami on '
     'this server. Call submit_review then PUT the original package bytes to upload_path on this same '
     'HTTP origin with the same Bearer credential. An offline receiver collects the package later. '
-    'A queued receipt confirms server storage; delivered confirms acceptance by the destination viewer.'
+    'A queued receipt confirms server storage; delivered confirms acceptance by the destination viewer. '
+    'For live review feedback, connect directly to the running reviewer\'s viewer using the LAN/VPN MCP URL '
+    'and viewer token from its About > MCP Connection (default port 45781). After the reviewer opens the '
+    'inbox item, use list_tabs, list_annotations and capture_viewport there to read current images and marks.'
 )
 TOOLS = [
     {'name': 'get_review_kit',

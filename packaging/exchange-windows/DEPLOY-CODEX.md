@@ -110,6 +110,8 @@ $requestId = [guid]::NewGuid().ToString()
 
 在同一包的一次投递中，重试使用相同 `$requestId` 和相同文件。直接连接交换服务器 MCP 时使用 `$base/mcp`，认证为 HTTP Bearer。工具 `get_review_kit` 的 `part` 可取 `format`、`schema`、`python`。工具 `submit_review` 接受目标 IP、标题和确切字节数，返回同源二进制上传路径。在解压根目录可查阅接口说明 `exchange/README.md`、完整包体规范 `docs/review-package.md` 和清单结构 `docs/review-package.schema.json`。
 
+**交接给制作端 Agent。** 投递和查看反馈各自有一套连接信息。审阅者在播放器里打开已收工程后，从「关于 → MCP 连接」选择制作机可达的 LAN/VPN 地址，并私下分享该页的播放器访问令牌。制作端直连这个地址（默认端口 `45781`），用 `list_tabs`、`list_annotations` 和 `capture_viewport` 读取刚完成的批注和对应画面。记录两端连通性时，分别验证交换服务器的投递端口与审阅播放器的直连端口。
+
 ## 5. 需要登录后常驻时，注册计划任务
 
 先在状态页确认无上传，回到前台服务器按 Ctrl+C，等待该监听端口释放。以下示例将服务注册为**当前部署用户登录时启动**，随后立即运行一次。使用原账户、相同数据目录和原有启动参数。任务直接调用内置运行时，工作目录固定为发布目录。使用单独令牌文件或 TLS 时，执行注册命令前在 `$arguments` 中补上原有文件参数。持续跨注销、登录前运行的服务器，使用现场已配置的服务账户和运行策略。[Windows 计划任务操作](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/new-scheduledtaskaction)
