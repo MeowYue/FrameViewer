@@ -56,6 +56,7 @@ jobs:
           key: vcpkg-release-x64-${{ hashFiles('vcpkg.json') }}-${{ steps.deps.outputs.image }}
           restore-keys: |
             vcpkg-release-x64-${{ hashFiles('vcpkg.json') }}-
+            vcpkg-release-x64-
 
       - name: Bootstrap vcpkg
         run: |
@@ -90,7 +91,7 @@ jobs:
         run: |
           $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot Fonts
           $plan = ctest --test-dir build-win -C Release --show-only=json-v1 | Out-String | ConvertFrom-Json
-          foreach ($name in 'review', 'tooltip', 'about', 'decoder_reference', 'mixed_timing', 'pencil', 'pencil_scene', 'mcp_protocol', 'display_scale', 'mixed_timing_native') {
+          foreach ($name in 'review', 'tooltip', 'about', 'decoder_reference', 'mixed_timing', 'pencil', 'pencil_scene', 'project_tabs', 'review_package', 'mcp_protocol', 'display_scale', 'mixed_timing_native') {
             if ($name -notin $plan.tests.name) { throw "Missing CTest test: $name" }
           }
           ctest --test-dir build-win -C Release --output-on-failure --timeout 300
@@ -114,9 +115,6 @@ jobs:
             -ArgumentList '--export-icon', 'icon.png' -Wait -PassThru
           if ($app.ExitCode -ne 0) { throw "Packaged app exited with $($app.ExitCode)" }
           if ((Get-Item "$smoke/icon.png").Length -le 8) { throw 'Packaged app did not export an icon' }
-          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"package-test","version":"1"},"capabilities":{}}}'
-          $reply = $init | & "$package\FrameViewerMcp.exe" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $reply.result.serverInfo.name -ne 'frameviewer') { throw 'Packaged MCP handshake failed' }
 
       - name: Exercise the packaged playback diagnostic with both renderers
         timeout-minutes: 4

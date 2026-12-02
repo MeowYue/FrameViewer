@@ -71,6 +71,7 @@ struct CanvasScene {
     std::optional<int> annotationFrame;
     std::optional<PencilGesture> drawing;
     bool drawPencil = true;
+    bool textMode = false;
 
     QTransform pencilTransform(QSizeF reference, QSize viewport) const {
         if (reference.isEmpty() || viewport.isEmpty()) return {};
@@ -604,6 +605,26 @@ void drawStroke(QPainter &p, const PencilStroke &stroke) {
         p.drawPolyline(stroke.points.constData(), int(stroke.points.size()));
 }
 
+void drawPencilText(QPainter &p, const PencilText &note) {
+    // A fixed-size logical font scaled by the painter preserves fractional sizes and
+    // places multiline text consistently at the same reference-pixel top-left.
+    p.save();
+    QFont font = QGuiApplication::font();
+    constexpr int layoutSize = 64;
+    font.setPixelSize(layoutSize);
+    p.setFont(font);
+    p.setPen(note.color);
+    p.translate(note.position);
+    p.scale(note.fontSize / layoutSize, note.fontSize / layoutSize);
+    const QFontMetricsF metrics(font, p.device());
+    qreal baseline = metrics.ascent();
+    for (const auto &line : QStringView(note.text).split(u'\n')) {
+        p.drawText(QPointF(0, baseline), line.toString());
+        baseline += metrics.lineSpacing();
+    }
+    p.restore();
+}
+
 template <typename Visit>
 void visitPencilLayers(const CanvasScene &scene, Visit visit) {
     if (!scene.annotationFrame) return;
@@ -634,9 +655,12 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
     p.save();
     const QSizeF reference = scene.drawing ? scene.drawing->referenceSize : scene.annotations.referenceSize;
     p.setWorldTransform(scene.pencilTransform(reference, viewport), true);
-    visitPencilLayers(scene, [&](int, double opacity, const QVector<PencilStroke> &strokes) {
+    visitPencilLayers(scene, [&](int, double opacity, const PencilMarks &marks) {
         p.setOpacity(opacity);
-        for (const auto &stroke : strokes) drawStroke(p, stroke);
+        for (const auto &mark : marks) {
+            if (const auto *stroke = std::get_if<PencilStroke>(&mark)) drawStroke(p, *stroke);
+            else drawPencilText(p, std::get<PencilText>(mark));
+        }
     });
     if (scene.drawing) {
         p.setOpacity(1.);
@@ -899,34 +923,60 @@ QImage VideoCanvas::captureFrame(bool drawPencil) {
     return image;
 }
 
+void VideoCanvas::setPencilTextMode(bool textMode) {
+    if (d->scene.textMode == textMode) return;
+    cancelGesture();
+    d->scene.textMode = textMode;
+    updateHoverCursor(mapFromGlobal(QCursor::pos()), Qt::NoModifier);
+}
+
+QSizeF VideoCanvas::pencilReferenceSize() const {
+    const auto &reference = d->scene.annotations.referenceSize;
+    return reference.isEmpty() ? QSizeF(size()) : reference;
+}
+
+QTransform VideoCanvas::referenceToImage(QSize imageSize) const {
+    const auto transform = d->scene.pencilTransform(pencilReferenceSize(), size());
+    const auto dpr = devicePixelRatioF();
+    const auto physical = (QSizeF(size()) * dpr).toSize();
+    if (physical.isEmpty() || imageSize.isEmpty()) return {};
+    const double sx = dpr * imageSize.width() / physical.width();
+    const double sy = dpr * imageSize.height() / physical.height();
+    return QTransform(transform.m11() * sx, 0, 0, transform.m22() * sy,
+                      transform.dx() * sx, transform.dy() * sy);
+}
+
 QJsonObject VideoCanvas::pencilMetadata(QSize imageSize, bool includeStrokes) const {
     const auto &scene = d->scene;
-    bool hasStrokes = false, hasGhosts = false;
+    bool hasStrokes = false, hasText = false, hasGhosts = false;
     QJsonArray layers;
-    visitPencilLayers(scene, [&](int frame, double opacity, const QVector<PencilStroke> &strokes) {
-        if (scene.annotationFrame == frame) hasStrokes = true;
-        else hasGhosts = true;
-        if (includeStrokes)
-            layers.append(QJsonObject{{"frame", frame}, {"opacity", opacity}, {"strokes", pencilStrokesJson(strokes)}});
+    visitPencilLayers(scene, [&](int frame, double opacity, const PencilMarks &marks) {
+        if (scene.annotationFrame == frame) {
+            const auto texts = pencilTextCount(marks);
+            hasText = texts > 0;
+            hasStrokes = marks.size() > texts;
+        } else {
+            hasGhosts = true;
+        }
+        if (includeStrokes) {
+            auto layer = pencilMarksJson(marks);
+            layer.insert("frame", frame);
+            layer.insert("opacity", opacity);
+            layers.append(layer);
+        }
     });
-    QJsonObject result{{"has_strokes", hasStrokes}, {"has_ghosts", hasGhosts}};
+    QJsonObject result{{"has_strokes", hasStrokes}, {"has_text", hasText},
+                       {"has_annotations", hasStrokes || hasText}, {"has_ghosts", hasGhosts}};
     if (!includeStrokes) return result;
-
     result.insert("layers", layers);
     const auto reference = scene.annotations.referenceSize;
     result.insert("reference_size", reference.isEmpty() ? QJsonValue::Null :
                   QJsonValue(QJsonArray{reference.width(), reference.height()}));
     QJsonValue mapping = QJsonValue::Null;
-    const qreal dpr = devicePixelRatioF();
-    const QSize grabSize = (QSizeF(size()) * dpr).toSize();
-    if (!reference.isEmpty() && !grabSize.isEmpty() && !imageSize.isEmpty()) {
-        const auto transform = scene.pencilTransform(reference, size());
-        // QWidget::grab rounds the physical dimensions; QImage::scaled then
-        // resamples them to the actual (integer) output dimensions on each axis.
-        const double sx = dpr * imageSize.width() / grabSize.width();
-        const double sy = dpr * imageSize.height() / grabSize.height();
-        mapping = QJsonObject{{"scale_x", transform.m11() * sx}, {"scale_y", transform.m22() * sy},
-                              {"offset_x", transform.dx() * sx}, {"offset_y", transform.dy() * sy}};
+    if (!reference.isEmpty() && !size().isEmpty() && !imageSize.isEmpty()) {
+        const auto t = referenceToImage(imageSize);
+        mapping = QJsonObject{{"scale_x", t.m11()}, {"scale_y", t.m22()},
+                              {"offset_x", t.dx()}, {"offset_y", t.dy()}};
     }
     result.insert("reference_to_image", mapping);
     return result;
@@ -1107,7 +1157,7 @@ void VideoCanvas::updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifie
     if (d->scene.sources.empty()) { unsetCursor(); return; }
     if (d->spaceDown) { setCursor(Qt::OpenHandCursor); return; }
     if (zoom() > 0 && modifiers.testFlag(Qt::AltModifier)) { setCursor(Qt::OpenHandCursor); return; }
-    if (tool() == ViewportTool::Pencil) { setCursor(Qt::CrossCursor); return; }
+    if (tool() == ViewportTool::Pencil) { setCursor(d->scene.textMode ? Qt::IBeamCursor : Qt::CrossCursor); return; }
     if (wipeGrip(d->scene, size()).contains(point)) { setCursor(Qt::SplitHCursor); return; }
     if (tool() == ViewportTool::Scrub) { setCursor(Qt::SizeHorCursor); return; }
     const Pick hit = pickSource(d->scene, size(), devicePixelRatioF(), point);
@@ -1142,8 +1192,13 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
         emit pencilPressed();
         if (!d->scene.annotationFrame) { event->accept(); return; }
         const auto &notes = d->scene.annotations;
-        const QSizeF reference = notes.referenceSize.isEmpty() ? QSizeF(size()) : notes.referenceSize;
+        const QSizeF reference = pencilReferenceSize();
         const QPointF first = d->scene.pencilTransform(reference, size()).inverted().map(point);
+        if (d->scene.textMode) {
+            event->accept();
+            emit textPlaced(*d->scene.annotationFrame, reference, first);
+            return;
+        }
         d->scene.drawing = PencilGesture{*d->scene.annotationFrame, reference,
                                          {notes.settings.color, notes.settings.width, {first}}};
         d->drag = Drag::Pencil;

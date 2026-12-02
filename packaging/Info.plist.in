@@ -18,7 +18,7 @@
             <key>CFBundleTypeName</key><string>FrameViewer 审阅工程</string>
             <key>CFBundleTypeRole</key><string>Editor</string>
             <key>LSHandlerRank</key><string>Owner</string>
-            <key>LSItemContentTypes</key><array><string>local.frameviewer.scene</string></array>
+            <key>LSItemContentTypes</key><array><string>local.frameviewer.scene</string><string>local.frameviewer.review-package</string></array>
         </dict>
         <dict>
             <key>CFBundleTypeName</key><string>视频</string>
@@ -33,6 +33,13 @@
         <key>UTTypeConformsTo</key><array><string>public.json</string></array>
         <key>UTTypeTagSpecification</key><dict>
             <key>public.filename-extension</key><array><string>frameview</string></array>
+        </dict>
+    </dict><dict>
+        <key>UTTypeIdentifier</key><string>local.frameviewer.review-package</string>
+        <key>UTTypeDescription</key><string>FrameViewer 便携审阅包</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        <key>UTTypeTagSpecification</key><dict>
+            <key>public.filename-extension</key><array><string>frameviewpkg</string></array>
         </dict>
     </dict></array>
 </dict></plist>

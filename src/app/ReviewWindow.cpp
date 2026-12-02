@@ -1,6 +1,11 @@
 #include "ReviewWindow.h"
+#include "ReviewPackage.h"
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QTextEdit>
 #include "Icons.h"
 #include "ProjectTabs.h"
+#include "ReviewPackage.h"
 #include "Timeline.h"
 
 #include <QAction>
@@ -14,6 +19,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QListWidget>
 #include <QLocale>
@@ -22,6 +28,9 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
+#include <QPointer>
+#include <QProgressDialog>
+#include <QThread>
 #include <QScopedValueRollback>
 #include <QSettings>
 #include <QSlider>
@@ -38,9 +47,19 @@ namespace {
 Q_LOGGING_CATEGORY(projectLog, "frameviewer.project")
 const QString videoFilter = "视频文件 (*.mov *.mp4 *.m4v *.mkv *.avi *.webm *.mpg *.mpeg *.m2ts *.mts *.ts "
                             "*.mxf *.wmv *.flv *.ogv *.vob);;所有文件 (*)";
-const QString sceneFilter = "FrameViewer 工程 (*.frameview)";
-bool isScenePath(const QString &path) {
-    return path.endsWith(".frameview", Qt::CaseInsensitive);
+const QString sceneFilter = "FrameViewer 工程和审阅包 (*.frameview *.frameviewpkg)";
+const QString projectFilter = "工程文件 (*.frameview)";
+const QString packageFilter = "审阅包，含原始视频 (*.frameviewpkg)";
+QSet<QString> exportingPackages;
+QString packageKey(const QString &path) {
+    const QFileInfo file(path);
+    const auto canonicalParent = file.absoluteDir().canonicalPath();
+    const auto key = canonicalParent.isEmpty() ? file.absoluteFilePath() : QDir(canonicalParent).filePath(file.fileName());
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    return key.normalized(QString::NormalizationForm_C).toCaseFolded();
+#else
+    return key;
+#endif
 }
 QString fpsText(double rate) { return QString::number(rate, 'g', 9); }
 int boundedFrame(double value) { return int(std::clamp(value, -1000000000., 1000000000.)); }
@@ -73,12 +92,19 @@ ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(p
             [this](int frame, const QSizeF &referenceSize, const PencilStroke &stroke) {
         if (m_annotationFrame != frame || stroke.points.isEmpty())
             return;
-        auto &annotations = m_scene.annotations;
-        annotations.referenceSize = referenceSize;
-        annotations.frames[frame].append(stroke);
-        m_canvas->setAnnotations(annotations);
-        updatePencilUndo();
-        markDirty();
+        appendAnnotation(frame, referenceSize, stroke);
+    });
+    connect(m_canvas, &VideoCanvas::textPlaced, this,
+            [this](int frame, const QSizeF &reference, const QPointF &position) {
+        bool accepted = false;
+        const auto text = QInputDialog::getMultiLineText(this, "文字标注", "输入标注文字", {}, &accepted);
+        if (!accepted || text.trimmed().isEmpty() || m_annotationFrame != frame) return;
+        if (text.size() > PencilSettings::maxTextLength) {
+            QMessageBox::warning(this, "文字标注", "每段标注最多可输入 4096 个字符。");
+            return;
+        }
+        const auto &brush = m_scene.annotations.settings;
+        appendAnnotation(frame, reference, PencilText{brush.color, brush.fontSize, position, text});
     });
     syncPencilControls();
     qApp->installEventFilter(this);
@@ -124,7 +150,8 @@ bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
         event->type() != QEvent::KeyRelease)
         return false;
     const auto *target = qobject_cast<QWidget *>(object);
-    if (!target || !isVisible() || target->window() != window())
+    if (!target || !isVisible() || target->window() != window() || qobject_cast<const QLineEdit *>(target) ||
+        qobject_cast<const QPlainTextEdit *>(target) || qobject_cast<const QTextEdit *>(target))
         return false;
     auto *key = static_cast<QKeyEvent *>(event);
     if (key->key() != Qt::Key_Space || (key->modifiers() != Qt::NoModifier && !m_canvas->panKeyDown()))
@@ -153,7 +180,7 @@ void ReviewWindow::handleFileDrag(QDropEvent *drop) {
     drop->setDropAction(action);
     drop->accept();
     if (drop->type() == QEvent::Drop) {
-        const bool showNew = paths.size() == 1 && !isScenePath(paths.front()) &&
+        const bool showNew = paths.size() == 1 && !isProjectFile(paths.front()) &&
                              m_scene.mode == int(CompareMode::Single);
         openPaths(paths);
         if (showNew)
@@ -181,7 +208,7 @@ void ReviewWindow::openPaths(const QStringList &paths) {
     }
     QStringList videos;
     for (const auto &path : paths) {
-        if (isScenePath(path)) {
+        if (isProjectFile(path)) {
             if (!allowReplace())
                 return;
             QString error;
@@ -219,8 +246,13 @@ void ReviewWindow::addMedia(const QStringList &paths) {
     invalidate();
 }
 bool ReviewWindow::openProject(const QString &path, QString &error) {
+    if (!m_packageDestination.isEmpty() || exportingPackages.contains(packageKey(path))) {
+        error = "审阅包正在保存，完成后可打开。";
+        return false;
+    }
     Scene scene;
-    if (!loadScene(path, scene, error)) {
+    const bool loaded = isReviewPackage(path) ? loadReviewPackage(path, scene, error) : loadScene(path, scene, error);
+    if (!loaded) {
         qCCritical(projectLog) << "Open failed:" << path << error;
         return false;
     }
@@ -237,6 +269,7 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_editReference = false;
     m_path = QFileInfo(path).absoluteFilePath();
     m_dirty = false;
+    m_suggestRenamedPath = false;
     m_followRate = false;
     QSettings().setValue("lastFolder", QFileInfo(path).absolutePath());
     const auto share = cacheAllowance() / qMax<qint64>(1, m_scene.clips.size());
@@ -254,29 +287,120 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     invalidate();
     return true;
 }
+bool ReviewWindow::canWriteProject(const QString &path, QString &error) const {
+    if (!m_packageDestination.isEmpty() || exportingPackages.contains(packageKey(path))) {
+        error = "正在保存审阅包，请稍后重试。";
+        return false;
+    }
+    if (m_tabs) {
+        const QFileInfo target(path);
+        for (const auto *other : m_tabs->projects()) {
+            if (other != this && !other->projectPath().isEmpty() && QFileInfo(other->projectPath()) == target) {
+                error = "此文件已在另一个标签打开。";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool ReviewWindow::writeProject(const QString &path, QString &error) {
-    if (!saveScene(path, m_scene, error)) {
+    if (!canWriteProject(path, error)) return false;
+    const bool saved = isReviewPackage(path) ? saveReviewPackage(path, m_scene, error) : saveScene(path, m_scene, error);
+    if (!saved) {
         qCCritical(projectLog) << "Save failed:" << path << error;
         return false;
     }
-    m_path = QFileInfo(path).absoluteFilePath();
-    m_dirty = false;
-    updateTitle();
-    m_status->setText("工程已保存");
+    didSaveProject(path, m_reviewRevision, m_scene.title);
     return true;
 }
-bool ReviewWindow::saveDialog(bool as) {
+
+void ReviewWindow::didSaveProject(const QString &path, quint64 revision, const QString &savedTitle) {
+    m_path = QFileInfo(path).absoluteFilePath();
+    m_dirty = m_reviewRevision != revision;
+    m_suggestRenamedPath = m_dirty && m_scene.title != savedTitle && !m_scene.title.isEmpty() &&
+                           QFileInfo(path).completeBaseName() != reviewFileName(m_scene.title);
+    updateTitle();
+    m_status->setText(m_dirty ? "先前版本已保存，当前修改待保存" : "工程已保存");
+}
+
+void ReviewWindow::writePackageAsync(const QString &path, std::function<void(bool, QString)> done) {
+    const auto key = packageKey(path);
+    QString unavailable;
+    if (!canWriteProject(path, unavailable)) {
+        done(false, unavailable);
+        return;
+    }
+    m_packageDestination = key;
+    exportingPackages.insert(key);
+    m_status->setText("正在保存审阅包…");
+    // Capture a scene snapshot. Animators can keep editing while the media is
+    // compressed, and those subsequent edits must remain dirty.
+    const quint64 revision = m_reviewRevision;
+    auto error = std::make_shared<QString>();
+    auto *worker = QThread::create([path, scene = m_scene, error] {
+        if (!saveReviewPackage(path, scene, *error) && error->isEmpty()) *error = "审阅包保存失败。";
+    });
+    worker->setParent(qApp);
+    connect(worker, &QThread::finished, qApp,
+            [worker, window = QPointer(this), path, key, revision, savedTitle = m_scene.title, error, done = std::move(done)] {
+        exportingPackages.remove(key);
+        if (window) {
+            window->m_packageDestination.clear();
+            if (error->isEmpty()) window->didSaveProject(path, revision, savedTitle);
+            else {
+                window->m_status->setText("审阅包保存失败");
+                qCCritical(projectLog) << "Package save failed:" << path << *error;
+            }
+        }
+        worker->deleteLater();
+        done(error->isEmpty(), *error);
+    }, Qt::QueuedConnection);
+    worker->start();
+}
+
+bool ReviewWindow::saveDialog(bool as, bool package, bool waitForCommit) {
     auto path = m_path;
-    if (as || path.isEmpty()) {
-        path = QFileDialog::getSaveFileName(
-            this, "保存工程",
-            path.isEmpty() ? QDir(QSettings().value("lastFolder").toString()).filePath("未命名.frameview")
-                           : path,
-            sceneFilter);
-        if (path.isEmpty())
-            return false;
-        if (!path.endsWith(".frameview", Qt::CaseInsensitive))
-            path += ".frameview";
+    if (as || path.isEmpty() || m_suggestRenamedPath) {
+        auto proposed = suggestedProjectPath();
+        if (package && !isReviewPackage(proposed))
+            proposed = QFileInfo(proposed).absoluteDir().filePath(QFileInfo(proposed).completeBaseName() + ".frameviewpkg");
+        QString selected = isReviewPackage(proposed) ? packageFilter : projectFilter;
+        path = QFileDialog::getSaveFileName(this, package ? "保存审阅包" : "保存工程", proposed,
+                                            package ? packageFilter : projectFilter + ";;" + packageFilter, &selected);
+        if (path.isEmpty()) return false;
+        if (selected == packageFilter && path.endsWith(".frameview", Qt::CaseInsensitive))
+            path.chop(10);
+        if (!isProjectFile(path)) path += selected == packageFilter ? ".frameviewpkg" : ".frameview";
+    }
+    if (isReviewPackage(path)) {
+        if (!waitForCommit) {
+            writePackageAsync(path, [window = QPointer(this)](bool ok, const QString &error) {
+                if (!ok && window) QMessageBox::warning(window, "审阅包保存失败", error);
+            });
+            return true;
+        }
+        // The close confirmation must wait for an actual commit before discarding
+        // the window. Paint and receive network uploads while the worker finishes.
+        QProgressDialog progress("正在保存审阅包…", QString(), 0, 0, this);
+        progress.setCancelButton(nullptr);
+        progress.setWindowModality(Qt::ApplicationModal);
+        progress.setMinimumDuration(0);
+        QEventLoop wait;
+        bool completed = false, saved = false;
+        QString failure;
+        writePackageAsync(path, [&](bool ok, const QString &why) {
+            saved = ok;
+            failure = why;
+            completed = true;
+            wait.quit();
+        });
+        if (!completed) {
+            progress.show();
+            wait.exec();
+        }
+        if (!saved) QMessageBox::warning(this, "审阅包保存失败", failure);
+        return saved && !m_dirty;
     }
     QString error;
     if (writeProject(path, error))
@@ -291,14 +415,14 @@ bool ReviewWindow::allowReplace() {
     auto answer = QMessageBox::question(this, "保存工程", "要保存当前工程的修改吗？",
                                         QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
                                         QMessageBox::Save);
-    return answer == QMessageBox::Discard || (answer == QMessageBox::Save && saveDialog());
+    return answer == QMessageBox::Discard || (answer == QMessageBox::Save && saveDialog(false, false, true));
 }
 void ReviewWindow::newProject() {
     if (m_tabs) {
         m_tabs->newTab();
         return;
     }
-    if (!allowReplace())
+    if (!m_packageDestination.isEmpty() || !allowReplace())
         return;
     setPlayback(0);
     stopAudio();
@@ -313,6 +437,7 @@ void ReviewWindow::newProject() {
     m_editReference = false;
     m_path.clear();
     m_dirty = false;
+    m_suggestRenamedPath = false;
     m_followRate = true;
     rebuildList();
     updateRange();
@@ -335,7 +460,22 @@ void ReviewWindow::markDirty() {
         updateTitle();
     }
 }
+void ReviewWindow::renameProject(const QString &name) {
+    const QString title = name.trimmed().left(160);
+    if (title.isEmpty() || title == projectName()) return;
+    m_scene.title = title;
+    m_suggestRenamedPath = !m_path.isEmpty() && QFileInfo(m_path).completeBaseName() != reviewFileName(title);
+    markDirty();
+    updateTitle();
+}
+QString ReviewWindow::suggestedProjectPath() const {
+    const QDir directory = m_path.isEmpty() ? QDir(QSettings().value("lastFolder", QDir::homePath()).toString())
+                                             : QFileInfo(m_path).absoluteDir();
+    const QString suffix = isReviewPackage(m_path) ? ".frameviewpkg" : ".frameview";
+    return directory.filePath(reviewFileName(projectName()) + suffix);
+}
 QString ReviewWindow::projectName() const {
+    if (!m_scene.title.isEmpty()) return m_scene.title;
     if (!m_path.isEmpty())
         return QFileInfo(m_path).completeBaseName();
     if (!m_scene.clips.isEmpty())

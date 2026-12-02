@@ -6,7 +6,7 @@ from pathlib import Path
 contents = Path(sys.argv[1]).resolve() / "Contents"
 frameworks = contents / "Frameworks"
 executable = contents / "MacOS"
-binaries = [executable / "FrameViewer", executable / "FrameViewerMcp", *(contents / "PlugIns").rglob("*.dylib")]
+binaries = [executable / "FrameViewer", *(contents / "PlugIns").rglob("*.dylib")]
 binaries.extend(path for path in frameworks.glob("*.dylib") if not path.is_symlink())
 binaries.extend(path / path.stem for path in frameworks.glob("*.framework"))
 for binary in binaries:

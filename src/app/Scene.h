@@ -20,6 +20,7 @@ struct ClipSettings {
 };
 
 struct Scene {
+    QString title;
     QVector<ClipSettings> clips;
     Annotations annotations;
     double fps = 24.0;

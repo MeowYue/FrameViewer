@@ -2,6 +2,9 @@
 #include "Icons.h"
 #include "MediaReport.h"
 #include "ReviewWindow.h"
+#include "mcp/McpServer.h"
+#include <QComboBox>
+#include <QLineEdit>
 
 #include <QApplication>
 #include <QClipboard>
@@ -146,6 +149,51 @@ void ReviewWindow::showAbout() {
         }
         form->setRowVisible(driver, gl);
     };
+    auto *network = new QWidget;
+    auto *connectionForm = new QFormLayout(network);
+    connectionForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    if (auto *server = McpServer::instance(); server && server->errorString().isEmpty()) {
+        auto *addresses = new QComboBox;
+        addresses->setObjectName("mcpAddresses");
+        addresses->addItems(server->urls());
+        auto *copyAddress = new QPushButton("复制地址");
+        auto *addressRow = new QHBoxLayout;
+        addressRow->addWidget(addresses, 1);
+        addressRow->addWidget(copyAddress);
+        connectionForm->addRow("MCP 地址", addressRow);
+        connect(copyAddress, &QPushButton::clicked, dialog, [addresses] {
+            QApplication::clipboard()->setText(addresses->currentText());
+        });
+        auto *credential = new QLineEdit(server->token());
+        credential->setObjectName("mcpToken");
+        credential->setReadOnly(true);
+        credential->setEchoMode(QLineEdit::Password);
+        auto *reveal = new QPushButton("显示");
+        reveal->setCheckable(true);
+        connect(reveal, &QPushButton::toggled, dialog, [credential, reveal](bool show) {
+            credential->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+            reveal->setText(show ? "隐藏" : "显示");
+        });
+        auto *copyToken = new QPushButton("复制令牌");
+        connect(copyToken, &QPushButton::clicked, dialog, [credential] {
+            QApplication::clipboard()->setText(credential->text());
+        });
+        auto *tokenRow = new QHBoxLayout;
+        tokenRow->addWidget(credential, 1);
+        tokenRow->addWidget(reveal);
+        tokenRow->addWidget(copyToken);
+        connectionForm->addRow("访问令牌", tokenRow);
+        auto *hint = new QLabel("本机使用回环地址，其他机器使用可达的局域网地址。通过可信局域网或加密 VPN 连接。");
+        hint->setWordWrap(true);
+        connectionForm->addRow(hint);
+    } else {
+        auto *reason = new QLabel(McpServer::instance() ? McpServer::instance()->errorString() : QStringLiteral("服务未启动"));
+        reason->setTextFormat(Qt::PlainText);
+        reason->setWordWrap(true);
+        connectionForm->addRow("连接状态", reason);
+    }
+    tabs->addTab(network, "MCP 连接");
+
     auto *report = new ReportView;
     report->setObjectName("aboutReport");
     report->setAccessibleName("完整诊断报告");

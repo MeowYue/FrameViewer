@@ -19,6 +19,7 @@ $desktop = [Environment]::GetFolderPath('DesktopDirectory')
 if (!$desktop -or !(Test-Path -LiteralPath $desktop -PathType Container)) { $desktop = [IO.Path]::GetTempPath() }
 $suffix = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
 $session = Join-Path ([IO.Path]::GetTempPath()) "FrameViewer-Playback-$suffix"
+$runtime = Join-Path ([IO.Path]::GetTempPath()) "FrameViewer-DiagnosticRuntime-$suffix"
 $archive = Join-Path $desktop "FrameViewer-Playback-$suffix.zip"
 $null = New-Item -Path $session -ItemType Directory
 Write-Host '将依次打开两个窗口。请用相同的显示器、窗口大小和远程连接方式测试这两轮。'
@@ -63,7 +64,16 @@ try {
         $null = New-Item -Path $dir -ItemType Directory
         $env:FRAMEVIEWER_FRAME_TRACE = Join-Path $dir 'frames.csv'
         $env:FRAMEVIEWER_LOG_DIR = $dir
-        $env:FRAMEVIEWER_MCP_ENDPOINT = "FrameViewer-Playback-$suffix-$pass"
+        $sessionId = (Get-Process -Id $PID).SessionId
+        $existing = Get-Process -Name 'FrameViewer' -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $sessionId }
+        if ($existing) {
+            throw '请先在当前 Windows 会话中保存工程并关闭 FrameViewer，再重新运行播放诊断。'
+        }
+        $env:FRAMEVIEWER_INBOX_DIR = Join-Path $runtime $pass
+        $env:FRAMEVIEWER_MCP_BIND = '127.0.0.1'
+        $env:FRAMEVIEWER_MCP_PORT = '0'
+        $env:FRAMEVIEWER_MCP_READY_FILE = Join-Path $dir 'mcp-ready.json'
         if ($pass -eq 'software') {
             $env:FRAMEVIEWER_SOFTWARE_RENDER = '1'
             Write-Host "`n第二轮   软件画布"
@@ -82,6 +92,7 @@ try {
             $notes.launch_error = $_.Exception.Message
             Write-Warning $notes.launch_error
         }
+        Remove-Item -LiteralPath $env:FRAMEVIEWER_MCP_READY_FILE -ErrorAction SilentlyContinue
         $notes.finished = (Get-Date).ToString('o')
         $trace = Get-Item -LiteralPath $env:FRAMEVIEWER_FRAME_TRACE -ErrorAction SilentlyContinue
         $notes.trace_bytes = if ($trace) { $trace.Length } else { 0 }
@@ -92,6 +103,8 @@ try {
 } catch {
     $_.Exception.Message | Out-File -LiteralPath (Join-Path $session 'error.txt') -Encoding utf8
     Write-Warning $_.Exception.Message
+} finally {
+    if (Test-Path -LiteralPath $runtime) { Remove-Item -LiteralPath $runtime -Recurse -Force }
 }
 
 try {

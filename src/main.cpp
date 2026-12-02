@@ -3,25 +3,33 @@
 #include "app/ProjectTabs.h"
 #include "view/VideoCanvas.h"
 #include "app/ReviewControl.h"
+#include "app/SingleInstance.h"
+#include "mcp/McpServer.h"
 #include "app/Theme.h"
 #include <QApplication>
 #include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QTimer>
+#include <utility>
 
 class FrameViewerApp final : public QApplication {
   public:
     using QApplication::QApplication;
     fv::ProjectTabs *window = nullptr;
     QStringList pending;
+    bool openScheduled = false;
     bool event(QEvent *e) override {
         if (e->type() == QEvent::FileOpen) {
             auto file = static_cast<QFileOpenEvent *>(e)->file();
             if (!file.isEmpty()) {
-                if (window)
-                    window->openPaths({file});
-                else
-                    pending.append(file);
+                if (!pending.contains(file)) pending.append(file);
+                if (window && !openScheduled) {
+                    openScheduled = true;
+                    QTimer::singleShot(0, this, [this] {
+                        openScheduled = false;
+                        window->openPaths(std::exchange(pending, {}), true);
+                    });
+                }
                 return true;
             }
         }
@@ -46,18 +54,35 @@ int main(int argc, char **argv) {
         qCritical() << "Icon export failed:" << args.last();
         return 1;
     }
+    QStringList files = std::exchange(app.pending, {});
+    for (const auto &arg : args) {
+        if (arg.startsWith("-")) continue;
+        const QFileInfo file(arg);
+        if (file.isFile()) {
+            const auto path = file.absoluteFilePath();
+            if (!files.contains(path)) files.append(path);
+        } else qWarning() << "File supplied at startup does not exist:" << arg;
+    }
+    fv::SingleInstance instance;
+    QString error;
+    const auto role = instance.start(files, error);
+    if (role == fv::SingleInstance::Forwarded) return 0;
+    if (role == fv::SingleInstance::Failed) { qCritical() << error; return 1; }
+
     fv::ProjectTabs window;
     fv::ReviewControl control(window);
+    fv::McpServer mcp(control, window.inbox());
     app.window = &window;
     app.setWindowIcon(fv::brandIcon());
-    QStringList files = app.pending;
-    for (const auto &arg : args) {
-        if (arg.startsWith("-") || files.contains(arg)) continue;
-        if (QFileInfo::exists(arg)) files.append(arg);
-        else qWarning() << "File supplied at startup does not exist:" << arg;
-    }
+    QObject::connect(&instance, &fv::SingleInstance::openRequested, &window, [&window](const QStringList &paths) {
+        if (window.isMinimized()) window.setWindowState(window.windowState() & ~Qt::WindowMinimized);
+        window.show();
+        window.raise();
+        window.activateWindow();
+        if (!paths.isEmpty()) window.openPaths(paths, true);
+    });
     window.show();
     if (!files.isEmpty())
-        QTimer::singleShot(0, &window, [&window, files] { window.openPaths(files); });
+        QTimer::singleShot(0, &window, [&window, files] { window.openPaths(files, true); });
     return app.exec();
 }

@@ -26,6 +26,10 @@ QIcon icon(Glyph kind, QColor color, int size) {
             p.drawPolyline(pointsList);
     };
     switch (kind) {
+    case Glyph::Inbox:
+        poly({{3, 14}, {6, 5}, {18, 5}, {21, 14}, {21, 20}, {3, 20}, {3, 14}}, false);
+        poly({{3, 14}, {9, 14}, {10, 16}, {14, 16}, {15, 14}, {21, 14}}, false);
+        break;
     case Glyph::Sidebar:
         box(3, 5, 18, 14);
         line(15, 5, 15, 19);

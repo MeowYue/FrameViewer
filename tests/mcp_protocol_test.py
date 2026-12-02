@@ -1,31 +1,53 @@
 """Exercise the packaged protocol with a real player, real video and pixel-checked annotations."""
+from mcp_annotations import check_annotation_tools
+from single_instance import check_single_instance
+
 import base64
+import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-import uuid
 import zlib
 
 
 class Client:
-    def __init__(self, bridge, env):
-        self.process = subprocess.Popen([bridge], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    def __init__(self, port, token):
+        self.port = port
+        self.token = token
         self.number = 0
 
-    def send(self, message):
-        self.process.stdin.write(json.dumps(message).encode() + b"\n")
-        self.process.stdin.flush()
+    def request(self, method, path, body, headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=45)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            data = response.read()
+            return response.status, json.loads(data) if data else None
+        finally:
+            conn.close()
+
+    def send(self, message, headers=None):
+        fields = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json",
+                  "Accept": "application/json, text/event-stream"}
+        params = message.get("params", {})
+        version = params.get("_meta", {}).get("io.modelcontextprotocol/protocolVersion")
+        if version:
+            fields.update({"MCP-Protocol-Version": version, "Mcp-Method": message["method"]})
+            if message["method"] == "tools/call":
+                fields["Mcp-Name"] = params["name"]
+        fields.update(headers or {})
+        return self.request("POST", "/mcp", json.dumps(message).encode(), fields)
 
     def rpc(self, method, params=None):
         self.number += 1
-        self.send({"jsonrpc": "2.0", "id": self.number, "method": method, "params": params or {}})
-        reply = json.loads(self.process.stdout.readline())
-        assert reply["jsonrpc"] == "2.0" and reply["id"] == self.number, reply
+        status, reply = self.send({"jsonrpc": "2.0", "id": self.number, "method": method, "params": params or {}})
+        assert status == 200 and reply["jsonrpc"] == "2.0" and reply["id"] == self.number, (status, reply)
         return reply
 
     def call(self, tool, arguments=None):
@@ -35,16 +57,6 @@ class Client:
         result = self.call(tool, arguments)
         assert not result.get("isError"), result
         return json.loads(result["content"][0]["text"])
-
-    def close(self):
-        self.process.stdin.close()
-        try:
-            assert self.process.wait(timeout=5) == 0
-        finally:
-            if self.process.poll() is None:
-                self.process.kill()
-                self.process.wait()
-            self.process.stdout.close()
 
 
 def inspect_png(data):
@@ -170,7 +182,7 @@ def check_pencil_modes(client, marks):
             assert png != clean_png
     empty, _, _ = capture(client, 0)
     assert empty["has_strokes"] is False and empty["has_ghosts"] is False and empty["layers"] == []
-    # A single detailed stroke crosses the bridge's 64 KiB socket read buffer.
+    # A detailed stroke produces a single result over 64 KiB.
     # Compare every coordinate after the text and PNG have both arrived.
     detailed = marks[-1]
     pencil, _, _ = capture(client, detailed["frame"], "separate", max_width=128)
@@ -276,10 +288,18 @@ def check_tab_workflow(client, folder, original, project, legacy, marks):
     client.text("seek_frame", frame=12, tab_id=background)
     client.text("save_project", tab_id=background)
     assert json.loads(saved.read_text(encoding="utf-8"))["frame"] == 12
+    new_title = "审阅稿 三"
+    assert client.text("rename_tab", tab_id=background, name=new_title)["name"] == new_title
+    assert client.text("get_state")["tab_id"] == visible
+    renamed = client.text("save_project", tab_id=background)
+    assert saved.is_file() and Path(renamed["project"]).name == new_title + ".frameview"
+    saved = folder / (new_title + ".frameview")
+    assert json.loads(saved.read_text(encoding="utf-8"))["title"] == new_title
     assert client.text("close_tab", tab_id=background)["active_tab_id"] == visible
     assert client.call("get_state", {"tab_id": background}).get("isError")
     reopened = client.text("open_project", path=str(saved))
     assert reopened["active"] and reopened["tab_id"] != background and len(reopened["clips"]) == 1
+    assert reopened["name"] == new_title
     assert client.text("list_annotations")["frames"] == listed["frames"]
     assert client.text("switch_tab", tab_id=visible)["dirty"]
 
@@ -300,28 +320,70 @@ def check_tab_workflow(client, folder, original, project, legacy, marks):
     assert client.text("get_state")["tab_id"] == visible
 
 
-def run(bridge, player, media, work, native=False):
-    endpoint = "FrameViewer-test-" + uuid.uuid4().hex if os.name == "nt" else str(work / "review.sock")
-    env = {**os.environ, "FRAMEVIEWER_MCP_ENDPOINT": endpoint}
+def check_review_delivery(client, work, media):
+    tabs_before = client.text("list_tabs")["active_tab_id"]
+    draft = client.text("new_tab", activate=False)["tab_id"]
+    client.text("add_media", tab_id=draft, paths=[str(media)])
+    package = work / "发往远端.frameviewpkg"
+    client.text("save_project", tab_id=draft, path=str(package))
+    size = package.stat().st_size
+    assert size > 1 << 20  # Exercise multiple socket reads and multiple archive blocks.
+    reservation = client.text("submit_review", title="远端审阅", size_bytes=size)
+    path = reservation["upload_path"]
+    assert reservation["method"] == "PUT" and path.startswith("/reviews/upload/")
+    headers = {"Content-Type": "application/octet-stream", "Content-Length": str(size)}
+    assert client.request("PUT", path, b"", headers)[0] == 401
+    headers["Authorization"] = "Bearer " + client.token
+    with package.open("rb") as contents:
+        status, reply = client.request("PUT", path, contents, headers)
+    assert status == 201 and reply["review_id"] == reservation["review_id"], (status, reply)
+    assert client.text("list_tabs")["active_tab_id"] == tabs_before
+    dest = work / "inbox" / reply["review_id"]
+    receipt = json.loads((dest / "receipt.json").read_bytes())
+    assert receipt["unread"] and receipt["title"] == "远端审阅" and receipt["bytes"] == size
+    delivered = client.text("open_project", path=str(next(dest.glob("*.frameview"))))
+    restored = Path(delivered["clips"][0]["path"])
+    assert restored != media and restored.read_bytes() == media.read_bytes()
+
+
+def run(player, media, work, native=False):
+    ready = work / "http-ready.json"
+    token = secrets.token_urlsafe(32)
+    env = {**os.environ, "FRAMEVIEWER_MCP_BIND": "127.0.0.1", "FRAMEVIEWER_MCP_PORT": "0",
+           "FRAMEVIEWER_MCP_TOKEN": token, "FRAMEVIEWER_MCP_READY_FILE": str(ready),
+           "FRAMEVIEWER_PROFILE_DIR": str(work / "profile"), "FRAMEVIEWER_INBOX_DIR": str(work / "inbox"),
+           "FRAMEVIEWER_LOG_DIR": str(work / "logs")}
     if not native:
         env.update(QT_QPA_PLATFORM="offscreen", FRAMEVIEWER_SOFTWARE_RENDER="1")
-    client = Client(bridge, env)
-    app = None
+    app = subprocess.Popen([player], env=env)
     try:
+        deadline = time.monotonic() + 25
+        while not ready.exists():
+            assert app.poll() is None and time.monotonic() < deadline, "Player did not start its HTTP endpoint."
+            time.sleep(0.05)
+        host = json.loads(ready.read_bytes())
+        assert host["pid"] == app.pid
+        client = Client(host["port"], token)
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert client.request("POST", "/mcp", json.dumps(ping), {"Content-Type": "application/json"})[0] == 401
+        assert client.send(ping, {"Authorization": "Bearer wrong"})[0] == 401
+        assert client.send(ping, {"Origin": "https://unrelated.example"})[0] == 403
+        assert client.send(ping, {"Origin": f"http://localhost:{client.port}"})[0] == 200
         modern = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                             "io.modelcontextprotocol/clientInfo": {"name": "modern-test", "version": "1"},
                             "io.modelcontextprotocol/clientCapabilities": {}}}
         discovered = client.rpc("server/discover", modern)["result"]
         assert discovered["resultType"] == "complete" and "2026-07-28" in discovered["supportedVersions"]
-        info = {"name": "stdio-test", "version": "1"}
+        info = {"name": "http-test", "version": "1"}
         init = client.rpc("initialize", {"protocolVersion": "2025-11-25", "clientInfo": info, "capabilities": {}})
         assert init["result"]["protocolVersion"] == "2025-11-25"
-        client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        assert client.send({"jsonrpc": "2.0", "method": "notifications/initialized"}) == (202, None)
         listing = client.rpc("tools/list")["result"]["tools"]
         names = {t["name"] for t in listing}
         assert {"get_state", "add_media", "open_project", "set_compare", "set_transforms",
                 "seek_frame", "capture_viewport", "list_tabs", "new_tab", "switch_tab", "close_tab",
-                "remove_media", "reload_media", "save_project", "list_annotations"} == names
+                "remove_media", "reload_media", "save_project", "list_annotations", "rename_tab",
+                "add_text_annotation", "add_stroke_annotation", "submit_review"} == names
         transform_schema = next(t["inputSchema"] for t in listing if t["name"] == "set_transforms")
         assert transform_schema["required"] == ["clips"]
         item = transform_schema["properties"]["clips"]["items"]
@@ -331,14 +393,6 @@ def run(bridge, player, media, work, native=False):
         assert pencil_option["type"] == "string" and pencil_option["default"] == "overlay"
         assert set(pencil_option["enum"]) == {"overlay", "separate", "omit"}
         assert client.rpc("tools/call", {"name": "unknown"})["error"]["code"] == -32602
-        assert client.call("get_state").get("isError")  # No player listening on test endpoint.
-
-        app = subprocess.Popen([player], env=env)
-        deadline = time.monotonic() + 25
-        while client.call("get_state").get("isError"):
-            assert app.poll() is None and time.monotonic() < deadline, "Player did not start its endpoint."
-            time.sleep(0.1)
-
         template = json.loads((media / "compare.frameview").read_text(encoding="utf-8"))
         for clip, fps, luma in zip(template["clips"], (24, 60), (30, 145)):
             path = work / f"ramp-{fps}.y4m"
@@ -382,15 +436,14 @@ def run(bridge, player, media, work, native=False):
         state = client.text("add_media", paths=[str(media / "reference24.mp4")])
         assert len(state["clips"]) == 3 and state["dirty"]
         check_tab_workflow(client, work, state, project, legacy, marks)
+        check_annotation_tools(client, work, inspect_png)
+        check_review_delivery(client, work, media / "frame60.mp4")
+        check_single_instance(client, player, env, work, app.pid)
     finally:
-        try:
-            client.close()
-        finally:
-            if app is not None:
-                app.kill()
-                app.wait(timeout=10)
+        app.kill()
+        app.wait(timeout=10)
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="fv-mcp-", dir=None if os.name == "nt" else "/tmp") as folder:
-        run(sys.argv[1], sys.argv[2], Path(sys.argv[3]).resolve(), Path(folder), "--native" in sys.argv[4:])
+        run(sys.argv[1], Path(sys.argv[2]).resolve(), Path(folder), "--native" in sys.argv[3:])

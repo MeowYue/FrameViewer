@@ -50,6 +50,9 @@ public:
     bool awaitingVideoPresentation() const;
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
+    void setPencilTextMode(bool textMode);
+    QSizeF pencilReferenceSize() const;
+    QTransform referenceToImage(QSize imageSize) const;
     bool gestureActive() const;
     bool pencilGestureActive() const;
     QImage captureFrame(bool drawPencil);
@@ -75,6 +78,7 @@ signals:
     void scrubStarted();
     void scrubOffsetChanged(int framesFromPress);
     void pencilPressed();
+    void textPlaced(int frame, const QSizeF &referenceSize, const QPointF &position);
     void strokeFinished(int frame, const QSizeF &referenceSize, const PencilStroke &stroke);
     void sourcePicked(int projectIndex);
     void sourceTransformChanged(int projectIndex, const ClipTransform &transform);

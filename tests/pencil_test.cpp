@@ -4,6 +4,9 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QTimer>
 #include <QMouseEvent>
 #include <QSettings>
 #include <QSpinBox>
@@ -49,6 +52,84 @@ void seek(ReviewWindow &w, int frame) {
     check(QTest::qWaitFor([&] { return w.presentedFrame() == frame; }, 15000),
           "project frame never presented");
 }
+void checkTextAndRemoteDrawing(ReviewWindow &w, VideoCanvas &canvas, const QString &project) {
+    canvas.setFocus();
+    QTest::keyClick(w.windowHandle(), Qt::Key_B);
+    auto &mode = *field<QComboBox>(w, "pencilMarkType");
+    mode.setCurrentIndex(1);
+    auto &font = *field<QDoubleSpinBox>(w, "pencilFontSize");
+    font.setValue(22);
+    auto &ghost = *field<QAbstractButton>(w, "pencilGhosting");
+    if (ghost.isChecked()) ghost.click();
+    seek(w, 8);
+    const auto literal = QStringLiteral("手腕 ↑\n<hold> & back");
+    bool typed = false;
+    QTimer::singleShot(0, [&] {
+        if (auto *input = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+            typed = true;
+            input->setTextValue(literal);
+            input->accept();
+        }
+    });
+    const QPoint where(canvas.width() / 4, canvas.height() / 4);
+    stroke(canvas, where, where);
+    check(typed, "text click did not open the editor");
+    const auto plain = canvas.captureFrame(false);
+    check(!plain.isNull() && canvas.captureFrame(true) != plain, "text was not drawn on the canvas");
+    const auto small = plain.size().scaled(320, 240, Qt::KeepAspectRatio);
+    auto meta = canvas.pencilMetadata(small, true);
+    check(!meta["has_strokes"].toBool() && meta["has_text"].toBool() && meta["has_annotations"].toBool(),
+          "text-only frame was reported as a stroke or missed");
+    const auto savedText = meta["layers"].toArray()[0].toObject()["texts"].toArray()[0].toObject();
+    check(savedText["text"] == literal && savedText["font_size"] == 22 && savedText["index"] == 0,
+          "typed Unicode text or style was not returned literally");
+    const auto omitted = canvas.pencilMetadata(small, false);
+    check(omitted["has_text"].toBool() && !omitted.contains("layers"), "omit leaked text or lost presence flags");
+
+    const QPointF imgPt(small.width() / 2, small.height() / 2);
+    QJsonObject args{{"frame", 9}, {"image_width", small.width()}, {"image_height", small.height()},
+                     {"color", "#ff00ff"}};
+    auto textArgs = args;
+    textArgs.insert("text", literal);
+    textArgs.insert("x", imgPt.x());
+    textArgs.insert("y", imgPt.y());
+    textArgs.insert("font_size", 17);
+    QString error;
+    check(w.addAnnotation("add_text_annotation", textArgs, error), qPrintable(error));
+    args.insert("points", QJsonArray{imgPt.x(), imgPt.y(), -1, 1});
+    check(!w.addAnnotation("add_stroke_annotation", args, error) &&
+          w.scene().annotations.frames.value(9).size() == 1, "invalid coordinates partially added a stroke");
+    args.insert("points", QJsonArray{imgPt.x(), imgPt.y()});
+    args.insert("width", 20);
+    check(w.addAnnotation("add_stroke_annotation", args, error) && w.currentFrame() == 8,
+          "remote mark moved the playhead or failed");
+    check(w.writeProject(project, error) && w.openProject(project, error), "mixed mark save/reopen failed");
+    seek(w, 9);
+    meta = canvas.pencilMetadata(small, true);
+    const auto layer = meta["layers"].toArray()[0].toObject();
+    const auto text = layer["texts"].toArray()[0].toObject();
+    const auto line = layer["strokes"].toArray()[0].toObject();
+    const auto transform = canvas.referenceToImage(small);
+    const auto position = transform.map(QPointF(text["x"].toDouble(), text["y"].toDouble()));
+    check(QLineF(position, imgPt).length() < 0.001 && text["text"] == literal &&
+          std::abs(text["font_size"].toDouble() * transform.m22() - 17) < 0.001,
+          "scaled PNG did not round-trip text geometry or content");
+    check(line["color"] == "#ffff00ff" && std::abs(line["width"].toDouble() * transform.m11() - 20) < 0.001,
+          "scaled PNG stroke style or paint order lost");
+    check(difference(sample(canvas, QPoint(canvas.width() / 2, canvas.height() / 2)), Qt::magenta) <= 3,
+          "remote coordinates landed on the wrong output pixels");
+    field<QAbstractButton>(w, "pencilUndo")->click();
+    check(w.scene().annotations.frames[9].size() == 1 &&
+          std::holds_alternative<PencilText>(w.scene().annotations.frames[9].front()), "undo lost chronological paint order");
+    ghost.click();
+    field<QSpinBox>(w, "pencilBefore")->setValue(1);
+    seek(w, 10);
+    meta = canvas.pencilMetadata(small, true);
+    check(meta["has_ghosts"].toBool() && !meta["has_text"].toBool() &&
+          meta["layers"].toArray()[0].toObject()["texts"].toArray()[0].toObject()["text"] == literal &&
+          canvas.captureFrame(true) != canvas.captureFrame(false), "neighbor text missing from ghost layer");
+}
+
 void run(const QString &fixture, const QString &dir) {
     const QString project = dir + "/review.frameview";
     Scene original;
@@ -83,7 +164,7 @@ void run(const QString &fixture, const QString &dir) {
     const QColor backgroundA = sample(cv, a);
     stroke(cv, a - tail, a + tail);
     check(w.scene().annotations.frames.value(0).size() == 1 && undo.isEnabled(), "first stroke was lost");
-    check(w.scene().annotations.frames.value(0).first().width == 12, "width was lost");
+    check(std::get<PencilStroke>(w.scene().annotations.frames.value(0).first()).width == 12, "width was lost");
     check(difference(sample(cv, a), ink) <= 3, "missing solid pencil on single-video canvas");
     seek(w, 1);
     check(difference(sample(cv, a), backgroundA) <= 3 && !undo.isEnabled(),
@@ -139,6 +220,7 @@ void run(const QString &fixture, const QString &dir) {
     check(cv.tool() == ViewportTool::Scrub, "A failed to restore scrub");
     QTest::keyClick(w.windowHandle(), Qt::Key_V);
     check(cv.tool() == ViewportTool::Transform, "V failed to restore transform");
+    checkTextAndRemoteDrawing(w, cv, project);
 }
 } // namespace
 int main(int argc, char **argv) {

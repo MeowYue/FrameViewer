@@ -5,9 +5,16 @@
 #include <QHash>
 #include <QStringList>
 
-class QTabWidget;
+class QTabBar;
+class QStackedWidget;
+class QScrollArea;
+class QDockWidget;
+class QToolButton;
+class QTreeWidget;
+class QLabel;
 
 namespace fv {
+class ReviewInbox;
 class ReviewWindow;
 
 class ProjectTabs final : public DisplayWindow {
@@ -23,7 +30,8 @@ class ProjectTabs final : public DisplayWindow {
     // Without a target, open or select the document in the foreground.
     // An explicit target is loaded in place without changing tab selection.
     ReviewWindow *openInTab(const QString &path, ReviewWindow *target, QString &error);
-    void openPaths(const QStringList &paths);
+    void openPaths(const QStringList &paths, bool externalLaunch = false);
+    ReviewInbox &inbox() const { return *m_inbox; }
     qint64 cacheAllowance(const ReviewWindow *project) const;
 
   protected:
@@ -37,7 +45,20 @@ class ProjectTabs final : public DisplayWindow {
     void removeProject(ReviewWindow *project);
     void rebalanceCaches();
     void setCacheLimit(qint64 bytes);
-    QTabWidget *m_tabs{};
+    void setCurrent(ReviewWindow *page);
+    int indexOf(const ReviewWindow *page) const;
+    ReviewWindow *pageAt(int index) const;
+    void editTabName(int index);
+    void setupInbox(QToolButton *button);
+    void refreshInbox();
+    QStackedWidget *m_pages{};
+    QTabBar *m_bar{};
+    QScrollArea *m_scroll{};
+    ReviewInbox *m_inbox{};
+    QDockWidget *m_inboxDock{};
+    QTreeWidget *m_items{};
+    QLabel *m_emptyInbox{}, *m_badge{};
+    QToolButton *m_inboxButton{};
     QHash<const ReviewWindow *, QString> m_ids;
     ReviewWindow *m_active{};
 };

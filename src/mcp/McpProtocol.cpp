@@ -1,0 +1,354 @@
+#include "McpProtocol.h"
+#include "app/ReviewControl.h"
+#include "app/ReviewInbox.h"
+#include "app/ReviewPackage.h"
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace fv {
+namespace {
+
+const QString currentProtocol = QStringLiteral("2026-07-28");
+const QJsonArray legacyProtocols{"2025-11-25", "2025-06-18", "2025-03-26"};
+const QJsonObject serverInfo{{"name", "frameviewer"}, {"version", FRAMEVIEWER_VERSION}};
+const QJsonObject capabilities{{"tools", QJsonObject{}}};
+const QString instructions = QStringLiteral(
+    "Use list_tabs to locate reviews and new_tab to create one per animation version. Supply tab_id to "
+    "edit or capture a background review without changing the visible tab. Use get_state for clip indices, "
+    "set_compare and set_transforms for layout, list_annotations for marked frames, and capture_viewport "
+    "for the image and Grease Pencil text and stroke data. File paths belong to the connected viewer. "
+    "For review delivery to another machine, save a .frameviewpkg with the ORIGINAL media on the source, "
+    "call submit_review on the destination, then upload the file bytes using the returned path on that same "
+    "authenticated HTTP origin. Use the bearer credential in the Authorization header only.");
+
+QJsonObject tool(QString name, QString description, QJsonObject properties = {}, QJsonArray required = {}) {
+    if (name != "list_tabs" && name != "new_tab" && name != "submit_review")
+        properties.insert(
+            "tab_id",
+            QJsonObject{
+                {"type", "string"},
+                {"minLength", 1},
+                {"description", "Tab identifier from list_tabs. Defaults to the visible tab for project operations."}});
+    QJsonObject schema{{"type", "object"}, {"properties", properties}, {"additionalProperties", false}};
+    if (!required.isEmpty()) schema.insert("required", required);
+    return {{"name", name},
+            {"description", description},
+            {"inputSchema", schema},
+            {"annotations",
+             QJsonObject{{"readOnlyHint", name == "get_state" || name == "list_tabs" || name == "list_annotations"},
+                         {"openWorldHint", false}}}};
+}
+
+QJsonArray tools() {
+    const QJsonObject path{{"type", "string"},
+                           {"minLength", 1},
+                           {"description", "Absolute file path on the machine running FrameViewer."}};
+    const QJsonObject index{
+        {"type", "integer"}, {"minimum", 0}, {"description", "Zero-based clip index from get_state."}};
+    const QJsonObject frame{{"type", "integer"},
+                            {"minimum", std::numeric_limits<int>::min()},
+                            {"maximum", std::numeric_limits<int>::max()},
+                            {"description", "Frame on the shared project timeline."}};
+    const QJsonObject mode{{"type", "string"}, {"enum", QJsonArray{"single", "tiles", "wipe", "overlay"}}};
+    const QJsonObject mix{{"type", "number"},
+                          {"minimum", 0},
+                          {"maximum", 1},
+                          {"description", "Wipe position or overlay mix, from 0 to 1."}};
+    const QJsonObject width{{"type", "integer"}, {"minimum", 64}, {"maximum", 2048}, {"default", 1280}};
+    const auto numberField = [](double minimum, double maximum, const QString &description) {
+        return QJsonObject{
+            {"type", "number"}, {"minimum", minimum}, {"maximum", maximum}, {"description", description}};
+    };
+    const QJsonObject transformFields{
+        {"index", index},
+        {"x_percent", numberField(-1e6, 1e6,
+                                  "Horizontal offset from the clip's layout position, in percent of the full viewport "
+                                  "width. Positive moves right.")},
+        {"y_percent", numberField(-1e6, 1e6,
+                                  "Vertical offset from the clip's layout position, in percent of the full viewport "
+                                  "height. Positive moves down.")},
+        {"rotation_degrees",
+         numberField(-360, 360, "Clockwise degrees about the cropped image center. A full turn is stored as zero.")},
+        {"scale_percent", numberField(1, 10000, "Uniform scale. 100 is the original layout size.")}};
+    const QJsonObject transformEdit{{"type", "object"},
+                                    {"properties", transformFields},
+                                    {"required", QJsonArray{"index"}},
+                                    {"minProperties", 2},
+                                    {"additionalProperties", false}};
+    const QJsonObject pencil{
+        {"type", "string"},
+        {"enum", QJsonArray{"overlay", "separate", "omit"}},
+        {"default", "overlay"},
+        {"description",
+         "overlay draws the visible text and strokes on the PNG and returns them as JSON. separate returns a "
+         "pencil-free "
+         "PNG with the same annotation JSON. omit returns a pencil-free PNG and annotation presence flags only."}};
+    const QJsonObject dim{{"type", "integer"}, {"minimum", 1}, {"maximum", 32768}};
+    const QJsonObject pixel{{"type", "number"}, {"minimum", 0}};
+    const QJsonObject color{{"type", "string"}, {"pattern", "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"}};
+    const QJsonObject sizeBytes{{"type", "integer"}, {"minimum", 1}, {"maximum", maxReviewPackageBytes}};
+    return {
+        tool("submit_review",
+             "Deliver a review to this viewer's inbox. On the source computer, save the project "
+             "as a .frameviewpkg containing all original videos. Supply its exact file size in bytes and a title. "
+             "Resolve upload_path relative to this MCP URL and PUT the raw file on the SAME origin, with the "
+             "same Authorization: Bearer header, Content-Length, and Content-Type: application/octet-stream. "
+             "The recipient sees progress and receives an unread review after successful verification.",
+             {{"title", QJsonObject{{"type", "string"}, {"minLength", 1}, {"maxLength", 256}}},
+              {"size_bytes", sizeBytes}},
+             {"title", "size_bytes"}),
+        tool("rename_tab", "Give a review tab a recognizable name.",
+             {{"name", QJsonObject{{"type", "string"}, {"minLength", 1}, {"maxLength", 160}}}}, {"name"}),
+        tool("add_text_annotation",
+             "Attach plain Unicode text to a project frame. Use the pixel dimensions "
+             "of a capture of that frame; x and y position the top left of the text in capture pixels. "
+             "Omitted font size and color use the current Grease Pencil settings.",
+             {{"frame", frame},
+              {"image_width", dim},
+              {"image_height", dim},
+              {"x", pixel},
+              {"y", pixel},
+              {"text", QJsonObject{{"type", "string"}, {"minLength", 1}, {"maxLength", 4096}}},
+              {"font_size", numberField(1, 1024, "Font size in capture pixels.")},
+              {"color", color}},
+             {"frame", "image_width", "image_height", "x", "y", "text"}),
+        tool("add_stroke_annotation",
+             "Draw one Grease Pencil stroke on a project frame, using pixel "
+             "coordinates in a capture of that frame (top-left origin). A single point paints a dot. "
+             "Omitted width and color use the current Grease Pencil settings.",
+             {{"frame", frame},
+              {"image_width", dim},
+              {"image_height", dim},
+              {"color", color},
+              {"points", QJsonObject{{"type", "array"},
+                                     {"minItems", 2},
+                                     {"maxItems", 16384},
+                                     {"items", pixel},
+                                     {"description", "Flat [x,y,...] pixel pairs."}}},
+              {"width", numberField(0.25, 256, "Line width in capture pixels.")}},
+             {"frame", "image_width", "image_height", "points"}),
+        tool("list_tabs", "List open tabs in display order and identify the visible tab."),
+        tool("new_tab",
+             "Create an empty project tab and return its state. Use activate=false to prepare a preview in the "
+             "background.",
+             {{"activate", QJsonObject{{"type", "boolean"}, {"default", true}}}}),
+        tool("switch_tab", "Show a project tab in the viewer and return its state.", {}, {"tab_id"}),
+        tool("close_tab", "Close a saved or empty tab. Save unsaved edits first. Returns the remaining tabs.", {},
+             {"tab_id"}),
+        tool("get_state",
+             "Read the project, timeline, active comparison and each clip's index and Inspector transform."),
+        tool("add_media", "Append local video files to the open review in the given order.",
+             {{"paths", QJsonObject{{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"items", path}}}},
+             {"paths"}),
+        tool(
+            "remove_media",
+            "Remove one clip from this project by index and return the updated indices. The source file stays on disk.",
+            {{"index", index}}, {"index"}),
+        tool("reload_media",
+             "Reopen a clip from its source path after a new preview render. Keeps its project placement, timing "
+             "settings and annotations.",
+             {{"index", index}}, {"index"}),
+        tool("list_annotations", "List project frames containing Grease Pencil marks and the stroke and text counts on "
+                                 "each. Use capture_viewport to read them."),
+        tool("save_project",
+             "Save this project. Supply a new absolute .frameview or .frameviewpkg path for Save As; use .frameviewpkg "
+             "to bundle the original videos for remote review. Omit path to update its current project file.",
+             {{"path", path}}),
+        tool("open_project",
+             "Open a .frameview project or portable .frameviewpkg on the viewer machine in its own tab, or show its "
+             "existing tab. With tab_id, load into that tab without switching focus. Save dirty target tabs first.",
+             {{"path", path}}, {"path"}),
+        tool("set_compare", "Choose the layout. Tiles show all clips; wipe and overlay compare the selected pair.",
+             {{"mode", mode}, {"primary", index}, {"reference", index}, {"mix", mix}}, {"mode"}),
+        tool("set_transforms",
+             "Set absolute Inspector transform values for one or more clips in a single edit. "
+             "Include each index once and supply at least one transform field per clip. Omitted fields retain their "
+             "values. An invalid edit rejects the whole batch. Returns the updated project state.",
+             {{"clips", QJsonObject{{"type", "array"}, {"minItems", 1}, {"items", transformEdit}}}}, {"clips"}),
+        tool("seek_frame", "Pause the player and move the playhead to a project frame.", {{"frame", frame}}, {"frame"}),
+        tool("capture_viewport",
+             "Pause and read the current or specified project frame. The first content block is "
+             "JSON text with frame, image dimensions, and grease_pencil metadata. has_text and has_strokes describe "
+             "the exact "
+             "frame and has_ghosts describes visible neighboring frames. Layers are in paint order with their "
+             "source project frame and opacity. Layer texts include the original Unicode text, position, color, "
+             "font_size and paint order. Each stroke has #AARRGGBB color, width and flat [x,y,...] points "
+             "in reference_size coordinates. For each axis, PNG coordinate = reference coordinate * scale + offset "
+             "using reference_to_image. The second content block is the PNG.",
+             {{"frame", frame}, {"max_width", width}, {"grease_pencil", pencil}})};
+}
+
+QJsonObject error(const QJsonValue &id, int code, const QString &message, QJsonObject data = {}) {
+    QJsonObject detail{{"code", code}, {"message", message}};
+    if (!data.isEmpty()) detail.insert("data", data);
+    return {{"jsonrpc", "2.0"}, {"id", id}, {"error", detail}};
+}
+
+QJsonObject toolError(const QString &text) {
+    return {{"isError", true}, {"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", text}}}}};
+}
+
+QJsonObject formatToolResult(const QString &name, const QJsonObject &reply) {
+    if (!reply.value("ok").toBool()) return toolError(reply.value("error").toString("The review operation failed."));
+    auto data = reply.value("result").toObject();
+    QJsonArray content;
+    if (name == "capture_viewport") {
+        const auto image = data.take("data");
+        if (data["mimeType"] != "image/png" || image.toString().isEmpty())
+            return toolError("FrameViewer did not return a PNG image.");
+        content.append(QJsonObject{{"type", "image"}, {"mimeType", "image/png"}, {"data", image}});
+    }
+    content.prepend(
+        QJsonObject{{"type", "text"}, {"text", QString::fromUtf8(QJsonDocument(data).toJson(QJsonDocument::Compact))}});
+    return {{"content", content}};
+}
+
+QByteArray decodedHeader(const QByteArray &value) {
+    if (!value.startsWith("=?base64?") || !value.endsWith("?=")) return value;
+    const auto parsed =
+        QByteArray::fromBase64Encoding(value.mid(9, value.size() - 11), QByteArray::AbortOnBase64DecodingErrors);
+    return parsed ? parsed.decoded : QByteArray{};
+}
+} // namespace
+
+void processMcpMessage(QObject &request, const QByteArray &body, const QHash<QByteArray, QByteArray> &headers,
+                       ReviewControl &control, ReviewInbox &inbox, HttpReply reply) {
+    QJsonParseError parseError;
+    const auto doc = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        reply(400, error(QJsonValue::Null, -32700, "Invalid JSON."));
+        return;
+    }
+    const auto obj = doc.object();
+    const auto id = obj.value("id");
+    const auto method = obj.value("method").toString();
+    if (obj["jsonrpc"] != "2.0" || (id.isUndefined() && method.isEmpty()) ||
+        (!id.isUndefined() && !id.isString() && !(id.isDouble() && std::trunc(id.toDouble()) == id.toDouble()))) {
+        reply(400, error(QJsonValue::Null, -32600, "Invalid JSON-RPC message."));
+        return;
+    }
+    if (id.isUndefined() || (method.isEmpty() && (obj.contains("result") || obj.contains("error")))) {
+        reply(202, {});
+        return;
+    }
+    if (method.isEmpty() || (obj.contains("params") && !obj.value("params").isObject())) {
+        reply(400, error(id, -32600, "Expected a method name and a params object."));
+        return;
+    }
+    const auto params = obj.value("params").toObject();
+    const auto meta = params.value("_meta").toObject();
+    const auto bodyVersion = meta.value("io.modelcontextprotocol/protocolVersion");
+    const auto headerVersion = QString::fromLatin1(headers.value("mcp-protocol-version"));
+    auto supported = legacyProtocols;
+    supported.prepend(currentProtocol);
+    const bool modern = !bodyVersion.isUndefined() || headerVersion == currentProtocol;
+    if ((modern && bodyVersion.toString() != currentProtocol) ||
+        (!headerVersion.isEmpty() && !supported.contains(headerVersion))) {
+        if (!bodyVersion.isUndefined() && bodyVersion.toString() != headerVersion) {
+            reply(400, error(id, -32020, "MCP-Protocol-Version differs from request metadata."));
+        } else if (bodyVersion.isUndefined() && modern) {
+            reply(400, error(id, -32020, "Missing protocol version in request metadata."));
+        } else {
+            reply(400, error(id, -32022, "Unsupported protocol version.",
+                             {{"supported", supported}, {"requested", headerVersion}}));
+        }
+        return;
+    }
+    if (modern) {
+        const auto key = method == "resources/read" ? "uri" : "name";
+        const bool needsName = method == "tools/call" || method == "resources/read" || method == "prompts/get";
+        if (bodyVersion.toString() != headerVersion || headers.value("mcp-method") != method.toUtf8() ||
+            (needsName && (!headers.contains("mcp-name") ||
+                           decodedHeader(headers.value("mcp-name")) != params.value(key).toString().toUtf8()))) {
+            reply(400, error(id, -32020, "MCP metadata headers are missing or differ from the request body."));
+            return;
+        }
+        if (!meta.value("io.modelcontextprotocol/clientInfo").isObject() ||
+            !meta.value("io.modelcontextprotocol/clientCapabilities").isObject()) {
+            reply(400, error(id, -32602, "Missing MCP client metadata."));
+            return;
+        }
+    }
+    const auto complete = [reply, id, modern, method](QJsonObject result) {
+        if (modern) {
+            result.insert("resultType", "complete");
+            if (method == "server/discover" || method == "tools/list") {
+                result.insert("ttlMs", 3600000);
+                result.insert("cacheScope", "public");
+            }
+        }
+        reply(200, {{"jsonrpc", "2.0"}, {"id", id}, {"result", result}});
+    };
+    static const auto catalog = tools();
+    if (method == "initialize" && !modern) {
+        const auto proposed = params.value("protocolVersion");
+        if (!proposed.isString() || !params.value("clientInfo").isObject() ||
+            !params.value("capabilities").isObject()) {
+            reply(400, error(id, -32602, "Missing initialize parameters."));
+            return;
+        }
+        complete({{"protocolVersion", legacyProtocols.contains(proposed) ? proposed : legacyProtocols.first()},
+                  {"serverInfo", serverInfo},
+                  {"capabilities", capabilities},
+                  {"instructions", instructions}});
+    } else if (method == "server/discover" && modern) {
+        complete({{"supportedVersions", supported},
+                  {"capabilities", capabilities},
+                  {"instructions", instructions},
+                  {"_meta", QJsonObject{{"io.modelcontextprotocol/serverInfo", serverInfo}}}});
+    } else if (method == "ping") {
+        complete({});
+    } else if (method == "tools/list") {
+        if (params.contains("cursor"))
+            reply(200, error(id, -32602, "Unrecognized tools cursor."));
+        else
+            complete({{"tools", catalog}});
+    } else if (method == "tools/call") {
+        const auto name = params.value("name").toString();
+        const auto entry = std::find_if(catalog.begin(), catalog.end(),
+                                        [&](const QJsonValue &item) { return item.toObject().value("name") == name; });
+        if (entry == catalog.end()) {
+            reply(200, error(id, -32602, "Unknown FrameViewer tool."));
+            return;
+        }
+        if (params.contains("arguments") && !params.value("arguments").isObject()) {
+            reply(200, error(id, -32602, "Expected a tool arguments object."));
+            return;
+        }
+        const auto args = params.value("arguments").toObject();
+        const auto schema = entry->toObject()["inputSchema"].toObject();
+        const auto properties = schema["properties"].toObject();
+        for (auto it = args.begin(); it != args.end(); ++it) {
+            if (!properties.contains(it.key())) {
+                complete(toolError("Unrecognized argument: " + it.key()));
+                return;
+            }
+        }
+        for (const auto &key : schema["required"].toArray()) {
+            if (!args.contains(key.toString())) {
+                complete(toolError("Missing argument: " + key.toString()));
+                return;
+            }
+        }
+        if (name == "submit_review") {
+            QString reason;
+            const auto reviewId = inbox.reserve(args["title"].toString(), args["size_bytes"].toInteger(-1), reason);
+            if (reviewId.isEmpty()) {
+                complete(toolError(reason));
+                return;
+            }
+            const QJsonObject details{
+                {"review_id", reviewId}, {"method", "PUT"}, {"upload_path", "/reviews/upload/" + reviewId}};
+            complete(formatToolResult(name, {{"ok", true}, {"result", details}}));
+            return;
+        }
+        control.dispatch(request, name, args,
+                         [complete, name](QJsonObject answer) { complete(formatToolResult(name, answer)); });
+    } else {
+        reply(modern ? 404 : 200, error(id, -32601, "Unknown MCP method."));
+    }
+}
+} // namespace fv

@@ -2,10 +2,9 @@
 
 #include <QHash>
 #include <QJsonObject>
-#include <QLocalServer>
-#include <QLockFile>
+#include <QObject>
 #include <QPointer>
-#include <memory>
+#include <functional>
 
 namespace fv {
 class ReviewWindow;
@@ -16,18 +15,16 @@ class ReviewControl final : public QObject {
 public:
     explicit ReviewControl(ProjectTabs &tabs);
 
+    using Reply = std::function<void(QJsonObject)>;
+    void dispatch(QObject &request, const QString &tool, const QJsonObject &args, Reply reply);
+
 private:
-    void listen();
-    void accept();
-    void dispatch(QLocalSocket &socket, const QString &tool, const QJsonObject &args);
-    void positionForRequest(ReviewWindow &window, QLocalSocket &socket, const QJsonObject &args, bool capture);
+    void positionForRequest(ReviewWindow &window, QObject &request, const QJsonObject &args, bool capture, Reply reply);
     QJsonObject tabList() const;
     QJsonObject state(const ReviewWindow &window) const;
     QJsonObject captureViewport(ReviewWindow &window, int frame, int maxWidth, const QString &pencilMode) const;
 
     ProjectTabs &tabs;
-    std::unique_ptr<QLockFile> lease;
-    QLocalServer server;
-    QHash<QString, QPointer<QLocalSocket>> positioning;
+    QHash<QString, QPointer<QObject>> positioning;
 };
 } // namespace fv

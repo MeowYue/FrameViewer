@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QTimer>
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -31,12 +32,15 @@ class ReviewWindow final : public DisplayWindow {
   public:
     explicit ReviewWindow(QWidget *parent = nullptr, ProjectTabs *tabs = nullptr);
     QString projectName() const;
+    void renameProject(const QString &name);
+    QString suggestedProjectPath() const;
     void prepareCaptureLayout();
     const QString &projectPath() const { return m_path; }
     bool isDirty() const { return m_dirty; }
     void openPaths(const QStringList &paths);
     void addMedia(const QStringList &paths);
     bool removeClip(int index);
+    bool addAnnotation(const QString &tool, const QJsonObject &args, QString &error);
     bool openProject(const QString &path, QString &error);
     bool writeProject(const QString &path, QString &error);
     void seek(int frame);
@@ -65,6 +69,7 @@ class ReviewWindow final : public DisplayWindow {
     quint64 m_reviewRevision = 0;
     std::vector<Source> m_sources;
     QString m_path;
+    bool m_suggestRenamedPath = false;
     bool m_dirty = false, m_followRate = true, m_updating = false, m_renderDirty = true;
     bool m_editReference = false;
     int m_scrubStartFrame = 0;
@@ -90,7 +95,7 @@ class ReviewWindow final : public DisplayWindow {
     QPushButton *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
     QPushButton *m_pencilColor{}, *m_pencilUndo{};
-    QDoubleSpinBox *m_pencilWidth{};
+    QDoubleSpinBox *m_pencilWidth{}, *m_fontSize{};
     QCheckBox *m_ghosting{};
     QSpinBox *m_ghostBefore{}, *m_ghostAfter{};
     QComboBox *m_ghostStyle{};
@@ -110,7 +115,11 @@ class ReviewWindow final : public DisplayWindow {
     void openDialog();
     void handleFileDrag(QDropEvent *event);
     void projectDialog();
-    bool saveDialog(bool as = false);
+    bool saveDialog(bool as = false, bool package = false, bool waitForCommit = false);
+    void writePackageAsync(const QString &path, std::function<void(bool, QString)> done);
+    bool canWriteProject(const QString &path, QString &error) const;
+    void didSaveProject(const QString &path, quint64 revision, const QString &savedTitle);
+    QString m_packageDestination;
     bool allowReplace();
     void newProject();
     void select(int index);
@@ -118,6 +127,7 @@ class ReviewWindow final : public DisplayWindow {
     void setTool(ViewportTool tool);
     QWidget *buildPencilInspector();
     void syncPencilControls();
+    void appendAnnotation(int frame, const QSizeF &reference, PencilMark mark);
     void updatePencilUndo();
     void undoPencilStroke();
     void updateTransformFields();

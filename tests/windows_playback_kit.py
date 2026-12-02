@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,9 @@ def main():
         scene["clips"][0]["path"] = str(package / "diagnostics/FrameOrder60.mp4")
         project.write_text(json.dumps(scene), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("QT_", "QML", "FRAMEVIEWER_"))}
-        env.update(TEMP=temp, TMP=temp, QT_QPA_PLATFORM="windows",
+        test_token = secrets.token_urlsafe(32)
+        env.update(TEMP=temp, TMP=temp, QT_QPA_PLATFORM="windows", FRAMEVIEWER_MCP_TOKEN=test_token,
+                   FRAMEVIEWER_PROFILE_DIR=str(work / "profile"),
                    PATH=str(cmd.parent) + os.pathsep + os.environ["SystemRoot"])
         command = f'"{cmd}" /d /s /c ""{package / "Test-Playback.cmd"}" "{project}""'
         launcher = subprocess.Popen(command, stdin=subprocess.PIPE, env=env)
@@ -52,28 +55,23 @@ def main():
             root = wait_for(lambda: next(work.glob("FrameViewer-Playback-*"), None),
                             launcher, "session folder")
             for mode in ("default", "software"):
-                log = root / mode / "FrameViewer.log"
-                def pid_from_log():
-                    if log.is_file():
-                        match = re.search(r"PID (\d+)", log.read_text(encoding="utf-8", errors="replace"))
-                        return int(match[1]) if match else None
-                pid = wait_for(pid_from_log, launcher, mode + " player startup")
-                bridge_env = dict(env, FRAMEVIEWER_MCP_ENDPOINT=f"{root.name}-{mode}")
-                client = Client(str(package / "FrameViewerMcp.exe"), bridge_env)
-                try:
-                    client.rpc("initialize", {"protocolVersion": "2025-11-25", "clientInfo": {
-                        "name": "playback-kit-test", "version": "1"}, "capabilities": {}})
-                    def clip_ready():
-                        result = client.call("get_state")
-                        if not result.get("isError"):
-                            clips = json.loads(result["content"][0]["text"])["clips"]
-                            return clips and clips[0]["frame_count"] == 720 and clips[0]["ready"]
-                    wait_for(clip_ready, launcher, mode + " probe decode")
-                    for frame in (90, 183, 176, 719):
-                        state = client.text("seek_frame", frame=frame)
-                        assert state["presented_frame"] == frame and state["clips"][0]["source_frame"] == frame
-                finally:
-                    client.close()
+                ready = root / mode / "mcp-ready.json"
+                host = wait_for(lambda: json.loads(ready.read_bytes()) if ready.is_file() else None,
+                                launcher, mode + " HTTP startup")
+                pid = host["pid"]
+                client = Client(host["port"], test_token)
+                client.rpc("initialize", {"protocolVersion": "2025-11-25", "clientInfo": {
+                    "name": "playback-kit-test", "version": "1"}, "capabilities": {}})
+
+                def clip_ready():
+                    result = client.call("get_state")
+                    if not result.get("isError"):
+                        clips = json.loads(result["content"][0]["text"])["clips"]
+                        return clips and clips[0]["frame_count"] == 720 and clips[0]["ready"]
+                wait_for(clip_ready, launcher, mode + " probe decode")
+                for frame in (90, 183, 176, 719):
+                    state = client.text("seek_frame", frame=frame)
+                    assert state["presented_frame"] == frame and state["clips"][0]["source_frame"] == frame
                 subprocess.run([powershell, "-NoProfile", "-Command",
                                 f"if (!(Get-Process -Id {pid}).CloseMainWindow()) {{exit 1}}"], check=True)
             if launcher.wait(timeout=40) != 0:
@@ -83,6 +81,8 @@ def main():
             try:
                 with zipfile.ZipFile(archive) as report:
                     assert report.testzip() is None
+                    assert all("token" not in entry.lower() and "mcp-ready" not in entry for entry in report.namelist())
+                    assert not any(test_token.encode() in report.read(entry) for entry in report.namelist())
                     names = {p.replace("\\", "/"): p for p in report.namelist()}
                     def read(suffix, encoding):
                         return report.read(names[f"{root.name}/{suffix}"]).decode(encoding)

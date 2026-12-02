@@ -1,6 +1,17 @@
 #include "ProjectTabs.h"
+#include "ReviewPackage.h"
 #include "Icons.h"
 #include "ReviewWindow.h"
+#include "ReviewInbox.h"
+#include <QApplication>
+#include <QFocusEvent>
+#include <QLineEdit>
+#include <QPointer>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStackedWidget>
+#include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <QCloseEvent>
 #include <QComboBox>
@@ -10,51 +21,165 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QTabBar>
-#include <QTabWidget>
 #include <QToolButton>
 #include <QUuid>
 
 namespace fv {
-ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent), m_tabs(new QTabWidget(this)) {
+namespace {
+class TabScroller final : public QScrollArea {
+public:
+    using QScrollArea::QScrollArea;
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (event->type() == QEvent::Wheel) {
+            wheelEvent(static_cast<QWheelEvent *>(event));
+            return true;
+        }
+        return QScrollArea::eventFilter(watched, event);
+    }
+protected:
+    void wheelEvent(QWheelEvent *event) override {
+        const auto delta = event->pixelDelta().isNull() ? event->angleDelta() / 2 : event->pixelDelta();
+        const int step = delta.x() ? delta.x() : delta.y();
+        horizontalScrollBar()->setValue(horizontalScrollBar()->value() - step);
+        event->accept();
+    }
+};
+class TabNameEdit final : public QLineEdit {
+public:
+    using QLineEdit::QLineEdit;
+    std::function<void(const QString &)> commit;
+    QPointer<QWidget> canvas;
+    void finish(bool save, bool returnToCanvas) {
+        if (finished) return;
+        finished = true;
+        if (save) commit(text());
+        hide();
+        if (returnToCanvas && canvas && canvas->isVisible()) canvas->setFocus(Qt::OtherFocusReason);
+        deleteLater();
+    }
+protected:
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::ShortcutOverride) {
+            const auto *key = static_cast<QKeyEvent *>(event);
+            if (key->key() == Qt::Key_Escape && key->modifiers() == Qt::NoModifier) {
+                event->accept();
+                return true;
+            }
+        }
+        return QLineEdit::event(event);
+    }
+    void focusOutEvent(QFocusEvent *event) override {
+        QLineEdit::focusOutEvent(event);
+        if (event->reason() != Qt::PopupFocusReason) finish(true, false);
+    }
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->key() == Qt::Key_Escape) finish(false, true);
+        else QLineEdit::keyPressEvent(event);
+    }
+private:
+    bool finished = false;
+};
+}
+
+ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent) {
     setWindowIcon(brandIcon());
-    setCentralWidget(m_tabs);
-    m_tabs->setObjectName("projectTabs");
-    m_tabs->setDocumentMode(true);
-    m_tabs->setTabsClosable(true);
-    m_tabs->setMovable(true);
-    m_tabs->setElideMode(Qt::ElideMiddle);
-    m_tabs->tabBar()->setExpanding(false);
-    m_tabs->tabBar()->setStyleSheet(QStringLiteral(
+    m_inbox = new ReviewInbox(this, qEnvironmentVariable("FRAMEVIEWER_INBOX_DIR"));
+    auto *central = new QWidget(this);
+    setCentralWidget(central);
+    auto *layout = new QVBoxLayout(central);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    auto *header = new QHBoxLayout;
+    header->setContentsMargins(0, 0, 4, 0);
+    auto *scroll = new TabScroller(central);
+    m_scroll = scroll;
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *strip = new QWidget;
+    auto *row = new QHBoxLayout(strip);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(2);
+    row->setSizeConstraint(QLayout::SetFixedSize);
+    m_bar = new QTabBar(strip);
+    m_bar->setObjectName("projectTabs");
+    m_bar->setDocumentMode(true);
+    m_bar->setTabsClosable(true);
+    m_bar->setMovable(true);
+    m_bar->setUsesScrollButtons(false);
+    m_bar->setExpanding(false);
+    m_bar->setElideMode(Qt::ElideMiddle);
+    m_bar->setStyleSheet(QStringLiteral(
         "QTabBar::tab {background:#191e23;color:#a6b0b5;border:0;border-bottom:2px solid transparent;"
-        "padding:6px 10px;}"
+        "padding:6px 10px;max-width:230px;}"
         "QTabBar::tab:selected {background:#283a34;color:#ddf6e9;border-bottom-color:#91d6af;}"
         "QTabBar::tab:hover:!selected {background:#262e33;}"));
-    auto *add = new QToolButton(m_tabs);
+    row->addWidget(m_bar);
+    auto *add = new QToolButton(strip);
     add->setObjectName("newProjectTab");
     add->setIcon(icon(Glyph::Plus));
     add->setAutoRaise(true);
     add->setToolTip("新建工程标签");
     add->setAccessibleName(add->toolTip());
-    m_tabs->setCornerWidget(add);
+    row->addWidget(add);
+    scroll->setWidget(strip);
+    m_bar->installEventFilter(scroll);
+    add->installEventFilter(scroll);
+    header->addWidget(scroll, 1);
+    m_inboxButton = new QToolButton(this);
+    header->addWidget(m_inboxButton);
+    layout->addLayout(header);
+    m_pages = new QStackedWidget(this);
+    layout->addWidget(m_pages, 1);
+    setupInbox(m_inboxButton);
     connect(add, &QToolButton::clicked, this, [this] { newTab(); });
-    connect(m_tabs, &QTabWidget::currentChanged, this, &ProjectTabs::activateCurrent);
-    connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int index) {
-        if (auto *page = m_tabs->widget(index))
-            requestClose(static_cast<ReviewWindow *>(page));
+    connect(m_bar, &QTabBar::currentChanged, this, &ProjectTabs::activateCurrent);
+    connect(m_bar, &QTabBar::tabBarDoubleClicked, this, &ProjectTabs::editTabName);
+    connect(m_bar, &QTabBar::tabCloseRequested, this, [this](int index) {
+        if (auto *page = pageAt(index)) requestClose(page);
     });
     auto *first = newTab();
-    resize(first->size() + QSize(0, m_tabs->tabBar()->sizeHint().height()));
+    scroll->setFixedHeight(std::max(m_bar->sizeHint().height(), add->sizeHint().height()));
+    resize(first->size() + QSize(0, scroll->height()));
 }
 
+ReviewWindow *ProjectTabs::pageAt(int index) const {
+    return static_cast<ReviewWindow *>(m_bar->tabData(index).value<QObject *>());
+}
+int ProjectTabs::indexOf(const ReviewWindow *page) const {
+    for (int i = 0; i < m_bar->count(); ++i)
+        if (pageAt(i) == page) return i;
+    return -1;
+}
+void ProjectTabs::setCurrent(ReviewWindow *page) {
+    m_bar->setCurrentIndex(indexOf(page));
+    activateCurrent();
+}
 QList<ReviewWindow *> ProjectTabs::projects() const {
     QList<ReviewWindow *> result;
-    for (int i = 0; i < m_tabs->count(); ++i)
-        result.append(static_cast<ReviewWindow *>(m_tabs->widget(i)));
+    for (int i = 0; i < m_bar->count(); ++i)
+        if (auto *page = pageAt(i)) result.append(page);
     return result;
 }
-
 ReviewWindow *ProjectTabs::activeProject() const {
-    return static_cast<ReviewWindow *>(m_tabs->currentWidget());
+    return pageAt(m_bar->currentIndex());
+}
+void ProjectTabs::editTabName(int index) {
+    auto *page = pageAt(index);
+    if (!page) return;
+    auto *edit = new TabNameEdit(m_bar);
+    edit->setObjectName("tabNameEditor");
+    edit->canvas = page->m_canvas;
+    edit->setMaxLength(160);
+    edit->setText(page->projectName());
+    edit->setGeometry(m_bar->tabRect(index).adjusted(3, 2, -3, -2));
+    edit->commit = [this, page = QPointer<ReviewWindow>(page)](const QString &name) {
+        if (page && indexOf(page) >= 0) page->renameProject(name);
+    };
+    connect(edit, &QLineEdit::returnPressed, edit, [edit] { edit->finish(true, true); });
+    edit->show();
+    edit->setFocus(Qt::MouseFocusReason);
+    edit->selectAll();
 }
 
 QString ProjectTabs::idFor(const ReviewWindow *project) const {
@@ -69,20 +194,21 @@ ReviewWindow *ProjectTabs::findProject(const QString &tabId) const {
 }
 
 ReviewWindow *ProjectTabs::newTab(bool activate) {
-    auto *page = new ReviewWindow(m_tabs, this);
+    auto *page = new ReviewWindow(m_pages, this);
     m_ids.insert(page, QUuid::createUuid().toString(QUuid::WithoutBraces));
     const QSize pageSize = activeProject() ? activeProject()->size() : page->size();
-    m_tabs->addTab(page, page->projectName());
+    m_pages->addWidget(page);
+    const auto index = m_bar->addTab(page->projectName());
+    m_bar->setTabData(index, QVariant::fromValue<QObject *>(page));
     page->resize(pageSize);
-    if (activate)
-        m_tabs->setCurrentWidget(page);
+    if (activate || m_bar->count() == 1) setCurrent(page);
     return page;
 }
 
 bool ProjectTabs::activateTab(const QString &tabId) {
     auto *page = findProject(tabId);
     if (page)
-        m_tabs->setCurrentWidget(page);
+        setCurrent(page);
     return page != nullptr;
 }
 
@@ -98,6 +224,11 @@ void ProjectTabs::activateCurrent() {
     m_active = page;
     rebalanceCaches();
     if (page) {
+        m_pages->setCurrentWidget(page);
+        QTimer::singleShot(0, this, [this] {
+            const auto rect = m_bar->tabRect(m_bar->currentIndex());
+            m_scroll->ensureVisible(rect.center().x(), 0, rect.width()/2 + 5, 0);
+        });
         for (auto *menu : page->m_projectMenus)
             menuBar()->addMenu(menu);
         refreshTitle(page);
@@ -137,12 +268,12 @@ void ProjectTabs::setCacheLimit(qint64 bytes) {
 }
 
 void ProjectTabs::refreshTitle(ReviewWindow *page) {
-    const int index = m_tabs->indexOf(page);
+    const int index = indexOf(page);
     if (index < 0)
         return;
     const auto label = page->projectName();
-    m_tabs->setTabText(index, label + (page->isDirty() ? QStringLiteral("  •") : QString{}));
-    m_tabs->setTabToolTip(index, page->projectPath().isEmpty() ? label : page->projectPath());
+    m_bar->setTabText(index, label + (page->isDirty() ? QStringLiteral("  •") : QString{}));
+    m_bar->setTabToolTip(index, page->projectPath().isEmpty() ? label : page->projectPath());
     if (page == activeProject()) {
         setWindowTitle(label + "[*] — FrameViewer");
         setWindowModified(page->isDirty());
@@ -158,7 +289,7 @@ ReviewWindow *ProjectTabs::openInTab(const QString &path, ReviewWindow *target, 
             error = "This file is already open in another tab.";
             return nullptr;
         }
-        if (!target) m_tabs->setCurrentWidget(open);
+        if (!target) setCurrent(open);
         return open;
     }
     auto *page = target ? target : activeProject();
@@ -174,14 +305,14 @@ ReviewWindow *ProjectTabs::openInTab(const QString &path, ReviewWindow *target, 
         if (create) removeProject(page);
         return nullptr;
     }
-    if (!target) m_tabs->setCurrentWidget(page);
+    if (!target) setCurrent(page);
     return page;
 }
 
-void ProjectTabs::openPaths(const QStringList &paths) {
+void ProjectTabs::openPaths(const QStringList &paths, bool externalLaunch) {
     QStringList videos;
     for (const auto &path : paths) {
-        if (!path.endsWith(".frameview", Qt::CaseInsensitive)) {
+        if (!isProjectFile(path)) {
             videos.append(path);
             continue;
         }
@@ -189,13 +320,17 @@ void ProjectTabs::openPaths(const QStringList &paths) {
         if (!openInTab(path, nullptr, error))
             QMessageBox::warning(this, "打开失败", error);
     }
-    if (!videos.isEmpty())
-        activeProject()->addMedia(videos);
+    if (!videos.isEmpty()) {
+        auto *page = activeProject();
+        if (externalLaunch && (page->isDirty() || !page->projectPath().isEmpty() || !page->scene().clips.isEmpty()))
+            page = newTab();
+        page->addMedia(videos);
+    }
 }
 
 void ProjectTabs::requestClose(ReviewWindow *page) {
     if (page->isDirty())
-        m_tabs->setCurrentWidget(page);
+        setCurrent(page);
     if (page->allowReplace())
         removeProject(page);
 }
@@ -215,22 +350,23 @@ bool ProjectTabs::closeTab(const QString &tabId, bool discardChanges, QString &e
 }
 
 void ProjectTabs::removeProject(ReviewWindow *page) {
-    const int index = m_tabs->indexOf(page);
+    const int index = indexOf(page);
     if (index < 0)
         return;
-    m_tabs->removeTab(index);
+    m_bar->removeTab(index);
+    m_pages->removeWidget(page);
     m_ids.remove(page);
     rebalanceCaches();
     page->m_timer.stop();
     page->deleteLater();
-    if (!m_tabs->count())
+    if (!m_bar->count())
         newTab();
 }
 
 void ProjectTabs::closeEvent(QCloseEvent *event) {
     for (auto *page : projects()) {
         if (page->isDirty()) {
-            m_tabs->setCurrentWidget(page);
+            setCurrent(page);
             if (!page->allowReplace()) {
                 event->ignore();
                 return;

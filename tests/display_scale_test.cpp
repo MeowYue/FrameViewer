@@ -61,7 +61,7 @@ void run() {
     notes.referenceSize = canvas->size();
     const QColor color(247, 21, 91);
     const QPointF dot(notes.referenceSize.width() * .89, notes.referenceSize.height() * .88);
-    notes.frames[0].append({color, 20, {dot}});
+    notes.frames[0].append(fv::PencilStroke{color, 20, {dot}});
     canvas->setAnnotations(notes);
     canvas->setAnnotationFrame(0);
 

@@ -20,7 +20,7 @@ void Annotations::retime(double oldRate, double newRate) {
     if (oldRate == newRate || frames.isEmpty() || !isValidProjectRate(oldRate) || !isValidProjectRate(newRate))
         return;
     const double scale = newRate / oldRate;
-    QMap<int, QVector<PencilStroke>> converted;
+    QMap<int, PencilMarks> converted;
     for (auto it = frames.begin(); it != frames.end(); ++it) {
         const double frame = std::round(it.key() * scale);
         const int key = int(std::clamp(frame, double(std::numeric_limits<int>::min()),
@@ -31,17 +31,32 @@ void Annotations::retime(double oldRate, double newRate) {
     frames = std::move(converted);
 }
 
-QJsonArray pencilStrokesJson(const QVector<PencilStroke> &strokes) {
-    QJsonArray result;
-    for (const auto &stroke : strokes) {
-        QJsonArray points;
-        for (const auto &point : stroke.points) {
-            points.append(point.x());
-            points.append(point.y());
+qsizetype pencilTextCount(const PencilMarks &marks) {
+    return std::count_if(marks.cbegin(), marks.cend(), [](const auto &mark) {
+        return std::holds_alternative<PencilText>(mark);
+    });
+}
+
+QJsonObject pencilMarksJson(const PencilMarks &marks) {
+    QJsonArray strokes, texts;
+    for (qsizetype index = 0; index < marks.size(); ++index) {
+        if (const auto *stroke = std::get_if<PencilStroke>(&marks[index])) {
+            QJsonArray points;
+            for (const auto &point : stroke->points) {
+                points.append(point.x());
+                points.append(point.y());
+            }
+            strokes.append(QJsonObject{{"color", stroke->color.name(QColor::HexArgb)}, {"width", stroke->width},
+                                       {"points", points}});
+        } else {
+            const auto &note = std::get<PencilText>(marks[index]);
+            texts.append(QJsonObject{{"index", index}, {"color", note.color.name(QColor::HexArgb)},
+                                     {"x", note.position.x()}, {"y", note.position.y()},
+                                     {"font_size", note.fontSize}, {"text", note.text}});
         }
-        result.append(QJsonObject{{"color", stroke.color.name(QColor::HexArgb)}, {"width", stroke.width},
-                                  {"points", points}});
     }
+    QJsonObject result{{"strokes", strokes}};
+    if (!texts.isEmpty()) result.insert("texts", texts);
     return result;
 }
 
@@ -51,13 +66,16 @@ QJsonObject writeAnnotations(const Annotations &annotations) {
     QJsonObject object{{"color", settings.color.name(QColor::HexArgb)}, {"width", settings.width},
                        {"ghosting", settings.ghosting}, {"before", settings.before},
                        {"after", settings.after}, {"fade", settings.fade}};
+    if (settings.fontSize != PencilSettings{}.fontSize) object.insert("font_size", settings.fontSize);
     if (!annotations.referenceSize.isEmpty())
         object.insert("referenceSize", QJsonArray{annotations.referenceSize.width(), annotations.referenceSize.height()});
     QJsonArray frames;
     for (auto it = annotations.frames.cbegin(); it != annotations.frames.cend(); ++it) {
         if (it.value().isEmpty())
             continue;
-        frames.append(QJsonObject{{"frame", it.key()}, {"strokes", pencilStrokesJson(it.value())}});
+        auto frame = pencilMarksJson(it.value());
+        frame.insert("frame", it.key());
+        frames.append(frame);
     }
     object.insert("frames", frames);
     return object;
@@ -69,8 +87,55 @@ bool readBrush(const QJsonObject &item, QColor &color, double &width) {
     return color.isValid() && width >= PencilSettings::minWidth && width <= PencilSettings::maxWidth;
 }
 
+bool readMarks(const QJsonObject &item, PencilMarks &marks) {
+    if (!item["strokes"].isArray() || (item.contains("texts") && !item["texts"].isArray())) return false;
+    const auto strokes = item["strokes"].toArray();
+    const auto texts = item["texts"].toArray();
+    const qsizetype total = strokes.size() + texts.size();
+    marks.reserve(total);
+    qsizetype line = 0, text = 0;
+    for (qsizetype i = 0; i < total; ++i) {
+        if (text < texts.size()) {
+            const auto json = texts[text].toObject();
+            const auto position = json["index"].toInteger(-1);
+            if (position < i || position >= total) return false;
+            if (position == i) {
+                const auto color = QColor::fromString(json["color"].toString());
+                const auto fontSize = json["font_size"].toDouble(-1);
+                const auto value = json["text"].toString();
+                if (!color.isValid() || !json["x"].isDouble() || !json["y"].isDouble() ||
+                    !(fontSize > 0) || value.trimmed().isEmpty() ||
+                    value.size() > PencilSettings::maxTextLength) return false;
+                marks.append(PencilText{color, fontSize, {json["x"].toDouble(), json["y"].toDouble()}, value});
+                ++text;
+                continue;
+            }
+        }
+        if (line >= strokes.size()) return false;
+        const auto json = strokes[line++].toObject();
+        PencilStroke stroke;
+        const auto xy = json["points"].toArray();
+        stroke.color = QColor::fromString(json["color"].toString());
+        stroke.width = json["width"].toDouble(-1);
+        if (!stroke.color.isValid() || !(stroke.width > 0) || xy.isEmpty() || xy.size() % 2 != 0)
+            return false;
+        stroke.points.reserve(xy.size() / 2);
+        for (qsizetype p = 0; p < xy.size(); p += 2) {
+            if (!xy[p].isDouble() || !xy[p + 1].isDouble()) return false;
+            stroke.points.append({xy[p].toDouble(), xy[p + 1].toDouble()});
+        }
+        marks.append(std::move(stroke));
+    }
+    return true;
+}
+
 bool readAnnotations(const QJsonObject &object, Annotations &annotations) {
     auto &settings = annotations.settings;
+    if (object.contains("font_size")) {
+        settings.fontSize = object["font_size"].toDouble(-1);
+        if (settings.fontSize < PencilSettings::minFontSize || settings.fontSize > PencilSettings::maxFontSize)
+            return false;
+    }
     settings.before = object["before"].toInt(-1);
     settings.after = object["after"].toInt(-1);
     if (!readBrush(object, settings.color, settings.width) ||
@@ -95,23 +160,7 @@ bool readAnnotations(const QJsonObject &object, Annotations &annotations) {
         if (key < std::numeric_limits<int>::min() || key > std::numeric_limits<int>::max() ||
             !item["strokes"].isArray() || annotations.frames.contains(int(key)))
             return false;
-        auto &strokes = annotations.frames[int(key)];
-        const auto entries = item["strokes"].toArray();
-        strokes.reserve(entries.size());
-        for (const auto &value : entries) {
-            const auto json = value.toObject();
-            PencilStroke stroke;
-            const auto xy = json["points"].toArray();
-            if (!readBrush(json, stroke.color, stroke.width) || xy.isEmpty() || xy.size() % 2 != 0)
-                return false;
-            stroke.points.reserve(xy.size() / 2);
-            for (qsizetype i = 0; i < xy.size(); i += 2) {
-                if (!xy[i].isDouble() || !xy[i + 1].isDouble())
-                    return false;
-                stroke.points.append({xy[i].toDouble(), xy[i + 1].toDouble()});
-            }
-            strokes.append(std::move(stroke));
-        }
+        if (!readMarks(item, annotations.frames[int(key)])) return false;
     }
     return true;
 }
@@ -142,8 +191,16 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
     }
     const bool withAnnotations = !scene.annotations.frames.isEmpty() || !scene.annotations.referenceSize.isEmpty() ||
                                  scene.annotations.settings != PencilSettings{};
+    const bool needsVersion3 = std::any_of(scene.annotations.frames.cbegin(), scene.annotations.frames.cend(),
+        [](const PencilMarks &marks) {
+            return std::any_of(marks.cbegin(), marks.cend(), [](const PencilMark &mark) {
+                const auto *stroke = std::get_if<PencilStroke>(&mark);
+                // MCP widths are in captured image pixels, so reference widths can exceed the old brush limits.
+                return !stroke || stroke->width < PencilSettings::minWidth || stroke->width > PencilSettings::maxWidth;
+            });
+        });
     QJsonObject object{{"format", "FrameViewer"},
-                       {"version", withAnnotations ? 2 : 1},
+                       {"version", needsVersion3 ? 3 : withAnnotations ? 2 : 1},
                        {"clips", clips},
                        {"fps", scene.fps},
                        {"frame", scene.frame},
@@ -155,6 +212,7 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
                        {"loop", scene.loop},
                        {"sound", scene.sound},
                        {"overlapOnly", scene.overlapOnly}};
+    if (!scene.title.isEmpty()) object.insert("title", scene.title);
     if (withAnnotations)
         object.insert("annotations", writeAnnotations(scene.annotations));
     QSaveFile file(path);
@@ -178,12 +236,13 @@ bool loadScene(const QString &path, Scene &scene, QString &error) {
     const auto object = document.object();
     const int version = object.value("version").toInt();
     if (parser.error != QJsonParseError::NoError || object.value("format") != "FrameViewer" ||
-        (version != 1 && version != 2) || !object.value("clips").isArray()) {
+        (version < 1 || version > 3) || !object.value("clips").isArray()) {
         error = QStringLiteral("无法识别此工程文件或工程版本。");
         return false;
     }
     Scene result;
-    if ((version == 2 || object.contains("annotations")) &&
+    result.title = object.value("title").toString().trimmed().left(160);
+    if ((version >= 2 || object.contains("annotations")) &&
         !readAnnotations(object["annotations"].toObject(), result.annotations)) {
         error = QStringLiteral("工程中的手绘标记数据无效。");
         return false;

@@ -1,18 +1,15 @@
 #include "ReviewControl.h"
 #include "ReviewWindow.h"
 #include "ProjectTabs.h"
-#include "mcp/ReviewEndpoint.h"
+#include "ReviewPackage.h"
 
 #include <QApplication>
 #include <QBuffer>
-#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLocalSocket>
 #include <QMap>
-#include <QStandardPaths>
 #include <QTimer>
 #include <cmath>
 #include <limits>
@@ -21,21 +18,9 @@
 namespace fv {
 namespace {
 const QStringList modes{"single", "tiles", "wipe", "overlay"};
-constexpr int maxRequestBytes = 256 * 1024;
 
 QJsonObject success(const QJsonObject &result) { return {{"ok", true}, {"result", result}}; }
 QJsonObject failure(const QString &error) { return {{"ok", false}, {"error", error}}; }
-
-void finish(QLocalSocket &s, const QJsonObject &reply) {
-    s.write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
-#ifdef Q_OS_WIN
-    // DisconnectNamedPipe can discard unread bytes even after the write completes.
-    // The helper closes after reading the newline. Reclaim abandoned requests too.
-    QTimer::singleShot(45000, &s, &QLocalSocket::abort);
-#else
-    s.disconnectFromServer();
-#endif
-}
 
 bool validFile(const QString &path) {
     const QFileInfo info(path);
@@ -89,79 +74,7 @@ QString stageTransforms(const QJsonObject &args, const Scene &scene, QMap<int, C
 }
 } // namespace
 
-ReviewControl::ReviewControl(ProjectTabs &host) : tabs(host) {
-    connect(&server, &QLocalServer::newConnection, this, &ReviewControl::accept);
-    listen();
-}
-
-void ReviewControl::listen() {
-    QString error;
-    if (!prepareReviewEndpoint(error)) {
-        qWarning() << "FrameViewer MCP unavailable:" << error;
-        return;
-    }
-    const auto name = reviewEndpointName();
-    // Windows permits multiple servers on the same pipe. Elect one owner on
-    // both platforms; removing a stale Unix socket is safe only under the lease.
-#ifdef Q_OS_WIN
-    const QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
-    const auto key = QCryptographicHash::hash(name.toUtf8(), QCryptographicHash::Sha256).toHex().left(20);
-    if (!dir.mkpath(".")) {
-        qWarning() << "FrameViewer MCP cannot create the local data directory";
-        return;
-    }
-    const auto lockPath = dir.filePath("review-" + QString::fromLatin1(key) + ".lock");
-#else
-    const auto lockPath = name + ".lock";
-#endif
-    lease = std::make_unique<QLockFile>(lockPath);
-    lease->setStaleLockTime(0);
-    if (!lease->tryLock()) {
-        if (lease->error() == QLockFile::LockFailedError)
-            QTimer::singleShot(2000, this, &ReviewControl::listen);
-        else
-            qWarning() << "FrameViewer MCP cannot acquire its local instance lock";
-        return;
-    }
-#ifndef Q_OS_WIN
-    QLocalServer::removeServer(name);
-#endif
-    server.setSocketOptions(QLocalServer::UserAccessOption);
-    if (!server.listen(name)) {
-        qWarning() << "FrameViewer MCP cannot listen:" << server.errorString();
-        lease.reset();
-    }
-}
-
-void ReviewControl::accept() {
-    while (auto *s = server.nextPendingConnection()) {
-        connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
-        s->setReadBufferSize(maxRequestBytes + 1);
-        auto *deadline = new QTimer(s);
-        deadline->setSingleShot(true);
-        connect(deadline, &QTimer::timeout, s, &QLocalSocket::abort);
-        deadline->start(5000);
-        auto readRequest = [this, s, deadline] {
-            if (!deadline->isActive()) return;
-            if (s->bytesAvailable() > maxRequestBytes) {
-                deadline->stop();
-                finish(*s, failure("Request exceeds 256 KiB."));
-                return;
-            }
-            if (!s->canReadLine()) return;
-            deadline->stop();
-            const auto json = QJsonDocument::fromJson(s->readLine()).object();
-            if (!json["tool"].isString() || !json["arguments"].isObject()) {
-                finish(*s, failure("Expected a tool name and arguments object."));
-                return;
-            }
-            const auto name = json["tool"].toString();
-            dispatch(*s, name.startsWith("tab/") ? name.mid(4) : name, json["arguments"].toObject());
-        };
-        connect(s, &QLocalSocket::readyRead, s, readRequest);
-        readRequest();
-    }
-}
+ReviewControl::ReviewControl(ProjectTabs &host) : tabs(host) {}
 
 QJsonObject ReviewControl::tabList() const {
     QJsonArray items;
@@ -193,10 +106,10 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
         {"mix", sc.mix}, {"clips", clips}};
 }
 
-void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJsonObject &arguments) {
-    auto reject = [&](const QString &error) { finish(socket, failure(error)); };
+void ReviewControl::dispatch(QObject &request, const QString &tool, const QJsonObject &arguments, Reply reply) {
+    auto reject = [&](const QString &error) { reply(failure(error)); };
     if (tool == "list_tabs") {
-        finish(socket, success(tabList()));
+        reply(success(tabList()));
         return;
     }
     auto args = arguments;
@@ -207,7 +120,7 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
         return;
     }
     if (tool == "get_state") {
-        finish(socket, success(state(*project)));
+        reply(success(state(*project)));
         return;
     }
     if (tool == "list_annotations") {
@@ -215,9 +128,10 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
         const auto &marks = project->scene().annotations.frames;
         for (auto it = marks.cbegin(); it != marks.cend(); ++it) {
             if (!it.value().isEmpty())
-                frames.append(QJsonObject{{"frame", it.key()}, {"stroke_count", it.value().size()}});
+                frames.append(QJsonObject{{"frame", it.key()}, {"stroke_count", it.value().size() - pencilTextCount(it.value())},
+                                          {"text_count", pencilTextCount(it.value())}});
         }
-        finish(socket, success({{"tab_id", tabs.idFor(project)}, {"frames", frames}}));
+        reply(success({{"tab_id", tabs.idFor(project)}, {"frames", frames}}));
         return;
     }
     if (QApplication::activeModalWidget()) {
@@ -227,12 +141,12 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
     if (tool == "new_tab") {
         const auto activate = args.value("activate");
         if (!activate.isUndefined() && !activate.isBool()) { reject("activate must be a boolean."); return; }
-        finish(socket, success(state(*tabs.newTab(activate.toBool(true)))));
+        reply(success(state(*tabs.newTab(activate.toBool(true)))));
         return;
     }
     if (tool == "switch_tab") {
         tabs.activateTab(targetId.toString());
-        finish(socket, success(state(*project)));
+        reply(success(state(*project)));
         return;
     }
     if (positioning.value(tabs.idFor(project)) || project->m_canvas->gestureActive()) {
@@ -242,27 +156,35 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
     if (tool == "close_tab") {
         QString error;
         if (!tabs.closeTab(targetId.toString(), false, error)) { reject(error); return; }
-        finish(socket, success(tabList()));
+        reply(success(tabList()));
         return;
     }
     if (tool == "open_project") {
         const auto path = args["path"].toString();
-        if (!validFile(path) || !path.endsWith(".frameview", Qt::CaseInsensitive)) {
-            reject("Expected a readable absolute .frameview file path.");
+        if (!validFile(path) || !isProjectFile(path)) {
+            reject("Expected a readable absolute .frameview or .frameviewpkg file path.");
             return;
         }
         QString error;
         project = tabs.openInTab(path, targetId.isUndefined() ? nullptr : project, error);
         if (!project) { reject(error); return; }
-        finish(socket, success(state(*project)));
+        reply(success(state(*project)));
         return;
     }
     auto &v = *project;
-    if (tool == "save_project") {
-        const QString path = args.contains("path") ? args.value("path").toString() : v.projectPath();
+    if (tool == "rename_tab") {
+        const auto name = args["name"].toString().trimmed();
+        if (name.isEmpty() || name.size() > 160) { reject("Supply a tab name of 1 to 160 characters."); return; }
+        v.renameProject(name);
+    } else if (tool == "add_text_annotation" || tool == "add_stroke_annotation") {
+        QString error;
+        if (!v.addAnnotation(tool, args, error)) { reject(error); return; }
+    } else if (tool == "save_project") {
+        const QString path = args.contains("path") ? args.value("path").toString() :
+                             (v.m_suggestRenamedPath ? v.suggestedProjectPath() : v.projectPath());
         const QFileInfo file(path);
-        if (!file.isAbsolute() || !path.endsWith(".frameview", Qt::CaseInsensitive)) {
-            reject("Supply an absolute .frameview path for the first save or Save As.");
+        if (!file.isAbsolute() || !isProjectFile(path)) {
+            reject("Supply an absolute .frameview or .frameviewpkg path for the first save or Save As.");
             return;
         }
         for (const auto *other : tabs.projects()) {
@@ -273,6 +195,16 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
         }
         if (file.exists() && (v.projectPath().isEmpty() || QFileInfo(v.projectPath()) != file)) {
             reject("Choose a new path for Save As. A different project already exists at this path.");
+            return;
+        }
+        if (isReviewPackage(path)) {
+            v.writePackageAsync(path, [control = QPointer(this), context = QPointer(&request),
+                                       window = QPointer(&v), path, reply = std::move(reply)](bool ok, const QString &error) {
+                if (!control || !context) return;
+                if (!ok) reply(failure(error));
+                else if (window) reply(success(control->state(*window)));
+                else reply(success({{"project", path}, {"closed", true}}));
+            });
             return;
         }
         QString error;
@@ -292,7 +224,7 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
         QStringList files;
         for (const auto &item : paths) {
             const auto path = item.toString();
-            if (!validFile(path) || path.endsWith(".frameview", Qt::CaseInsensitive)) {
+            if (!validFile(path) || isProjectFile(path)) {
                 reject("Expected a readable absolute video file path: " + path);
                 return;
             }
@@ -343,13 +275,13 @@ void ReviewControl::dispatch(QLocalSocket &socket, const QString &tool, const QJ
         for (auto it = updates.cbegin(); it != updates.cend(); ++it)
             v.applyTransform(it.key(), it.value());
     } else if (tool == "seek_frame" || tool == "capture_viewport") {
-        positionForRequest(v, socket, args, tool == "capture_viewport");
+        positionForRequest(v, request, args, tool == "capture_viewport", std::move(reply));
         return;
     } else {
         reject("Unknown review tool: " + tool);
         return;
     }
-    finish(socket, success(state(v)));
+    reply(success(state(v)));
 }
 
 QJsonObject ReviewControl::captureViewport(ReviewWindow &window, int frame, int maxWidth, const QString &pencilMode) const {
@@ -369,39 +301,39 @@ QJsonObject ReviewControl::captureViewport(ReviewWindow &window, int frame, int 
                     {"mimeType", "image/png"}, {"data", QString::fromLatin1(png.toBase64())}});
 }
 
-void ReviewControl::positionForRequest(ReviewWindow &v, QLocalSocket &socket, const QJsonObject &args, bool capture) {
+void ReviewControl::positionForRequest(ReviewWindow &v, QObject &request, const QJsonObject &args, bool capture, Reply reply) {
     const auto frame = capture && !args.contains("frame")
         ? std::optional<int>(v.m_annotationFrame.value_or(v.currentFrame()))
         : integer(args["frame"]);
     const auto width = args.contains("max_width") ? integer(args["max_width"]) : std::optional<int>(1280);
     const QString pencilMode = args.contains("grease_pencil") ? args["grease_pencil"].toString() : QStringLiteral("overlay");
     if (capture && pencilMode != "overlay" && pencilMode != "separate" && pencilMode != "omit") {
-        finish(socket, failure("grease_pencil must be overlay, separate, or omit."));
+        reply(failure("grease_pencil must be overlay, separate, or omit."));
         return;
     }
     if (v.m_canvas->pencilGestureActive()) {
-        finish(socket, failure("Finish the current Grease Pencil stroke and retry."));
+        reply(failure("Finish the current Grease Pencil stroke and retry."));
         return;
     }
     if (!frame || !width || *width < 64 || *width > 2048 || v.m_sources.empty()) {
-        finish(socket, failure("Open media and supply an integer frame and a max_width of 64 to 2048 pixels."));
+        reply(failure("Open media and supply an integer frame and a max_width of 64 to 2048 pixels."));
         return;
     }
 
     v.setPlayback(0);
     const auto tabId = tabs.idFor(&v);
-    positioning.insert(tabId, &socket);
-    auto *poll = new QTimer(&socket);
+    positioning.insert(tabId, &request);
+    auto *poll = new QTimer(&request);
     poll->setInterval(12);
     QElapsedTimer elapsed;
     elapsed.start();
     // Defer seeking until metadata fixes the true mixed-rate timeline range.
-    auto advance = [this, poll, &socket, tabId, capture, frame = *frame, width = *width, pencilMode, elapsed,
+    auto advance = [this, poll, reply = std::move(reply), tabId, capture, frame = *frame, width = *width, pencilMode, elapsed,
                     revision = v.m_reviewRevision, sought = false]() mutable {
-        auto done = [&](const QJsonObject &reply) {
+        auto done = [&](const QJsonObject &result) {
             poll->stop();
             positioning.remove(tabId);
-            finish(socket, reply);
+            reply(result);
         };
         auto *project = tabs.findProject(tabId);
         if (!project) { done(failure("The requested tab was closed.")); return; }
@@ -429,7 +361,7 @@ void ReviewControl::positionForRequest(ReviewWindow &v, QLocalSocket &socket, co
         if (v.m_renderDirty || v.m_annotationFrame != frame) return;
         done(capture ? captureViewport(v, frame, width, pencilMode) : success(state(v)));
     };
-    connect(poll, &QTimer::timeout, &socket, std::move(advance));
+    connect(poll, &QTimer::timeout, &request, std::move(advance));
     poll->start();
 }
 } // namespace fv

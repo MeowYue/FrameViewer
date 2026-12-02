@@ -636,14 +636,20 @@ QWidget *ReviewWindow::buildPencilInspector() {
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(14, 14, 14, 14);
     layout->setSpacing(9);
-    layout->addWidget(label("画笔 · Grease Pencil", "heading"));
+    layout->addWidget(label("标注 · Grease Pencil", "heading"));
+    auto *markType = new QComboBox;
+    markType->setObjectName("pencilMarkType");
+    markType->setAccessibleName("标注工具");
+    markType->addItems({"画线", "文字"});
+    layout->addWidget(markType);
     auto *brush = new QGridLayout;
     brush->addWidget(label("颜色", "muted"), 0, 0);
-    brush->addWidget(label("粗细", "muted"), 0, 1);
+    auto *sizeLabel = label("粗细", "muted");
+    brush->addWidget(sizeLabel, 0, 1);
     m_pencilColor = new QPushButton;
     m_pencilColor->setObjectName("pencilColor");
-    m_pencilColor->setAccessibleName("画笔颜色");
-    m_pencilColor->setToolTip("选择下一笔的颜色");
+    m_pencilColor->setAccessibleName("标注颜色");
+    m_pencilColor->setToolTip("选择新标注的颜色");
     brush->addWidget(m_pencilColor, 1, 0);
     m_pencilWidth = new DragSpinBox<QDoubleSpinBox>;
     m_pencilWidth->setObjectName("pencilWidth");
@@ -655,13 +661,30 @@ QWidget *ReviewWindow::buildPencilInspector() {
     m_pencilWidth->setSuffix(" px");
     m_pencilWidth->setKeyboardTracking(false);
     m_pencilWidth->setAlignment(Qt::AlignRight);
-    brush->addWidget(m_pencilWidth, 1, 1);
+    auto *sizes = new QStackedWidget;
+    sizes->addWidget(m_pencilWidth);
+    m_fontSize = new DragSpinBox<QDoubleSpinBox>;
+    m_fontSize->setObjectName("pencilFontSize");
+    m_fontSize->setAccessibleName("文字字号");
+    m_fontSize->setToolTip("按工程画布的像素设置文字字号");
+    m_fontSize->setRange(PencilSettings::minFontSize, PencilSettings::maxFontSize);
+    m_fontSize->setSuffix(" px");
+    m_fontSize->setDecimals(1);
+    m_fontSize->setKeyboardTracking(false);
+    m_fontSize->setAlignment(Qt::AlignRight);
+    sizes->addWidget(m_fontSize);
+    brush->addWidget(sizes, 1, 1);
+    connect(markType, &QComboBox::currentIndexChanged, this, [this, sizes, sizeLabel](int index) {
+        sizes->setCurrentIndex(index);
+        sizeLabel->setText(index == 1 ? "字号" : "粗细");
+        m_canvas->setPencilTextMode(index == 1);
+    });
     brush->setColumnStretch(0, 1);
     brush->setColumnStretch(1, 1);
     layout->addLayout(brush);
-    m_pencilUndo = new QPushButton("撤销本帧上一笔");
+    m_pencilUndo = new QPushButton("撤销本帧上个标注");
     m_pencilUndo->setObjectName("pencilUndo");
-    m_pencilUndo->setToolTip("撤销当前画面最后绘制的一笔 · " +
+    m_pencilUndo->setToolTip("撤销当前画面最后添加的标注 · " +
                              QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText));
     layout->addWidget(m_pencilUndo);
     connect(m_pencilUndo, &QPushButton::clicked, this, &ReviewWindow::undoPencilStroke);
@@ -715,6 +738,8 @@ QWidget *ReviewWindow::buildPencilInspector() {
     });
     connect(m_pencilWidth, &QDoubleSpinBox::valueChanged, this,
             [change](double width) { change(&PencilSettings::width, width); });
+    connect(m_fontSize, &QDoubleSpinBox::valueChanged, this,
+            [change](double size) { change(&PencilSettings::fontSize, size); });
     connect(m_ghosting, &QCheckBox::toggled, this, [change, options](bool on) {
         options->setEnabled(on);
         change(&PencilSettings::ghosting, on);
@@ -741,6 +766,7 @@ void ReviewWindow::syncPencilControls() {
     m_pencilColor->setIcon(QIcon(swatch));
     m_pencilColor->setText(settings.color.name().toUpper());
     m_pencilWidth->setValue(settings.width);
+    m_fontSize->setValue(settings.fontSize);
     m_ghosting->setChecked(settings.ghosting);
     m_ghostBefore->setValue(settings.before);
     m_ghostAfter->setValue(settings.after);
@@ -825,6 +851,7 @@ void ReviewWindow::buildMenus() {
     m_fileMenu->addSeparator();
     m_fileMenu->addAction("保存工程", QKeySequence::Save, this, [this] { saveDialog(); });
     m_fileMenu->addAction("工程另存为…", QKeySequence::SaveAs, this, [this] { saveDialog(true); });
+    m_fileMenu->addAction("另存为审阅包（含原始视频）…", this, [this] { saveDialog(true, true); });
     auto *play = makeMenu("播放");
     play->addAction("播放 / 暂停", QKeySequence(Qt::Key_Space), this,
                     [this] { setPlayback(m_direction ? 0 : 1); });
@@ -856,7 +883,7 @@ void ReviewWindow::buildMenus() {
     view->addAction("逐帧工具", QKeySequence("A"), this, [this] { setTool(ViewportTool::Scrub); });
     view->addAction("选取与变换工具", QKeySequence("V"), this, [this] { setTool(ViewportTool::Transform); });
     view->addAction("画笔工具", QKeySequence("B"), this, [this] { setTool(ViewportTool::Pencil); });
-    m_pencilUndoAction = new QAction("撤销本帧上一笔", this);
+    m_pencilUndoAction = new QAction("撤销本帧上个标注", this);
     m_pencilUndoAction->setShortcut(QKeySequence::Undo);
     m_pencilUndoAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     m_canvas->addAction(m_pencilUndoAction);
@@ -906,7 +933,7 @@ void ReviewWindow::buildMenus() {
             "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"
             "工具栏最右侧的按钮可收起或展开检查器。\n\n"
             "B 画笔工具　在当前工程帧上拖动绘制。检查器可设置笔色、粗细和前后帧残影。"
-            "在画布上按 ⌘Z / Ctrl+Z 撤销本帧上一笔。笔迹随工程保存。\n\n"
+            "在画布上按 ⌘Z / Ctrl+Z 撤销本帧上个标注。笔迹随工程保存。\n\n"
             "入点与出点均包含该素材帧。「距起点 Offset」指定从时间线起点到素材起播的工程帧数。起播前保持入点帧且静音。"
             "也可切到「起始工程帧」输入绝对帧号。指定素材帧后点击「对齐到播放头」，即可对"
             "齐两个动作。\n\n"
