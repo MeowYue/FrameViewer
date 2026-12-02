@@ -110,6 +110,7 @@ final class ReviewLibrary: ObservableObject {
     private let defaults = UserDefaults.standard
     private var listID = UUID()
     private var pollID: UUID?
+    private var requestedReview: String?
     private var transferID: UUID?
     private var downloadTask: Task<Void, Never>?
     private var started = false
@@ -181,7 +182,11 @@ final class ReviewLibrary: ObservableObject {
         }
     }
     func isLocal(_ review: LocalReview) -> Bool { saved.contains { $0.id == review.id } }
+    func keepOpenRequest(for visibleID: String?) {
+        if requestedReview != visibleID { requestedReview = nil }
+    }
     func open(_ review: LocalReview) {
+        requestedReview = review.id
         if isLocal(review) { opened = review; return }
         guard transfer == nil else { return }
         let id = UUID()
@@ -202,17 +207,23 @@ final class ReviewLibrary: ObservableObject {
                     saved.append(review)
                     saved.sort { $0.item.submittedAt > $1.item.submittedAt }
                 }
-                if transferID == id && !Task.isCancelled { opened = review }
+                if transferID == id && requestedReview == review.id && !Task.isCancelled { opened = review }
             } catch {
                 if transferID == id && !Task.isCancelled { transferError = error.localizedDescription }
             }
             if transferID == id { transfer = nil; transferID = nil; downloadTask = nil }
         }
     }
-    func cancelDownload() { downloadTask?.cancel(); downloadTask = nil; transferID = nil; transfer = nil }
+    func cancelDownload() { requestedReview = nil; downloadTask?.cancel(); downloadTask = nil; transferID = nil; transfer = nil }
     func returnIP(for review: LocalReview) -> String {
-        review.item.sourceIP ?? defaults.string(forKey: returnKey(review.scope)) ?? ""
+        let sender = review.item.sourceIP.flatMap { try? routeIP($0) }
+        return defaults.string(forKey: returnKey(review.scope, sender)) ?? sender ?? ""
     }
-    func remember(_ target: String, for scope: MirrorScope) { defaults.set(target, forKey: returnKey(scope)) }
-    private func returnKey(_ scope: MirrorScope) -> String { "returnIP.\(scope.server.absoluteString).\(scope.target)" }
+    func remember(_ target: String, for review: LocalReview) {
+        let sender = review.item.sourceIP.flatMap { try? routeIP($0) }
+        defaults.set(target, forKey: returnKey(review.scope, sender))
+    }
+    private func returnKey(_ scope: MirrorScope, _ sender: String?) -> String {
+        "returnIP.\(scope.server.absoluteString).\(scope.target).\(sender ?? "")"
+    }
 }

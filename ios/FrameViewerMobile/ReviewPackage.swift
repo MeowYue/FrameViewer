@@ -146,16 +146,16 @@ enum ReviewPackage {
               manifest.assets.count <= 4096, s.clips.count <= 4096,
               (s.metadata?.note?.utf16.count ?? 0) <= 4096 else { throw PackageError.invalid("工程属性") }
         var size: Int64 = 0
-        var members = Set<String>()
+        var members = Set<Data>()
         for (i, a) in manifest.assets.enumerated() {
             let name = a.name
             guard isPortableMemberName(name), a.bytes >= 0, a.bytes <= maxSize - size else {
                 throw PackageError.invalid("素材清单")
             }
             size += a.bytes
-            members.insert(member(i, a))
+            members.insert(Data(member(i, a).utf8))
         }
-        guard Set(s.clips.map(\.path)) == members else { throw PackageError.invalid("素材引用") }
+        guard Set(s.clips.map { Data($0.path.utf8) }) == members else { throw PackageError.invalid("素材引用") }
         for clip in s.clips {
             guard abs(Double(clip.offset ?? 0)) <= 100_000_000,
                   (clip.in ?? 0) >= 0, (clip.out ?? -1) >= -1,
@@ -164,11 +164,18 @@ enum ReviewPackage {
                   abs(clip.transform?.x ?? 0) <= 10000, abs(clip.transform?.y ?? 0) <= 10000
             else { throw PackageError.invalid("剪辑设置") }
         }
+        if s.version >= 2 && s.annotations == nil { throw PackageError.invalid("标注设置") }
         if let p = s.annotations {
-            if !p.frames.isEmpty {
-                guard let r = p.referenceSize, r.count == 2, r.allSatisfy({ (1...1e8).contains($0) }) else {
+            guard (0...1000).contains(p.before), (0...1000).contains(p.after),
+                  (0.25...256).contains(p.width), (1...1024).contains(p.font_size ?? 24) else {
+                throw PackageError.invalid("画笔或洋葱皮设置")
+            }
+            if let r = p.referenceSize {
+                guard r.count == 2, r.allSatisfy({ (1...1e8).contains($0) }) else {
                     throw PackageError.invalid("标注参考画布")
                 }
+            } else if !p.frames.isEmpty {
+                throw PackageError.invalid("标注参考画布")
             }
             var indices = Set<Int>()
             for frame in p.frames {

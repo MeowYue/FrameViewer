@@ -120,12 +120,12 @@
 		};
 		000000000000000000000028 = {
 			isa = XCBuildConfiguration;
-			buildSettings = { GENERATE_INFOPLIST_FILE = YES; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = FrameViewerMobile; };
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1; TEST_TARGET_NAME = FrameViewerMobile; };
 			name = Debug;
 		};
 		000000000000000000000029 = {
 			isa = XCBuildConfiguration;
-			buildSettings = { GENERATE_INFOPLIST_FILE = YES; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = FrameViewerMobile; };
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1; TEST_TARGET_NAME = FrameViewerMobile; };
 			name = Release;
 		};
 		000000000000000000000007 = {
@@ -200,7 +200,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				OTHER_LDFLAGS = ("$(inherited)", "-lz"); };
@@ -223,7 +223,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				OTHER_LDFLAGS = ("$(inherited)", "-lz"); };

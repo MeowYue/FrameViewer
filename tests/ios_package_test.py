@@ -134,6 +134,10 @@ def run(work):
         invalid["assets"][0]["name"] = name
         invalid["scene"]["clips"][0]["path"] = "media/0/" + name
         variants["unsafe " + name] = archive_with_manifest(original_pkg, invalid, start)
+    mismatched = copy.deepcopy(original_manifest)
+    mismatched["assets"][0]["name"] = "café.mov"
+    mismatched["scene"]["clips"][0]["path"] = "media/0/cafe\u0301.mov"
+    variants["non-NFC clip reference"] = archive_with_manifest(original_pkg, mismatched, start)
     canary = work / "escape"
     canary.write_bytes(b"unchanged")
     malformed = work / "malformed.frameviewpkg"

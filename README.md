@@ -1,6 +1,6 @@
 # FrameViewer
 
-用于动画、镜头和版本对比的逐帧播放器。桌面端支持 macOS 和 Windows，iPhone / iPad 可从交换服务器镜像桌面收件列表，并在手机上批注、发回工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建)、[macOS 构建](#macos-构建) 或 [iOS 审阅](#ios-审阅)。
+用于动画、镜头和版本对比的逐帧播放器。桌面端支持 macOS 和 Windows，iPhone 可从交换服务器镜像桌面收件列表，并在手机上批注、发回工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建)、[macOS 构建](#macos-构建) 或 [iOS 审阅](#ios-审阅)。
 
 打包后，Windows 运行 `dist/FrameViewer-win64/FrameViewer.exe`，Mac 双击 `dist/FrameViewer.app`。从文件菜单打开 [compare.frameview](<ExampleVideos/compare.frameview>)，即可在同一条 60 fps 时间线上审阅 24 fps 和 60 fps 两版素材。
 
@@ -63,11 +63,9 @@ Agent 可以在桌面端或交换服务器的 MCP 中直接调用 `get_review_ki
 
 ## iOS 审阅
 
-1. 在 Mac 上用 Xcode 打开 [FrameViewerMobile.xcodeproj](ios/FrameViewerMobile.xcodeproj)，选择 `FrameViewerMobile` scheme 和 iPhone 或 iPad 模拟器，点击运行。目标系统为 iOS / iPadOS 17 或更高版本。真机开发签名可在 Signing & Capabilities 中选择自己的 Team。
-2. 在连接设置中填写 **0.7 或更新版本的交换服务器**地址、服务器令牌和**要镜像的桌面审阅机 IP**。桌面「关于 → 审阅交换服务器」可复制本机收件 IP。应用在前台刷新列表，显示服务器的提交时间。点一条记录即可下载并校验原片，下载后可以离线打开。
-3. 在播放器中播放、拖时间线或逐帧步进，通过右上角信息按钮查看工程备注。用画笔或点选文字工具在当前帧批注，完成后自动保存在手机。点「发回」核对制作端收件 IP，通过交换服务器发送包含原片及逐帧批注的新工程包。制作端打开后，Agent 可用桌面播放器 MCP 读取笔迹坐标和文字原文。
-
-手机列表包含通过该交换服务器投递的审阅，直接上传给桌面播放器的包只保存在桌面。移动端使用 AVFoundation 解码本地视频，素材格式支持取决于 iOS 设备。服务器按原包字节计入磁盘额度。[镜像接口、保留与升级](exchange/README.md)
+1. 在 Xcode 27.2 打开 iOS 工程，选择 `FrameViewerMobile` scheme 和 iPhone Duo 模拟器，展开内屏体验两栏布局。应用面向 iOS 17 或更新版本的 iPhone。真机运行时，在 Signing & Capabilities 中选择开发团队和可用的 Bundle Identifier。[iOS 工程](ios/FrameViewerMobile.xcodeproj)
+2. 在「审阅库」连接设置中填写 **0.7 或更新版本的交换服务器**地址、服务器令牌和目标桌面审阅机 IP。该 IP 可从桌面「关于 → 审阅交换服务器」复制。左栏选中稿件，在右栏核对提交时间、包大小和目标地址，再点「下载并打开审阅」。下载后可从「已下载」离线打开。[镜像接口与保留规则](exchange/README.md)
+3. 在展开内屏的横向布局中，左侧画布和时间线用于对比与逐帧定位，右侧工具可给当前帧加画笔或文字批注。点「发回」核对制作端收件 IP。交换服务器收到含原片、工程备注和新批注的工程包后返回新的审阅 ID。制作端打开这份包，即可在桌面或通过播放器 MCP 查看画面与批注。[iPhone 操作与端到端测试](ios/README.md)
 
 ## 让 Codex 查看对比画面
 

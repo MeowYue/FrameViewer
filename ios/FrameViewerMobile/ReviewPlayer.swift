@@ -104,111 +104,82 @@ struct ReviewPlayer: View {
     @State private var error: String?
     @State private var scrubStart: Int?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.dismiss) private var dismiss
     let onSend: (ReviewProject) -> Void
 
     init(project: ReviewProject, onSend: @escaping (ReviewProject) -> Void) {
         _review = State(initialValue: project)
+        if let marks = project.scene.annotations {
+            _brush = State(initialValue: marks.color)
+            _lineWidth = State(initialValue: marks.width)
+            _fontSize = State(initialValue: marks.font_size ?? 28)
+        }
         self.onSend = onSend
     }
 
     var body: some View {
-        GeometryReader { container in
-            let landscape = container.size.width > container.size.height * 1.3
-            let reference = review.scene.annotations?.referenceSize
-            let aspect = reference.flatMap { $0.count == 2 ? $0[0] / $0[1] : nil } ?? 16.0 / 9
-            VStack(spacing: landscape ? 4 : 14) {
-                GeometryReader { geo in
-                    let w = min(geo.size.width, geo.size.height * aspect)
-                    let size = CGSize(width: w, height: w / aspect)
-                    ZStack {
-                        Color(red: 0.076, green: 0.071, blue: 0.070)
-                        ZStack {
-                            ReviewPictures(timeline: timeline, scene: review.scene, canvas: size)
-                            ReviewMarkup(review: review, frame: timeline.frame, tool: tool, color: brush, width: lineWidth,
-                                         fontSize: fontSize, showGhosts: ghosts, onBegin: { timeline.seek(timeline.frame) },
-                                         onChange: save)
-                            if tool == .view {
-                                Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 4)
-                                    .onChanged { value in
-                                        let start = scrubStart ?? timeline.frame
-                                        scrubStart = start
-                                        let target = min(timeline.last, max(timeline.first, start + Int(value.translation.width / 8)))
-                                        if timeline.playing || target != timeline.frame { timeline.seek(target) }
-                                    }
-                                    .onEnded { _ in scrubStart = nil })
-                            }
-                            if timeline.loading { ProgressView().tint(.white).allowsHitTesting(false) }
-                        }.frame(width: size.width, height: size.height).clipped()
-                    }
-                }
-                .frame(maxHeight: landscape ? .infinity : min(container.size.height * 0.60, container.size.width / aspect))
-                VStack(spacing: landscape ? 2 : 10) {
-                    HStack {
-                        Text("帧 \(timeline.frame)").font(.system(.body, design: .monospaced).weight(.semibold))
-                            .accessibilityIdentifier("review.frame")
-                        Spacer()
-                        Text("\(timeline.fps.formatted(.number.precision(.fractionLength(0...3)))) fps")
-                            .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
-                        control("上一帧", icon: "backward.frame") { timeline.seek(timeline.frame - 1) }
-                        control(timeline.playing ? "暂停" : "播放", icon: timeline.playing ? "pause.fill" : "play.fill") {
-                            tool = .view
-                            timeline.toggle()
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 570 && !typeSize.isAccessibilitySize
+            let sideways = wide && geometry.size.width > geometry.size.height
+            VStack(spacing: 0) {
+                header
+                Divider()
+                if sideways {
+                    HStack(alignment: .top, spacing: 0) {
+                        VStack(spacing: 0) {
+                            stage
+                            frameRuler.padding(.horizontal, 18).padding(.vertical, 10)
                         }
-                        control("下一帧", icon: "forward.frame") { timeline.seek(timeline.frame + 1) }
-                        Slider(value: Binding(get: { Double(timeline.frame) }, set: { timeline.seek(Int($0.rounded())) }),
-                               in: Double(timeline.first)...Double(max(timeline.first + 1, timeline.last)), step: 1)
-                            .accessibilityLabel("工程时间线")
-                            .disabled(timeline.last <= timeline.first)
-                    }.disabled(timeline.loading)
-                    HStack(spacing: 8) {
-                        toolButton(.view, "查看", "hand.point.up.left")
-                        toolButton(.pen, "画笔", "pencil.tip")
-                        toolButton(.text, "文字", "textformat")
-                        Spacer()
-                        control("批注样式", icon: "slider.horizontal.3") { styleSheet = true }
-                        control("撤销本帧最后一条批注", icon: "arrow.uturn.backward") {
-                            guard var doc = review.scene.annotations else { return }
-                            doc.undoLast(at: timeline.frame)
-                            save(doc)
-                        }.disabled(!(review.scene.annotations?.frames.contains { $0.frame == timeline.frame } ?? false))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Divider()
+                        VStack(spacing: 0) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    transport
+                                    Divider()
+                                    markupControls
+                                    markedFrames
+                                }.padding(16)
+                            }
+                            sendButton.padding([.horizontal, .bottom], 14)
+                        }
+                        .frame(width: min(234, max(196, geometry.size.width * 0.25)))
+                        .background(Palette.card)
                     }
-                }
-                .padding(.horizontal, landscape ? 12 : 18).padding(.bottom, landscape ? 0 : 10)
-                if !landscape {
-                    let marked = (review.scene.annotations?.frames ?? []).map(\.frame).sorted()
-                    if !marked.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("已批注帧").font(.subheadline.weight(.semibold))
-                            ScrollView(.horizontal) {
-                                LazyHStack {
-                                    ForEach(marked, id: \.self) { f in
-                                        Button { timeline.seek(f) } label: {
-                                            Text("\(f)").font(.body.monospacedDigit())
-                                                .padding(.horizontal, 12).frame(minHeight: 36)
-                                                .background(timeline.frame == f ? Palette.wash : Palette.card, in: Capsule())
-                                        }.accessibilityLabel("转到批注帧 \(f)")
-                                    }
-                                }
-                            }.scrollIndicators(.hidden)
-                        }.padding(.horizontal, 18)
-                    }
-                    Spacer(minLength: 0)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            stage.frame(height: min(geometry.size.height * 0.56, geometry.size.width / referenceAspect))
+                            frameRuler.padding(.horizontal, wide ? 22 : 16).padding(.vertical, 9)
+                            Divider()
+                            if wide {
+                                HStack(alignment: .top, spacing: 20) {
+                                    VStack(alignment: .leading, spacing: 16) {
+                                        transport
+                                        markedFrames
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                    Divider()
+                                    VStack(alignment: .leading, spacing: 14) {
+                                        markupControls
+                                        sendButton
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                }.padding(22)
+                            } else {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    transport
+                                    markupControls
+                                    markedFrames
+                                    sendButton
+                                }.padding(16)
+                            }
+                        }
+                    }.scrollBounceBehavior(.basedOnSize)
                 }
             }
         }
         .background(Palette.paper).foregroundStyle(Palette.ink).tint(Palette.accent)
-        .navigationTitle(review.title).navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { infoSheet = true } label: { Image(systemName: "info.circle") }.accessibilityLabel("工程备注")
-                Button("发回", systemImage: "paperplane") {
-                    timeline.stop()
-                    onSend(review)
-                }.accessibilityIdentifier("review.send")
-            }
-        }
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $infoSheet) {
             NavigationStack {
                 ScrollView { Text(review.note.isEmpty ? "这个工程没有填写备注。" : review.note)
@@ -246,22 +217,193 @@ struct ReviewPlayer: View {
         .onDisappear { timeline.stop() }
         .onChange(of: scenePhase) { _, phase in if phase != .active { timeline.stop() } }
     }
+    private var header: some View {
+        HStack(spacing: 12) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.backward").font(.headline).frame(width: 44, height: 44)
+            }.accessibilityLabel("返回审阅库")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(review.title).font(.headline).lineLimit(2)
+                Text(compareDescription).font(.caption).foregroundStyle(Palette.muted)
+            }
+            Spacer(minLength: 2)
+            Button { infoSheet = true } label: {
+                Label("工程备注", systemImage: "text.alignleft")
+                    .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+            }.buttonStyle(.plain)
+        }
+        .padding(.leading, 4).padding(.trailing, 16).padding(.vertical, 4)
+        .background(Palette.card)
+    }
+
+    private var compareDescription: String {
+        let count = review.scene.clips.count
+        if count <= 1 { return "单路审阅" }
+        let mode = switch review.scene.mode ?? 1 {
+        case 0: "单路"
+        case 2: "划像对比"
+        case 3: "叠加对比"
+        default: "平铺对比"
+        }
+        return "\(mode) · \(count) 个素材"
+    }
+
+    private var referenceAspect: CGFloat {
+        guard let size = review.scene.annotations?.referenceSize, size.count == 2,
+              size[0] > 0, size[1] > 0 else { return 16.0 / 9 }
+        return size[0] / size[1]
+    }
+
+    private var stage: some View {
+        GeometryReader { proxy in
+            let width = min(proxy.size.width, proxy.size.height * referenceAspect)
+            let size = CGSize(width: width, height: width / referenceAspect)
+            ZStack {
+                Color(red: 0.076, green: 0.071, blue: 0.070)
+                ZStack {
+                    ReviewPictures(timeline: timeline, scene: review.scene, canvas: size)
+                    ReviewMarkup(review: review, frame: timeline.frame, tool: tool, color: brush, width: lineWidth,
+                                 fontSize: fontSize, showGhosts: ghosts, onBegin: { timeline.seek(timeline.frame) },
+                                 onChange: save)
+                    if tool == .view {
+                        Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 4)
+                            .onChanged { value in
+                                let start = scrubStart ?? timeline.frame
+                                scrubStart = start
+                                let target = min(timeline.last, max(timeline.first, start + Int(value.translation.width / 8)))
+                                if timeline.playing || target != timeline.frame { timeline.seek(target) }
+                            }
+                            .onEnded { _ in scrubStart = nil })
+                    }
+                    if timeline.loading { ProgressView().tint(.white).allowsHitTesting(false) }
+                }.frame(width: size.width, height: size.height).clipped()
+            }
+        }
+    }
+
+    private var frameRuler: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text("帧 \(timeline.frame)").font(.system(.title3, design: .monospaced).weight(.semibold))
+                    .accessibilityIdentifier("review.frame")
+                Spacer()
+                Text("\(timeline.fps.formatted(.number.precision(.fractionLength(0...3)))) fps")
+                    .font(.subheadline.monospacedDigit()).foregroundStyle(Palette.muted)
+            }
+            Slider(value: Binding(get: { Double(timeline.frame) }, set: { timeline.seek(Int($0.rounded())) }),
+                   in: Double(timeline.first)...Double(max(timeline.first + 1, timeline.last)), step: 1)
+                .accessibilityLabel("工程时间线").disabled(timeline.loading || timeline.last <= timeline.first)
+            HStack {
+                Text(String(timeline.first))
+                Spacer()
+                Text(String(timeline.last))
+            }.font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
+        }
+    }
+
+    private var transport: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("播放").font(.headline)
+            HStack(spacing: 4) {
+                transportButton("上一帧", icon: "backward.frame") { timeline.seek(timeline.frame - 1) }
+                transportButton(timeline.playing ? "暂停" : "播放", icon: timeline.playing ? "pause.fill" : "play.fill") {
+                    tool = .view
+                    timeline.toggle()
+                }
+                transportButton("下一帧", icon: "forward.frame") { timeline.seek(timeline.frame + 1) }
+            }.padding(3).background(Palette.wash.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .disabled(timeline.loading)
+    }
+
+    private func transportButton(_ label: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(label)
+    }
+
+    private var markupControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("批注").font(.headline).accessibilityIdentifier("review.tools")
+            HStack(spacing: 2) {
+                toolButton(.view, "查看", "hand.point.up.left")
+                toolButton(.pen, "画笔", "pencil.tip")
+                toolButton(.text, "文字", "text.bubble")
+            }
+            Button { styleSheet = true } label: {
+                HStack(spacing: 8) {
+                    Circle().fill(Color(uiColor: UIColor(reviewHex: brush)))
+                        .overlay(Circle().stroke(Palette.muted.opacity(0.55))).frame(width: 15, height: 15)
+                    Text("批注样式")
+                    Spacer()
+                    Image(systemName: "chevron.forward").font(.caption)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).font(.subheadline)
+            Button {
+                guard var doc = review.scene.annotations else { return }
+                doc.undoLast(at: timeline.frame)
+                save(doc)
+            } label: {
+                Label("撤销本帧批注", systemImage: "arrow.uturn.backward").frame(minHeight: 44)
+            }.font(.subheadline).accessibilityLabel("撤销本帧最后一条批注")
+                .disabled(!(review.scene.annotations?.frames.contains { $0.frame == timeline.frame } ?? false))
+        }
+    }
+
+    @ViewBuilder private var markedFrames: some View {
+        let marked = (review.scene.annotations?.frames ?? []).map(\.frame).sorted()
+        if !marked.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("已批注帧").font(.subheadline.weight(.semibold))
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 4) {
+                        ForEach(marked, id: \.self) { frame in
+                            Button { timeline.seek(frame) } label: {
+                                Text(String(frame)).font(.subheadline.monospacedDigit())
+                                    .padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
+                                    .background(timeline.frame == frame ? Palette.wash : Palette.paper, in: RoundedRectangle(cornerRadius: 9))
+                            }.buttonStyle(.plain).accessibilityLabel("转到批注帧 \(frame)")
+                        }
+                    }
+                }.scrollIndicators(.hidden)
+            }
+        }
+    }
+
+    private var sendButton: some View {
+        Button {
+            timeline.stop()
+            onSend(review)
+        } label: {
+            Label("发回制作端", systemImage: "paperplane.fill")
+                .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(Palette.accent, in: RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(.plain).accessibilityIdentifier("review.send")
+    }
+
     private func save(_ document: PencilDocument) {
         do { review = try review.saving(document) } catch { self.error = error.localizedDescription }
     }
-    private func control(_ label: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: icon).frame(minWidth: 34, minHeight: 40) }
-            .accessibilityLabel(label)
-    }
+
     private func toolButton(_ choice: MarkupTool, _ title: String, _ icon: String) -> some View {
         Button {
             timeline.seek(timeline.frame)
             tool = choice
-        } label: { Label(title, systemImage: icon).font(.subheadline.weight(.medium))
-                .padding(.horizontal, 9).frame(minHeight: 38)
-                .background(tool == choice ? Palette.accent.opacity(0.13) : .clear, in: Capsule()) }
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                Text(title).font(.caption.weight(.medium))
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .foregroundStyle(tool == choice ? Palette.accent : Palette.ink)
+            .background(tool == choice ? Palette.wash : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(title)
+            .accessibilityAddTraits(tool == choice ? .isSelected : [])
             .accessibilityIdentifier("review.tool." + title)
     }
+
 }
 
 extension UIColor {

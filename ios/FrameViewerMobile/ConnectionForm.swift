@@ -17,7 +17,7 @@ struct ConnectionForm: View {
                 Section {
                     TextField("服务器 IP 或 HTTPS 地址", text: $server)
                         .keyboardType(.URL).accessibilityIdentifier("serverAddress")
-                    SecureField("服务器令牌", text: $token).privacySensitive()
+                    SecureField("服务器令牌", text: $token).privacySensitive().textContentType(.oneTimeCode)
                         .accessibilityIdentifier("serverToken")
                 } header: { Text("交换服务器") } footer: {
                     Text("裸 IP 默认使用 45782 端口。HTTP 连接适用于可信局域网或加密 VPN。")
@@ -173,7 +173,7 @@ struct ReturnReviewForm: View {
                         Task { @MainActor in if stage != nil && receipt == nil { stage = label; percent = value } }
                     }
                     receipt = id
-                    library.remember(ip, for: review.scope)
+                    library.remember(ip, for: review)
                 } catch { self.error = error.localizedDescription }
                 stage = nil; percent = nil
             }

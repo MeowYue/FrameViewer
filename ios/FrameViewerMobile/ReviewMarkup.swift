@@ -150,7 +150,7 @@ private struct MarkupTextEditor: View {
                 Spacer()
                 Button("取消", action: onCancel).accessibilityIdentifier("markupTextCancel")
                 Button("添加") { onSave(text) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).foregroundStyle(.white)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text.utf16.count > 4096)
                     .accessibilityIdentifier("markupTextSave")
             }
@@ -178,18 +178,17 @@ private struct MarkupSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> InkView { InkView() }
     func updateUIView(_ view: InkView, context: Context) { view.surface = self }
 
-    final class InkView: UIView {
+    final class InkView: UIView, UIGestureRecognizerDelegate {
         var surface: MarkupSurface? {
             didSet {
                 if oldValue?.project != surface?.project || oldValue?.frame != surface?.frame ||
-                   oldValue?.tool != surface?.tool || oldValue?.geometry != surface?.geometry {
-                    if touch != nil { NSLog("FVInkQA change cancelled active gesture") }
-                    cancel()
-                }
+                   oldValue?.tool != surface?.tool || oldValue?.geometry != surface?.geometry { cancel() }
+                penContact.isEnabled = surface?.tool == .pen
                 setNeedsDisplay()
             }
         }
         private let preview = CAShapeLayer()
+        private let penContact = UILongPressGestureRecognizer()
         private var touch: UITouch?
         private var path = CGMutablePath()
         private var points: [Double] = []
@@ -203,6 +202,14 @@ private struct MarkupSurface: UIViewRepresentable {
             backgroundColor = .clear
             clipsToBounds = true
             isMultipleTouchEnabled = false
+            // Claim a drawing contact at touch-down. Otherwise the navigation controller's
+            // full-screen back swipe can cancel a horizontal stroke partway through.
+            penContact.minimumPressDuration = 0
+            penContact.cancelsTouchesInView = false
+            penContact.delaysTouchesEnded = false
+            penContact.delegate = self
+            penContact.isEnabled = false
+            addGestureRecognizer(penContact)
             accessibilityIdentifier = "reviewMarkupCanvas"
             accessibilityLabel = "逐帧标注画布"
             isAccessibilityElement = true
@@ -212,6 +219,13 @@ private struct MarkupSurface: UIViewRepresentable {
             layer.addSublayer(preview)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === penContact, other is UIPanGestureRecognizer,
+                  let ancestor = other.view, ancestor !== self else { return false }
+            return isDescendant(of: ancestor)
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -291,7 +305,6 @@ private struct MarkupSurface: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard touch == nil, let first = touches.first, let surface, surface.tool != .view else { return }
             touch = first
-            NSLog("FVInkQA began tool=%@ frame=%d", surface.tool.rawValue, surface.frame)
             firstPoint = first.location(in: self)
             lastPoint = firstPoint
             surface.onBegin()
@@ -336,7 +349,6 @@ private struct MarkupSurface: UIViewRepresentable {
             touchesMoved(touches, with: event)
             guard let touch, touches.contains(touch), let surface else { return }
             if surface.tool == .pen && !points.isEmpty {
-                NSLog("FVInkQA ended pen points=%d", points.count / 2)
                 brush.points = points
                 let result = brush
                 cancel()
@@ -348,17 +360,7 @@ private struct MarkupSurface: UIViewRepresentable {
             }
         }
 
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-            NSLog("FVInkQA UIKit cancelled tool=%@ points=%d", surface?.tool.rawValue ?? "none", points.count / 2)
-            var current = superview
-            while let view = current {
-                for g in view.gestureRecognizers ?? [] where g.state == .began || g.state == .changed {
-                    NSLog("FVInkQA active recognizer %@", String(describing: type(of:g)))
-                }
-                current = view.superview
-            }
-            cancel()
-        }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { cancel() }
         private func cancel() {
             touch = nil
             preview.path = nil

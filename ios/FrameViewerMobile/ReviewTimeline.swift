@@ -98,6 +98,9 @@ final class ReviewTimeline: NSObject, ObservableObject {
                 let rotation = try await track.load(.preferredTransform)
                 let oriented = CGRect(origin: .zero, size: size).applying(rotation).standardized.size
                 let (start, end) = try await Self.trimmedRange(track, asset: asset, clip: clip)
+                guard start.isFinite, end.isFinite, end > start, end - start < 1e9 else {
+                    throw PackageError.invalid("剪辑时间范围")
+                }
                 let item = AVPlayerItem(asset: asset)
                 item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 1_000_000_000)
                 let player = AVPlayer(playerItem: item)
@@ -111,7 +114,7 @@ final class ReviewTimeline: NSObject, ObservableObject {
         }
         if Task.isCancelled { return }
         let playable = loaded.filter { $0.issue == nil }
-        first = min(s.timelineStart ?? 0, playable.compactMap { $0.clip.offset }.min() ?? 0)
+        first = min(max(-100_000_000, min(0, s.timelineStart ?? 0)), playable.compactMap { $0.clip.offset }.min() ?? 0)
         last = max(0, playable.map { $0.lastFrame(fps: fps) }.max() ?? 0)
         movies = loaded
         let visible = visibleMovies(scene: s)
@@ -152,7 +155,12 @@ final class ReviewTimeline: NSObject, ObservableObject {
     private func sourceTime(_ movie: ReviewMovie, at frame: Int) -> CMTime {
         let offset = movie.clip.offset ?? 0
         let elapsed = frame < offset ? 0 : movie.phase(fps: fps) + Double(frame - offset) / fps
-        return CMTime(seconds: min(movie.end, movie.start + elapsed), preferredTimescale: 1_000_000_000)
+        let seconds = min(movie.end, movie.start + elapsed)
+        let time = CMTime(seconds: seconds, preferredTimescale: 1_000_000_000)
+        // AVPlayer displays the sample containing this instant. Rounding a
+        // fractional frame boundary down by even one nanosecond picks the previous sample.
+        if time.seconds < seconds { return CMTime(value: time.value + 1, timescale: time.timescale) }
+        return time
     }
     func seek(_ requested: Int) {
         stop()
@@ -161,6 +169,10 @@ final class ReviewTimeline: NSObject, ObservableObject {
     }
     private func positionPlayers() {
         for movie in movies where movie.issue == nil && movie.player.currentItem?.status != .failed {
+            if frame > movie.lastFrame(fps: fps) && frame >= (movie.clip.offset ?? 0) {
+                targets[movie.id] = nil
+                continue
+            }
             targets[movie.id] = sourceTime(movie, at: frame)
             advanceSeek(movie)
         }
@@ -203,6 +215,7 @@ final class ReviewTimeline: NSObject, ObservableObject {
     private func beginIfPositioned() {
         guard waitingToStart, targets.isEmpty else { return }
         waitingToStart = false
+        guard movies.contains(where: { $0.player.currentItem?.status == .readyToPlay }) else { stop(); return }
         anchorFrame = frame
         anchorHost = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         for movie in movies where movie.player.currentItem?.status == .readyToPlay && frame <= movie.lastFrame(fps: fps) {
@@ -238,7 +251,7 @@ final class ReviewTimeline: NSObject, ObservableObject {
         display = nil
         waitingToStart = false
         delayed.removeAll()
+        if playing { for movie in movies { movie.player.pause() } }
         playing = false
-        for movie in movies { movie.player.pause() }
     }
 }
