@@ -113,9 +113,9 @@ final class MirrorReviewTests: XCTestCase {
         }
         XCTAssertTrue(app.buttons["播放"].isHittable)
         try screenshot("InspectorCollapsed")
-        next.tap()
-        XCTAssertNotEqual(currentFrame.label, markedFrame)
         app.buttons["上一帧"].tap()
+        XCTAssertEqual(currentFrame.label, original)
+        next.tap()
         XCTAssertEqual(currentFrame.label, markedFrame)
         inspector.tap()
         XCTAssertTrue(tools.isHittable)
