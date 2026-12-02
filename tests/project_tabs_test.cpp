@@ -168,6 +168,50 @@ void checkPackageSnapshot(fv::ProjectTabs &host, const QString &video, const QSt
     check(!other->writeProject(path, error), "a tab overwrote another open tab's package");
 }
 
+void checkNarrowInbox(fv::ProjectTabs &host) {
+    auto *button = host.findChild<QToolButton *>("reviewInboxButton");
+    auto *panel = host.findChild<QDockWidget *>("reviewInboxPanel");
+    auto *items = host.findChild<QTreeWidget *>("reviewInboxItems");
+    auto *project = host.activeProject();
+    auto *sidebar = project->findChild<QWidget *>("sidebar");
+    auto *toggle = project->findChild<QAbstractButton *>("toggleInspector");
+    check(button && panel && items && sidebar && toggle && items->topLevelItemCount() > 0,
+          "narrow inbox test requires a review and a visible project");
+    if (button->isChecked()) QTest::mouseClick(button, Qt::LeftButton);
+    check(QTest::qWaitFor([&] { return host.minimumWidth() < 900; }),
+          "closing the wide inbox did not release the window's extra minimum width");
+    host.resize(800, 600);
+    QApplication::processEvents();
+    const int narrowWidth = host.width(); // Some renderers clamp 800 to the workspace's minimum width.
+    check(narrowWidth < 900, "could not configure a narrow review workspace");
+
+    for (const bool showInspector : {true, false}) {
+        if (toggle->isChecked() != showInspector) QTest::mouseClick(toggle, Qt::LeftButton);
+        QApplication::processEvents();
+        const auto pageSize = project->size();
+        QTest::mouseClick(button, Qt::LeftButton);
+        QApplication::processEvents();
+        check(host.width() == narrowWidth && project->size() == pageSize,
+              "opening the narrow inbox grew the window or displaced the playback layout");
+        check(items->isVisible() && items->columnWidth(0) > 170 && button->isChecked(),
+              "narrow review list did not leave a readable project title");
+        const QRect panelRect(panel->mapTo(&host, QPoint{}), panel->size());
+        const QRect pageRect(project->mapTo(&host, QPoint{}), pageSize);
+        check(host.rect().contains(panelRect) && pageRect.intersects(panelRect),
+              "narrow review list did not overlay the project inside the window");
+        host.showMinimized();
+        QApplication::processEvents();
+        host.showNormal();
+        check(QTest::qWaitFor([&] { return !host.isMinimized() && panel->isVisible() && items->isVisible(); }) &&
+              button->isChecked(), "restoring the window lost the open review list");
+        QTest::mouseClick(button, Qt::LeftButton);
+        QApplication::processEvents();
+        check(!panel->isVisible() && host.width() == narrowWidth && project->size() == pageSize &&
+              sidebar->isVisible() == showInspector && toggle->isChecked() == showInspector,
+              "closing the narrow inbox changed the Inspector or playback geometry");
+    }
+}
+
 void run(const QString &video) {
     fv::ProjectTabs host;
     host.resize(1200, 760);
@@ -305,6 +349,7 @@ void run(const QString &video) {
     QApplication::processEvents();
     checkTabStrip(host, tabs);
     checkInboxUi(host, video, dir.path());
+    checkNarrowInbox(host);
     checkPackageSnapshot(host, video, dir.path());
 }
 } // namespace

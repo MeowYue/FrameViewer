@@ -4,6 +4,8 @@
 #include "ReviewWindow.h"
 #include "ReviewInbox.h"
 #include <QApplication>
+#include <QDockWidget>
+#include <QGridLayout>
 #include <QFocusEvent>
 #include <QLineEdit>
 #include <QPointer>
@@ -86,7 +88,7 @@ ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent) {
     m_inbox = new ReviewInbox(this, qEnvironmentVariable("FRAMEVIEWER_INBOX_DIR"));
     auto *central = new QWidget(this);
     setCentralWidget(central);
-    auto *layout = new QVBoxLayout(central);
+    auto *layout = new QGridLayout(central);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     auto *header = new QHBoxLayout;
@@ -128,10 +130,12 @@ ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent) {
     header->addWidget(scroll, 1);
     m_inboxButton = new QToolButton(this);
     header->addWidget(m_inboxButton);
-    layout->addLayout(header);
+    layout->addLayout(header, 0, 0);
     m_pages = new QStackedWidget(this);
-    layout->addWidget(m_pages, 1);
+    layout->addWidget(m_pages, 1, 0);
+    layout->setRowStretch(1, 1);
     setupInbox(m_inboxButton);
+    layout->addWidget(m_inboxDock, 1, 0, Qt::AlignRight);
     connect(add, &QToolButton::clicked, this, [this] { newTab(); });
     connect(m_bar, &QTabBar::currentChanged, this, &ProjectTabs::activateCurrent);
     connect(m_bar, &QTabBar::tabBarDoubleClicked, this, &ProjectTabs::editTabName);

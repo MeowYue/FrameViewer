@@ -620,9 +620,9 @@ void ReviewWindow::buildUi() {
         field->setToolTip((tip.isEmpty() ? QString{} : tip + "\n") + field->accessibleDescription());
     }
     buildMenus();
-    setMinimumSize(805, 495);
     auto screen = QApplication::primaryScreen();
     QSize available = screen ? screen->availableGeometry().size() : QSize(1280, 800);
+    setMinimumSize(qMin(805, qMax(1, available.width() - 24)), 495);
     resize(qMin(1380, int(available.width() * .88)), qMin(880, int(available.height() * .86)));
 }
 

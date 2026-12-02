@@ -36,6 +36,7 @@ class ProjectTabs final : public DisplayWindow {
 
   protected:
     void closeEvent(QCloseEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
   private:
     friend class ReviewWindow;
@@ -51,6 +52,7 @@ class ProjectTabs final : public DisplayWindow {
     void editTabName(int index);
     void setupInbox(QToolButton *button);
     void refreshInbox();
+    void layoutInbox();
     QStackedWidget *m_pages{};
     QTabBar *m_bar{};
     QScrollArea *m_scroll{};

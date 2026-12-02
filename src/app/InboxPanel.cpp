@@ -1,5 +1,6 @@
 #include "ProjectTabs.h"
 #include "ReviewInbox.h"
+#include "ReviewWindow.h"
 #include "Icons.h"
 
 #include <QApplication>
@@ -8,6 +9,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QToolButton>
+#include <QStackedWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -25,7 +27,9 @@ void ProjectTabs::setupInbox(QToolButton *button) {
     m_badge->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_badge->setGeometry(25, 2, 9, 9);
     m_badge->setStyleSheet("background:#ef6159;border:1px solid #251b1a;border-radius:4px");
-    m_inboxDock = new QDockWidget("审阅列表", this);
+    m_inboxDock = new QDockWidget("审阅列表", centralWidget());
+    m_inboxDock->setFixedWidth(320);
+    m_inboxDock->setAutoFillBackground(true);
     m_inboxDock->setObjectName("reviewInboxPanel");
     m_inboxDock->setFeatures(QDockWidget::DockWidgetClosable);
     auto *body = new QWidget;
@@ -42,9 +46,12 @@ void ProjectTabs::setupInbox(QToolButton *button) {
     m_items->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     layout->addWidget(m_items, 1);
     m_inboxDock->setWidget(body);
-    addDockWidget(Qt::RightDockWidgetArea, m_inboxDock);
     m_inboxDock->hide();
-    connect(button, &QToolButton::clicked, m_inboxDock, &QDockWidget::setVisible);
+    connect(button, &QToolButton::clicked, this, [this](bool show) {
+        m_inboxDock->setVisible(show);
+        if (show) m_inboxDock->raise();
+    });
+    connect(m_inboxDock, &QDockWidget::visibilityChanged, this, &ProjectTabs::layoutInbox);
     connect(m_inboxDock, &QDockWidget::visibilityChanged, button, &QToolButton::setChecked);
     auto open = [this](QTreeWidgetItem *row) {
         if (!row) return;
@@ -62,6 +69,27 @@ void ProjectTabs::setupInbox(QToolButton *button) {
         if (!isActiveWindow() || isMinimized()) QApplication::alert(this, 5000);
     });
     refreshInbox();
+}
+
+void ProjectTabs::resizeEvent(QResizeEvent *event) {
+    DisplayWindow::resizeEvent(event);
+    layoutInbox();
+}
+
+void ProjectTabs::layoutInbox() {
+    if (!m_pages || !m_inboxDock) return;
+    // Keep the inspector and inbox side by side when they fit. On narrow
+    // screens the inbox overlays the inspector inside the same window.
+    auto *page = activeProject();
+    const int width = m_inboxDock->width();
+    const bool fits = page && this->width() >= page->minimumWidth() + width + 32;
+    const int inset = fits && !m_inboxDock->isHidden() ? width : 0;
+    if (inset == m_pages->contentsMargins().right()) return;
+    m_pages->setContentsMargins(0, 0, inset, 0);
+    centralWidget()->layout()->invalidate();
+    centralWidget()->layout()->activate();
+    layout()->invalidate();
+    layout()->activate();
 }
 
 void ProjectTabs::refreshInbox() {
