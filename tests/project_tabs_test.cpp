@@ -7,13 +7,17 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
@@ -21,6 +25,7 @@
 #include <QTabBar>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextDocument>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QWheelEvent>
@@ -89,6 +94,7 @@ void checkInboxUi(fv::ProjectTabs &host, const QString &video, const QString &fo
     const int originalCount = host.projects().size();
     fv::Scene scene;
     scene.title = QStringLiteral("Timing notes");
+    scene.metadata.insert("note", "请检查 <hold> & 收尾 🐈");
     scene.clips.append(fv::ClipSettings{video});
     QString error;
     const auto path = folder + "/review.frameviewpkg";
@@ -101,7 +107,10 @@ void checkInboxUi(fv::ProjectTabs &host, const QString &video, const QString &fo
     QTest::mouseClick(button, Qt::LeftButton);
     check(dock->isVisible() && button->isChecked(), "inbox button did not show the list");
     for (int i = 0; i < 2; ++i) {
-        const auto id = inbox.reserve(QStringLiteral("Walk cycle %1").arg(i), bytes.size(), error);
+        const auto title = QStringLiteral("Walk cycle %1").arg(i);
+        const auto id = i == 0 ? inbox.reserve(title, bytes.size(), error, "http://127.0.0.1:45782",
+                                               "45ed1411-f571-4e76-91db-c113c87cb014", 1541668123)
+                               : inbox.reserve(title, bytes.size(), error);
         check(!id.isEmpty() && inbox.start(id, bytes.size(), error), "could not start inbox transfer");
         const auto partial = bytes.size() / 2;
         if (!i) {
@@ -132,12 +141,67 @@ void checkInboxUi(fv::ProjectTabs &host, const QString &video, const QString &fo
     for (int i = 0; i < 2; ++i) {
         auto *row = items->topLevelItem(i);
         check(row->text(1) == QStringLiteral("未读"), "unopened row already marked read");
+        auto submittedAt = QDateTime::fromString(row->toolTip(2), Qt::ISODate);
+        check(submittedAt.isValid() && row->text(2) == submittedAt.toLocalTime().toString("yyyy-MM-dd HH:mm:ss"),
+              "inbox did not show the local submission time and precise UTC tooltip");
+        if (row->text(0) == "Walk cycle 0")
+            check(submittedAt.toSecsSinceEpoch() == 1541668123, "local arrival replaced the server submission time");
         const auto project = row->data(0, Qt::UserRole + 1).toString();
         QTest::mouseClick(items->viewport(), Qt::LeftButton, Qt::NoModifier, items->visualItemRect(row).center());
         check(host.activeProject()->projectPath() == project && row->text(1) == QStringLiteral("已读") &&
               inbox.unreadCount() == 1 - i && badge->isVisible() == (i == 0),
               "opening a review did not update just that entry and its badge");
+        auto *bar = host.findChild<QTabBar *>("projectTabs");
+        QTextDocument tip;
+        tip.setHtml(bar->tabToolTip(bar->currentIndex()));
+        check(tip.toPlainText().contains(scene.note()), "received review note not visible on the tab as plain text");
     }
+}
+
+void checkNoteEditor(fv::ProjectTabs &host, QTabBar &bar, const QString &folder) {
+    auto *project = host.newTab();
+    const int index = bar.currentIndex();
+    const QString note = QStringLiteral("抬手 <b>hold</b> & 🐈\n停两帧");
+    auto edit = [&] {
+        bar.customContextMenuRequested(bar.tabRect(index).center());
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        check(menu && !menu->actions().isEmpty(), "tab context menu missing");
+        auto *action = menu->actions().front();
+        check(action->text().contains("工程备注"), "note edit action missing");
+        menu->close();
+        action->trigger();
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        check(dialog, "note edit dialog missing");
+        return dialog;
+    };
+    auto *dialog = edit();
+    auto *editor = dialog->findChild<QPlainTextEdit *>("projectNoteEditor");
+    auto *save = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+    check(editor && save, "note editor controls missing");
+    editor->setPlainText(QStringLiteral("🐈").repeated(fv::Scene::maxNoteLength / 2) + "x");
+    check(!save->isEnabled(), "note editor accepted excess UTF-16 units");
+    editor->setPlainText(note);
+    save->click();
+    QTextDocument tooltip;
+    tooltip.setHtml(bar.tabToolTip(index));
+    check(project->isDirty() && project->scene().note() == note && tooltip.toPlainText().contains(note),
+          "saved note, dirty indicator or plain-text hover incorrect");
+    QString error;
+    const auto path = QDir(folder).filePath("note.frameview");
+    check(project->writeProject(path, error), "could not save project note");
+    fv::Scene saved;
+    check(fv::loadScene(path, saved, error) && saved.note() == note, "saved project lost note");
+    dialog = edit();
+    editor = dialog->findChild<QPlainTextEdit *>("projectNoteEditor");
+    check(editor->toPlainText() == note, "edit did not restore note");
+    editor->clear();
+    dialog->reject();
+    check(!project->isDirty() && project->scene().note() == note, "cancel changed project note");
+    dialog = edit();
+    dialog->findChild<QPlainTextEdit *>("projectNoteEditor")->clear();
+    dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+    check(project->isDirty() && project->scene().note().isEmpty(), "saving an empty note did not clear it");
+    check(host.closeTab(host.idFor(project), true, error), "could not close note test tab");
 }
 
 void checkPackageSnapshot(fv::ProjectTabs &host, const QString &video, const QString &folder) {
@@ -348,6 +412,7 @@ void run(const QString &video) {
           "last close did not leave a fresh blank project");
     QApplication::processEvents();
     checkTabStrip(host, tabs);
+    checkNoteEditor(host, tabs, dir.path());
     checkInboxUi(host, video, dir.path());
     checkNarrowInbox(host);
     checkPackageSnapshot(host, video, dir.path());

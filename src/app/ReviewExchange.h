@@ -35,7 +35,7 @@ private:
     void cancel();
     void poll();
     void nextReview();
-    void download(const QString &id, const QString &title, qint64 size);
+    void download(const QString &id, const QString &title, qint64 size, qint64 submittedAt);
     void confirm(const QString &id, bool accepted);
     void jsonRequest(const QString &path, bool post, JsonReply callback);
     QNetworkRequest request(const QString &path) const;

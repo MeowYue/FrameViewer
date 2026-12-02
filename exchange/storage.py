@@ -1,7 +1,9 @@
 """Persistent review spool. Only completed files are ever offered to a receiver."""
+import base64
 import contextlib
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +16,7 @@ import uuid
 BLOCK = 1024 * 1024
 PACKAGE_LIMIT = 1024 ** 4
 RESERVATION_TTL = 24 * 3600
+MIRROR_PAGE_SIZE = 50
 
 
 class Problem(Exception):
@@ -85,6 +88,16 @@ class Spool:
             CREATE INDEX IF NOT EXISTS next_review ON reviews(target,state,updated,id);
             CREATE TABLE IF NOT EXISTS receivers (ip TEXT PRIMARY KEY, seen INTEGER NOT NULL);
         """)
+        with self.db:
+            columns = {row['name'] for row in self.db.execute('PRAGMA table_info(reviews)')}
+            for name, kind in [('has_blob', 'INTEGER NOT NULL DEFAULT 0'), ('source_ip', 'TEXT'),
+                               ('sort_order', 'INTEGER')]:
+                if name not in columns:
+                    self.db.execute(f'ALTER TABLE reviews ADD COLUMN {name} {kind}')
+            self.db.execute('UPDATE reviews SET sort_order=rowid WHERE sort_order IS NULL')
+            self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS review_order ON reviews(sort_order)')
+            self.db.execute("""CREATE INDEX IF NOT EXISTS mirror_order ON reviews(target,created,sort_order)
+                               WHERE has_blob=1 AND state IN ('queued','delivered')""")
         self.recover()
 
     def close(self):
@@ -102,10 +115,17 @@ class Spool:
                 else:
                     path.unlink(missing_ok=True)
                     self.db.execute("UPDATE reviews SET state='reserved', sha256=NULL WHERE id=?", (row['id'],))
+            # Older releases normally removed a delivered blob at ACK. Only
+            # publish packages actually present, including ones restored from backup.
+            self.db.execute('UPDATE reviews SET has_blob=0 WHERE has_blob=1')
             for path in self.blobs.glob('*.frameviewpkg'):
-                row = self.db.execute("SELECT state FROM reviews WHERE id=?", (path.stem,)).fetchone()
-                if not row or row['state'] != 'queued':
+                row = self.db.execute("SELECT state,sha256,size FROM reviews WHERE id=?", (path.stem,)).fetchone()
+                if not row or row['state'] not in ('queued','delivered'):
                     path.unlink()
+                elif row['sha256'] and path.stat().st_size == row['size']:
+                    self.db.execute('UPDATE reviews SET has_blob=1 WHERE id=?', (path.stem,))
+                else:
+                    raise ValueError('Stored package length or digest metadata is invalid: ' + path.name)
             self.prune()
 
     def prune(self):
@@ -113,7 +133,7 @@ class Spool:
         self.db.execute("DELETE FROM reviews WHERE state='reserved' AND updated < ?", (now - RESERVATION_TTL,))
         # Keep recent terminal receipts for retries and operator inspection.
         self.db.execute("""DELETE FROM reviews WHERE id IN
-            (SELECT id FROM reviews WHERE state IN ('delivered','rejected')
+            (SELECT id FROM reviews WHERE has_blob=0 AND state IN ('delivered','rejected')
              ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET 4096)""")
         self.db.execute("DELETE FROM receivers WHERE seen < ?", (now - 7 * 86400,))
 
@@ -124,7 +144,12 @@ class Spool:
         return {'review_id': row['id'], 'method': 'PUT', 'upload_path': '/v1/uploads/' + row['id'],
                 'status': row['state']}
 
-    def reserve(self, args):
+    def usage(self):
+        return self.db.execute("""SELECT COUNT(CASE WHEN state IN ('reserved','uploading','queued') THEN 1 END) AS pending,
+            COALESCE(SUM(CASE WHEN state IN ('reserved','uploading') THEN size END),0) AS reserved_bytes,
+            COALESCE(SUM(CASE WHEN has_blob=1 THEN size END),0) AS stored_bytes FROM reviews""").fetchone()
+
+    def reserve(self, args, peer=None):
         if set(args) - {'target_ip', 'title', 'size_bytes', 'request_id'}:
             raise Problem(400, 'Unknown reservation field.')
         target = address(args.get('target_ip'))
@@ -144,15 +169,14 @@ class Spool:
                     if (row['target'], row['title'], row['size']) != (target, title, size):
                         raise Problem(409, 'This request_id already belongs to a different reservation.')
                     return self.reservation(row)
-            totals = self.db.execute("""SELECT COUNT(*),COALESCE(SUM(size),0) FROM reviews
-                                         WHERE state IN ('reserved','uploading','queued')""").fetchone()
-            if totals[0] >= 4096 or totals[1] + size > self.quota:
-                raise Problem(507, 'Exchange queue is full.')
+            totals = self.usage()
+            if totals['pending'] >= 4096 or totals['reserved_bytes'] + totals['stored_bytes'] + size > self.quota:
+                raise Problem(507, 'Exchange storage or pending review limit reached.')
             now = int(time.time())
             review_id = str(uuid.uuid4())
-            self.db.execute("""INSERT INTO reviews (id,request_id,target,title,size,state,created,updated)
-                               VALUES (?,?,?,?,?,'reserved',?,?)""",
-                            (review_id, key, target, title, size, now, now))
+            self.db.execute("""INSERT INTO reviews (id,request_id,target,title,size,state,created,updated,source_ip,sort_order)
+                               SELECT ?,?,?,?,?,'reserved',?,?,?,COALESCE(MAX(sort_order),0)+1 FROM reviews""",
+                            (review_id, key, target, title, size, now, now, peer))
             return self.reservation({'id': review_id, 'state': 'reserved'})
 
     def upload(self, review_id, size, source, ready):
@@ -205,7 +229,7 @@ class Spool:
                     finally:
                         os.close(directory_fd)
                 with self.db:
-                    self.db.execute("UPDATE reviews SET state='queued',updated=? WHERE id=?",
+                    self.db.execute("UPDATE reviews SET state='queued',has_blob=1,updated=? WHERE id=?",
                                     (int(time.time()), review_id))
             return 201, {'review_id': review_id, 'status': 'queued'}
         finally:
@@ -213,8 +237,9 @@ class Spool:
                 with self.lock, self.db:
                     # A fully renamed file already has its durable digest, so a DB
                     # commit failure can be recovered here or on process restart.
-                    self.db.execute("UPDATE reviews SET state=? WHERE id=? AND state='uploading'",
-                                    ('queued' if path.exists() else 'reserved', review_id))
+                    published = path.exists()
+                    self.db.execute("UPDATE reviews SET state=?,has_blob=? WHERE id=? AND state='uploading'",
+                                    ('queued' if published else 'reserved', published, review_id))
                     part.unlink(missing_ok=True)
 
     def heartbeat(self, peer):
@@ -224,9 +249,40 @@ class Spool:
     def next_review(self, peer):
         with self.lock, self.db:
             self.heartbeat(peer)
-            row = self.db.execute("""SELECT id AS review_id,title,size AS size_bytes FROM reviews
-                WHERE target=? AND state='queued' ORDER BY updated,rowid LIMIT 1""", (peer,)).fetchone()
+            row = self.db.execute("""SELECT id AS review_id,title,size AS size_bytes,created AS submitted_at,sha256
+                FROM reviews WHERE target=? AND state='queued' AND has_blob=1 ORDER BY updated,sort_order LIMIT 1""",
+                                  (peer,)).fetchone()
             return dict(row) if row else None
+
+    def mirror(self, target, before=None):
+        params = [target]
+        boundary = ''
+        if before is not None:
+            try:
+                if len(before) > 256:
+                    raise ValueError()
+                raw = base64.b64decode(before + '=' * (-len(before) % 4), altchars=b'-_', validate=True)
+                ip, timestamp, order = json.loads(raw)
+                if ip != target or not all(type(n) is int and 0 <= n < 2**63 for n in (timestamp, order)):
+                    raise ValueError()
+            except (ValueError, TypeError, RecursionError):
+                raise Problem(400, 'Invalid mirror cursor for this target.') from None
+            boundary = ' AND (created,sort_order) < (?,?)'
+            params.extend([timestamp, order])
+        with self.lock:
+            rows = self.db.execute("""SELECT id AS review_id,title,size AS size_bytes,created AS submitted_at,
+                sha256,source_ip,sort_order FROM reviews
+                WHERE target=? AND state IN ('queued','delivered') AND has_blob=1""" + boundary +
+                ' ORDER BY created DESC,sort_order DESC LIMIT ?', (*params, MIRROR_PAGE_SIZE + 1)).fetchall()
+        reviews = [dict(r) for r in rows[:MIRROR_PAGE_SIZE]]
+        cursor = None
+        if len(rows) > MIRROR_PAGE_SIZE:
+            last = reviews[-1]
+            key = json.dumps([target, last['submitted_at'], last['sort_order']], separators=(',', ':')).encode()
+            cursor = base64.urlsafe_b64encode(key).decode('ascii').rstrip('=')
+        for item in reviews:
+            del item['sort_order']
+        return {'reviews': reviews, 'next_cursor': cursor}
 
     def targeted(self, peer, review_id):
         row = self.db.execute('SELECT * FROM reviews WHERE id=? AND target=?', (review_id, peer)).fetchone()
@@ -235,10 +291,12 @@ class Spool:
         return row
 
     @contextlib.contextmanager
-    def download(self, peer, review_id):
+    def download(self, peer, review_id, mirror=False):
         with self.lock:
             row = self.targeted(peer, review_id)
-            if row['state'] != 'queued':
+            if mirror and (not row['has_blob'] or row['state'] not in ('queued', 'delivered')):
+                raise Problem(404, 'Review package unavailable in this mirror.')
+            if not mirror and row['state'] != 'queued':
                 raise Problem(409, 'Review is not queued.')
             file = self.blob(review_id).open('rb')
         try:
@@ -247,12 +305,14 @@ class Spool:
             file.close()
             with self.lock:
                 state = self.db.execute('SELECT state FROM reviews WHERE id=?', (review_id,)).fetchone()
-                if not state or state['state'] in ('delivered', 'rejected'):
+                if state and state['state'] == 'rejected':
                     self.remove_blob(review_id)
 
     def remove_blob(self, review_id):
         try:
             self.blob(review_id).unlink(missing_ok=True)
+            with self.db:
+                self.db.execute('UPDATE reviews SET has_blob=0 WHERE id=?', (review_id,))
         except PermissionError:
             # On Windows a parallel GET can keep the file open until download() exits.
             pass
@@ -265,7 +325,8 @@ class Spool:
             with self.db:
                 self.db.execute("UPDATE reviews SET state=?,updated=? WHERE id=? AND state='queued'",
                                 (state, int(time.time()), review_id))
-            self.remove_blob(review_id)
+            if state == 'rejected':
+                self.remove_blob(review_id)
         return {'review_id': review_id, 'status': state}
 
     def status(self):
@@ -274,7 +335,11 @@ class Spool:
             counts = self.db.execute('SELECT state,count(*) AS n,sum(size) AS bytes FROM reviews GROUP BY state')
             overview = {r['state']: {'count': r['n'], 'bytes': r['bytes']} for r in counts}
             recent = self.db.execute("""SELECT id AS review_id,title,target AS target_ip,size AS size_bytes,
-                state AS status,updated FROM reviews ORDER BY updated DESC,rowid DESC LIMIT 100""").fetchall()
+                state AS status,created AS submitted_at,updated,has_blob FROM reviews
+                ORDER BY updated DESC,sort_order DESC LIMIT 100""").fetchall()
             peers = self.db.execute('SELECT ip,seen FROM receivers ORDER BY seen DESC LIMIT 100').fetchall()
-            return {'states': overview, 'quota_bytes': self.quota, 'reviews': [dict(r) for r in recent],
+            totals = self.usage()
+            return {'states': overview, 'quota_bytes': self.quota, 'reserved_bytes': totals['reserved_bytes'],
+                    'stored_bytes': totals['stored_bytes'], 'used_bytes': totals['stored_bytes'] + totals['reserved_bytes'],
+                    'reviews': [dict(r) for r in recent],
                     'receivers': [dict(r) for r in peers]}

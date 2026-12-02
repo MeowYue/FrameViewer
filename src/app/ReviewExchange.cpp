@@ -218,13 +218,13 @@ void ReviewExchange::nextReview() {
             confirm(id, false);
             return;
         }
-        download(id, title, bytes);
+        download(id, title, bytes, body.value("submitted_at").toInteger(-1));
     });
 }
 
-void ReviewExchange::download(const QString &id, const QString &title, qint64 size) {
+void ReviewExchange::download(const QString &id, const QString &title, qint64 size, qint64 submittedAt) {
     QString error;
-    m_transfer = m_inbox.reserve(title, size, error, m_origin.toString(), id);
+    m_transfer = m_inbox.reserve(title, size, error, m_origin.toString(), id, submittedAt);
     if (m_transfer.isEmpty() || !m_inbox.start(m_transfer, size, error)) {
         if (!m_transfer.isEmpty()) m_inbox.abort(m_transfer);
         m_transfer.clear();

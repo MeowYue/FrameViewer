@@ -15,13 +15,16 @@ function node(tag, text) {
   return item;
 }
 function render(data) {
-  const active = ['reserved', 'uploading', 'queued'].reduce((sum, key) => sum + (data.states[key]?.bytes || 0), 0);
   ['queued','uploading','delivered'].forEach(key => el(key).textContent = data.states[key]?.count || 0);
-  el('storage').textContent = bytes(active) + ' / ' + bytes(data.quota_bytes);
+  el('storage').textContent = bytes(data.used_bytes) + ' / ' + bytes(data.quota_bytes);
+  el('usage').textContent = '原包 ' + bytes(data.stored_bytes) + ' · 上传预留 ' + bytes(data.reserved_bytes);
   el('time').textContent = new Date().toLocaleTimeString('zh-CN') + ' 更新';
   el('reviews').replaceChildren(...data.reviews.map(review => {
     const row = document.createElement('tr');
-    for (const value of [review.title,review.target_ip,bytes(review.size_bytes),states[review.status] || review.status]) {
+    let status = states[review.status] || review.status;
+    if (['delivered', 'queued'].includes(review.status) && !review.has_blob) status += '（原包缺失）';
+    const submitted = new Date(review.submitted_at * 1000).toLocaleString('zh-CN');
+    for (const value of [review.title,review.target_ip,submitted,bytes(review.size_bytes),status]) {
       row.append(node('td', value));
     }
     row.lastChild.className = review.status === 'rejected' ? 'state warn' : 'state';

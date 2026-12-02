@@ -1,0 +1,234 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		000000000000000000000001 = {
+			isa = PBXProject;
+			attributes = { LastUpgradeCheck = 2700; BuildIndependentTargetsInParallel = YES; };
+			buildConfigurationList = 00000000000000000000000F;
+			developmentRegion = zh-Hans;
+			knownRegions = ("zh-Hans", en, Base);
+			mainGroup = 000000000000000000000002;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 000000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (000000000000000000000005, 00000000000000000000001F);
+		};
+		000000000000000000000002 = {
+			isa = PBXGroup;
+			children = (000000000000000000000003, 000000000000000000000020, 000000000000000000000006, 000000000000000000000004);
+			sourceTree = "<group>";
+		};
+		000000000000000000000003 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = FrameViewerMobile;
+			sourceTree = "<group>";
+		};
+		000000000000000000000004 = {
+			isa = PBXGroup;
+			children = (00000000000000000000000B, 000000000000000000000021);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		000000000000000000000006 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = Info.plist;
+			sourceTree = "<group>";
+		};
+		00000000000000000000000B = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = FrameViewerMobile.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		000000000000000000000005 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000010;
+			buildPhases = (000000000000000000000007, 000000000000000000000008, 000000000000000000000009);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (000000000000000000000003);
+			name = FrameViewerMobile;
+			productName = FrameViewerMobile;
+			productReference = 00000000000000000000000B;
+			productType = "com.apple.product-type.application";
+		};
+		000000000000000000000020 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = FrameViewerMobileUITests;
+			sourceTree = "<group>";
+		};
+		000000000000000000000021 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			includeInIndex = 0;
+			path = FrameViewerMobileUITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		00000000000000000000001F = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000022;
+			buildPhases = (000000000000000000000023, 000000000000000000000024, 000000000000000000000025);
+			buildRules = ();
+			dependencies = (000000000000000000000026);
+			fileSystemSynchronizedGroups = (000000000000000000000020);
+			name = FrameViewerMobileUITests;
+			productName = FrameViewerMobileUITests;
+			productReference = 000000000000000000000021;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		000000000000000000000026 = {
+			isa = PBXTargetDependency;
+			target = 000000000000000000000005;
+			targetProxy = 000000000000000000000027;
+		};
+		000000000000000000000027 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 000000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = 000000000000000000000005;
+			remoteInfo = FrameViewerMobile;
+		};
+		000000000000000000000023 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000024 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000025 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000022 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (000000000000000000000028, 000000000000000000000029);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000028 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = FrameViewerMobile; };
+			name = Debug;
+		};
+		000000000000000000000029 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = FrameViewerMobile; };
+			name = Release;
+		};
+		000000000000000000000007 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000008 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000009 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		00000000000000000000000F = {
+			isa = XCConfigurationList;
+			buildConfigurations = (000000000000000000000015, 000000000000000000000016);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000010 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (000000000000000000000017, 000000000000000000000018);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000015 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				SDKROOT = iphoneos;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone"; };
+			name = Debug;
+		};
+		000000000000000000000016 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				SDKROOT = iphoneos;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES; };
+			name = Release;
+		};
+		000000000000000000000017 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.7.0;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = FrameViewer;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				OTHER_LDFLAGS = ("$(inherited)", "-lz"); };
+			name = Debug;
+		};
+		000000000000000000000018 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.7.0;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = FrameViewer;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				PRODUCT_BUNDLE_IDENTIFIER = local.frameviewer.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				OTHER_LDFLAGS = ("$(inherited)", "-lz"); };
+			name = Release;
+		};
+	};
+	rootObject = 000000000000000000000001;
+}

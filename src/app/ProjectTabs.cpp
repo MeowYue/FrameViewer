@@ -4,11 +4,15 @@
 #include "ReviewWindow.h"
 #include "ReviewInbox.h"
 #include <QApplication>
+#include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QGridLayout>
 #include <QFocusEvent>
+#include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPointer>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QStackedWidget>
@@ -23,6 +27,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QTabBar>
+#include <QTextDocument>
 #include <QToolButton>
 #include <QUuid>
 
@@ -139,6 +144,15 @@ ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent) {
     connect(add, &QToolButton::clicked, this, [this] { newTab(); });
     connect(m_bar, &QTabBar::currentChanged, this, &ProjectTabs::activateCurrent);
     connect(m_bar, &QTabBar::tabBarDoubleClicked, this, &ProjectTabs::editTabName);
+    m_bar->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_bar, &QTabBar::customContextMenuRequested, this, [this](const QPoint &point) {
+        auto *page = pageAt(m_bar->tabAt(point));
+        if (!page) return;
+        auto *menu = new QMenu(m_bar);
+        menu->addAction("编辑工程备注…", page, [this, page] { editTabNote(page); });
+        connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+        menu->popup(m_bar->mapToGlobal(point));
+    });
     connect(m_bar, &QTabBar::tabCloseRequested, this, [this](int index) {
         if (auto *page = pageAt(index)) requestClose(page);
     });
@@ -186,6 +200,44 @@ void ProjectTabs::editTabName(int index) {
     edit->selectAll();
 }
 
+void ProjectTabs::editTabNote(ReviewWindow *page) {
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("编辑工程备注 · %1").arg(page->projectName()));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *editor = new QPlainTextEdit(dialog);
+    editor->setObjectName("projectNoteEditor");
+    editor->setAccessibleName("工程备注");
+    editor->setPlainText(page->scene().note());
+    layout->addWidget(editor);
+    auto *footer = new QHBoxLayout;
+    auto *count = new QLabel(dialog);
+    footer->addWidget(count);
+    footer->addStretch();
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
+    footer->addWidget(buttons);
+    layout->addLayout(footer);
+    auto validate = [editor, count, buttons] {
+        const int size = editor->document()->characterCount() - 1;
+        count->setText(QStringLiteral("%1 / %2").arg(size).arg(Scene::maxNoteLength));
+        buttons->button(QDialogButtonBox::Save)->setEnabled(size <= Scene::maxNoteLength);
+    };
+    connect(editor, &QPlainTextEdit::textChanged, dialog, validate);
+    validate();
+    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::accepted, page, [page, editor] {
+        const auto text = editor->toPlainText();
+        if (page->scene().note() == text) return;
+        page->m_scene.metadata.insert("note", text);
+        page->markDirty();
+        page->updateTitle();
+    });
+    dialog->resize(460, 240);
+    dialog->open();
+    editor->setFocus();
+}
+
 QString ProjectTabs::idFor(const ReviewWindow *project) const {
     return m_ids.value(project);
 }
@@ -204,6 +256,7 @@ ReviewWindow *ProjectTabs::newTab(bool activate) {
     m_pages->addWidget(page);
     const auto index = m_bar->addTab(page->projectName());
     m_bar->setTabData(index, QVariant::fromValue<QObject *>(page));
+    refreshTitle(page);
     page->resize(pageSize);
     if (activate || m_bar->count() == 1) setCurrent(page);
     return page;
@@ -277,7 +330,10 @@ void ProjectTabs::refreshTitle(ReviewWindow *page) {
         return;
     const auto label = page->projectName();
     m_bar->setTabText(index, label + (page->isDirty() ? QStringLiteral("  •") : QString{}));
-    m_bar->setTabToolTip(index, page->projectPath().isEmpty() ? label : page->projectPath());
+    auto tip = page->projectPath().isEmpty() ? label : page->projectPath();
+    const auto note = page->scene().note();
+    if (!note.isEmpty()) tip += "\n\n" + note;
+    m_bar->setTabToolTip(index, Qt::convertFromPlainText(tip, Qt::WhiteSpaceNormal));
     if (page == activeProject()) {
         setWindowTitle(label + "[*] — FrameViewer");
         setWindowModified(page->isDirty());

@@ -139,6 +139,7 @@ def run(player, work):
         assert len(receipts) == 1
         receipt = json.loads(receipts[0].read_bytes())
         assert receipt["exchange_origin"] == url and receipt["exchange_id"] == ids[1] and receipt["unread"]
+        assert "submitted_at" not in receipt  # This older mock exchange never provided its submission time.
         original = (receipts[0].parent / "original.frameviewpkg").read_bytes()
         assert original == packages[ids[1]]
 

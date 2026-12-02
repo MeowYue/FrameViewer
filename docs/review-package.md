@@ -10,7 +10,7 @@
 
 ```sh
 python3 frameviewer_review.py pack shot.frameview -o shot.frameviewpkg
-python3 frameviewer_review.py pack blocking.mp4 spline.mov --title "走路 · 第三版" --fps 60 -o walk.frameviewpkg
+python3 frameviewer_review.py pack blocking.mp4 spline.mov --title "走路 · 第三版" --note "请看第 31 帧的手腕弧线" --fps 60 -o walk.frameviewpkg
 python3 frameviewer_review.py send walk.frameviewpkg --server 192.168.1.20 --target 192.168.1.42 --title "请看第 31 帧"
 ```
 
@@ -56,6 +56,7 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 | --- | --- | --- |
 | `format`、`version` | 固定字符串 `"FrameViewer"`、整数 1 / 2 / 3 | 工程格式和版本 |
 | `title` | 字符串，可省略 | 标签名，最多 160 个 UTF‑16 代码单元。省略时播放器从工程文件名等信息推导 |
+| `metadata` | 对象，可省略 | 全工程属性。可选的 `metadata.note` 是多行纯文本，最多 4096 个 UTF‑16 码元。旧工程默认为空，编辑备注时应保留其他属性。 |
 | `clips` | 数组，最多 4096 项 | 素材顺序决定 A、B 等索引及并排顺序 |
 | `fps` | 数值 24 | 工程帧率，含端点 0.001–1000。59.94 等小数直接写数值 |
 | `frame` | 32 位有符号整数 0 | 保存时的工程播放头帧号 |
@@ -124,6 +125,8 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 接收时，播放器先显示传输进度，完成清单、素材及工程校验后保存为未读条目。接收目录保留原包、可打开的工程和原片。打开条目后单独记录已读状态。
 
 ## 读取审阅者的现场批注
+
+iPhone / iPad 可以按指定桌面 IP 在交换服务器上只读镜像原包。领取不改变桌面的收件状态。手机在本地保存逐帧笔迹和原始文字，发回时把更新的工程和原片作为新的审阅包提交给制作端 IP。服务端以 UTC Unix 秒记录每次提交的 `submitted_at`。桌面与手机各自按本地时区显示。[镜像列表、分页及下载接口](https://github.com/MeowYue/FrameViewer/blob/codex/ios-review-mirror/exchange/README.md)
 
 收到“查看审阅结果”的要求时，制作端 Agent 应连接**审阅端播放器**的 MCP。使用审阅机「关于 → MCP 连接」中的局域网或 VPN URL（默认端口 `45781`），以及同一页的播放器访问令牌。交换服务器的 URL 和令牌用于离线投递，状态 `delivered` 仅表示审阅包已进入收件列表。
 

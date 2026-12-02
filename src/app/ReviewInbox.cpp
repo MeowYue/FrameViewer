@@ -12,6 +12,7 @@
 #include <QStorageInfo>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QTimeZone>
 #include <QUuid>
 #include <algorithm>
 
@@ -28,12 +29,18 @@ QString defaultDirectory() {
         : override;
 }
 QString projectFile(const QString &title) { return reviewFileName(title) + ".frameview"; }
+QDateTime submissionTime(qint64 seconds) {
+    // Ignore absent or unrepresentable wire dates; the local download time is a separate event.
+    if (seconds < 0 || seconds > 253402300799LL) return {}; // Through 9999-12-31 UTC.
+    return QDateTime::fromSecsSinceEpoch(seconds, QTimeZone::utc());
+}
 bool writeReceipt(const QString &directory, const ReviewInboxItem &item, QString &error) {
     QSaveFile file(QDir(directory).filePath("receipt.json"));
     QJsonObject receipt{
         {"version", 1}, {"title", item.title}, {"received_at", item.receivedAt.toString(Qt::ISODateWithMs)},
         {"bytes", item.total}, {"unread", item.unread}
     };
+    if (item.submittedAt.isValid()) receipt.insert("submitted_at", item.submittedAt.toSecsSinceEpoch());
     if (!item.exchangeId.isEmpty()) {
         receipt.insert("exchange_origin", item.exchangeOrigin);
         receipt.insert("exchange_id", item.exchangeId);
@@ -75,6 +82,7 @@ ReviewInbox::ReviewInbox(QObject *parent, const QString &directory)
         ReviewInboxItem row;
         row.title = object["title"].toString();
         row.receivedAt = QDateTime::fromString(object["received_at"].toString(), Qt::ISODateWithMs);
+        row.submittedAt = submissionTime(object.value("submitted_at").toInteger(-1));
         row.total = row.received = object["bytes"].toInteger();
         row.id = id;
         row.exchangeOrigin = object["exchange_origin"].toString();
@@ -116,7 +124,7 @@ bool ReviewInbox::delivered(const QString &origin, const QString &remoteId) cons
     });
 }
 QString ReviewInbox::reserve(const QString &title, qint64 total, QString &error,
-                             const QString &origin, const QString &remoteId) {
+                             const QString &origin, const QString &remoteId, qint64 submittedAt) {
     if (title.trimmed().isEmpty() || title.size() > 256 || total <= 0 || total > maxReviewPackageBytes) {
         error = "Supply a review title of 1–256 characters and the exact positive file length (up to 1 TiB).";
         return {};
@@ -137,6 +145,7 @@ QString ReviewInbox::reserve(const QString &title, qint64 total, QString &error,
     upload->item.id = id;
     upload->item.exchangeOrigin = origin;
     upload->item.exchangeId = remoteId;
+    upload->item.submittedAt = submissionTime(remoteId.isEmpty() ? QDateTime::currentSecsSinceEpoch() : submittedAt);
     upload->item.title = title.trimmed();
     upload->item.total = total;
     m_transfers.insert(id, upload);

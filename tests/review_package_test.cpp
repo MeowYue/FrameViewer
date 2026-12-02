@@ -64,6 +64,7 @@ void run() {
     put(asset, contents);
     fv::Scene original;
     original.title = "猫 / Take 2";
+    original.metadata = {{"note", "按节奏检查\n尾帧 <节奏> 🐈"}, {"production", QJsonObject{{"take", 2}}}};
     fv::ClipSettings first;
     first.path = asset;
     first.offset = -15;
@@ -84,12 +85,13 @@ void run() {
     check(fv::extractReviewPackage(package, project, digest, error), error);
     fv::Scene rebound;
     check(fv::loadScene(project, rebound, error), error);
-    check(rebound.title == original.title && rebound.clips.size() == 2 &&
+    check(rebound.title == original.title && rebound.metadata == original.metadata && rebound.clips.size() == 2 &&
           rebound.clips[0].path == rebound.clips[1].path && rebound.clips[1].in == 4 &&
           rebound.clips[0].offset == -15 && get(rebound.clips[0].path) == contents,
           "media or scene changed in transit");
     const auto inboxDir = temp.filePath("inbox");
     QString received;
+    qint64 submitted = -1;
     {
         fv::ReviewInbox inbox(nullptr, inboxDir);
         int deliveries = 0;
@@ -100,11 +102,15 @@ void run() {
         inbox.abort(cancel);
         check(inbox.items().isEmpty(), "cancelled transfer remained visible");
         auto send = [&](const QByteArray &data, bool valid) {
+            const auto before = QDateTime::currentSecsSinceEpoch();
             const auto id = inbox.reserve("动作复核", data.size(), error);
+            const auto after = QDateTime::currentSecsSinceEpoch();
             check(!id.isEmpty() && inbox.start(id, data.size(), error), error);
             const auto half = data.size() / 2;
             check(inbox.append(id, QByteArrayView(data).first(half), error), error);
             auto pending = inbox.items().front();
+            check(pending.submittedAt.isValid() && pending.submittedAt.toSecsSinceEpoch() >= before &&
+                  pending.submittedAt.toSecsSinceEpoch() <= after, "direct submit time was not recorded at reservation");
             check(pending.id == id && pending.received == half && pending.total == data.size() &&
                   !pending.ready && !pending.unread, "partial transfer marked ready");
             check(inbox.append(id, QByteArrayView(data).sliced(half), error), error);
@@ -123,6 +129,7 @@ void run() {
         check(deliveries == 0 && inbox.items().isEmpty() && inbox.unreadCount() == 0, "invalid delivery marked unread");
         received = send(bytes, true);
         const auto row = inbox.items().front();
+        submitted = row.submittedAt.toSecsSinceEpoch();
         check(deliveries == 1 && inbox.unreadCount() == 1 && row.id == received && row.ready && row.unread, "missing receipt");
         check(fv::loadScene(row.projectPath, rebound, error) && get(rebound.clips[0].path) == contents, error);
         check(get(QFileInfo(row.projectPath).absoluteDir().filePath("original.frameviewpkg")) == bytes, "original archive missing");
@@ -131,6 +138,14 @@ void run() {
     check(reopened.items().size() == 1 && reopened.unreadCount() == 1 && reopened.markRead(received, error), error);
     fv::ReviewInbox saved(nullptr, inboxDir);
     check(saved.items().size() == 1 && saved.unreadCount() == 0, "read status did not persist");
+    check(saved.items().front().submittedAt.toSecsSinceEpoch() == submitted, "direct submission time changed on reopen");
+    const auto receiptFile = QDir(inboxDir).filePath(received + "/receipt.json");
+    auto receipt = QJsonDocument::fromJson(get(receiptFile)).object();
+    check(receipt["submitted_at"].toInteger(-1) == submitted, "missing submission time in receipt");
+    receipt.remove("submitted_at");
+    put(receiptFile, QJsonDocument(receipt).toJson());
+    fv::ReviewInbox legacy(nullptr, inboxDir);
+    check(legacy.items().size() == 1 && !legacy.items().front().submittedAt.isValid(), "invented time for a legacy receipt");
 }
 }
 

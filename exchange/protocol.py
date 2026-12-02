@@ -8,7 +8,7 @@ from storage import Problem, PACKAGE_LIMIT
 
 LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26']
 CURRENT = '2026-07-28'
-INFO = {'name': 'frameviewer-exchange', 'version': '1.0'}
+INFO = {'name': 'frameviewer-exchange', 'version': '1.1'}
 CAPABILITIES = {'tools': {}, 'resources': {}}
 ROOT = Path(__file__).resolve().parent.parent
 PARTS = {
@@ -23,6 +23,9 @@ INSTRUCTIONS = (
     'this server. Call submit_review then PUT the original package bytes to upload_path on this same '
     'HTTP origin with the same Bearer credential. An offline receiver collects the package later. '
     'A queued receipt confirms server storage; delivered confirms acceptance by the destination viewer. '
+    'Read submitted packages before or after delivery over GET /v1/mirror/reviews?target_ip=<ip>, then '
+    'GET /v1/mirror/<review_id>/package?target_ip=<ip> with this server token. Mirrors contain submitted '
+    'packages only. Return mobile annotations in a new package addressed to the chosen production machine. '
     'For live review feedback, connect directly to the running reviewer\'s viewer using the LAN/VPN MCP URL '
     'and viewer token from its About > MCP Connection (default port 45781). After the reviewer opens the '
     'inbox item, use list_tabs, list_annotations and capture_viewport there to read current images and marks.'
@@ -37,7 +40,7 @@ TOOLS = [
      'description': ('Reserve a durable delivery addressed by target_ip. The package format and Python packer are '
                      'available with get_review_kit. PUT raw .frameviewpkg bytes on this same server using upload_path, '
                      'Authorization: Bearer, Content-Length and application/octet-stream. Supply a stable UUID '
-                     'request_id to retry. A queued or delivered reservation already has its complete payload.'),
+                     'request_id to retry. A queued or delivered receipt means the upload previously succeeded.'),
      'inputSchema': {'type': 'object', 'properties': {
          'target_ip': {'type': 'string', 'description': 'IPv4 or IPv6 as observed by the exchange.'},
          'title': {'type': 'string', 'minLength': 1, 'maxLength': 256},
@@ -66,7 +69,7 @@ def tool_text(text, error=False):
     return {'content': [{'type': 'text', 'text': text}], 'isError': error}
 
 
-def handle(message, headers, spool):
+def handle(message, headers, spool, peer=None):
     if not isinstance(message, dict):
         message = {}
     request_id = message.get('id')
@@ -142,7 +145,7 @@ def handle(message, headers, spool):
                     raise Problem(400, 'Unknown kit argument.')
                 result = tool_text(kit(args.get('part', 'format')))
             elif name == 'submit_review':
-                result = tool_text(json.dumps(spool.reserve(args), ensure_ascii=False))
+                result = tool_text(json.dumps(spool.reserve(args, peer=peer), ensure_ascii=False))
             else:
                 return error(-32602, 'Unknown exchange tool.')
         except Problem as problem:

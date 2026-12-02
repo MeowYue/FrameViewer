@@ -50,6 +50,7 @@ class ProjectTabs final : public DisplayWindow {
     int indexOf(const ReviewWindow *page) const;
     ReviewWindow *pageAt(int index) const;
     void editTabName(int index);
+    void editTabNote(ReviewWindow *page);
     void setupInbox(QToolButton *button);
     void refreshInbox();
     void layoutInbox();

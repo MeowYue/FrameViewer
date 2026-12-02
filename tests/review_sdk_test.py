@@ -35,10 +35,12 @@ def run(player, work):
                       + random.Random(31).randbytes(BLOCK) + bytes(BLOCK // 2))
     quick = work / "quick.frameviewpkg"
     subprocess.run([sys.executable, str(ROOT / "tools/frameviewer_review.py"), "pack", str(video),
-                    str(video), "-o", str(quick), "--fps", "59.94", "--title", "Timing"], check=True)
+                    str(video), "-o", str(quick), "--fps", "59.94", "--title", "Timing",
+                    "--note", "注意肩部\n延后两帧 🎬"], check=True)
     data, start = manifest(quick)
     assert data["assets"] == [{"name": video.name, "bytes": video.stat().st_size}]
     assert data["scene"]["fps"] == 59.94 and data["scene"]["title"] == "Timing"
+    assert data["scene"]["metadata"]["note"] == "注意肩部\n延后两帧 🎬"
     assert data["scene"]["clips"] == [{"path": "media/0/" + video.name}] * 2
     with quick.open("rb") as source:
         source.seek(start)

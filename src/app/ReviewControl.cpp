@@ -100,6 +100,7 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
     }
     return {{"tab_id", tabs.idFor(&v)}, {"name", v.projectName()}, {"active", tabs.activeProject() == &v},
         {"project", v.m_path.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(v.m_path)},
+        {"project_note", sc.note()},
         {"dirty", v.m_dirty}, {"fps", sc.fps}, {"frame", sc.frame},
         {"presented_frame", v.m_annotationFrame ? QJsonValue(*v.m_annotationFrame) : QJsonValue::Null},
         {"first_frame", v.m_first}, {"last_frame", v.m_last}, {"playing", v.m_direction},

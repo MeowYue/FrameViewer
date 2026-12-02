@@ -16,7 +16,7 @@ import sqlite3
 import ssl
 import sys
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import protocol
 from storage import BLOCK, Problem, Spool, address, identifier
@@ -168,9 +168,9 @@ class Request(BaseHTTPRequestHandler):
     do_POST = do_GET = do_PUT = do_DELETE = serve
 
     def route(self):
-        path = self.path
-        if '?' in path or '#' in path or not path.startswith('/'):
-            raise Problem(400, 'Use a path without a query or fragment.')
+        path, separator, query = self.path.partition('?')
+        if '#' in self.path or not path.startswith('/') or (separator and not path.startswith('/v1/mirror/')):
+            raise Problem(400, 'Unexpected request path or query.')
         if self.headers.get('Expect', '').lower() not in ('', '100-continue'):
             raise Problem(417, 'Unsupported expectation.')
         if 'Origin' in self.headers:
@@ -209,7 +209,7 @@ class Request(BaseHTTPRequestHandler):
                 self.respond(400, {'jsonrpc': '2.0', 'id': None,
                                    'error': {'code': -32700, 'message': 'Invalid JSON request.'}})
                 return
-            self.respond(*protocol.handle(payload, self.headers, spool))
+            self.respond(*protocol.handle(payload, self.headers, spool, peer))
             return
         if path == '/v1/whoami' and self.command == 'GET':
             with spool.lock, spool.db:
@@ -224,6 +224,26 @@ class Request(BaseHTTPRequestHandler):
             self.respond(200 if review else 204, review)
             return
         parts = path.strip('/').split('/')
+        if parts[:2] == ['v1', 'mirror']:
+            if self.command != 'GET':
+                self.headers_for(405, None, 0, {'Allow': 'GET'})
+                return
+            listing = path == '/v1/mirror/reviews'
+            if not listing and not (len(parts) == 4 and parts[3] == 'package'):
+                raise Problem(404, 'Unknown mirror route.')
+            try:
+                fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+            except ValueError:
+                raise Problem(400, 'Invalid mirror query.') from None
+            allowed = {'target_ip', 'before'} if listing else {'target_ip'}
+            if set(fields) - allowed or any(len(values) != 1 for values in fields.values()):
+                raise Problem(400, 'Invalid mirror query fields.')
+            target = address(fields.get('target_ip', [None])[0])
+            if listing:
+                self.respond(200, spool.mirror(target, fields.get('before', [None])[0]))
+            else:
+                self.send_package(target, identifier(parts[2]), mirror=True)
+            return
         if len(parts) == 3 and parts[:2] == ['v1', 'uploads'] and self.command == 'PUT':
             if self.headers.get_content_type() != 'application/octet-stream':
                 raise Problem(415, 'Use application/octet-stream.')
@@ -232,9 +252,7 @@ class Request(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ['v1', 'inbox']:
             review_id = identifier(parts[2])
             if parts[3] == 'package' and self.command == 'GET':
-                with spool.download(peer, review_id) as (file, size):
-                    self.headers_for(200, 'application/octet-stream', size)
-                    shutil.copyfileobj(file, self.wfile, BLOCK)
+                self.send_package(peer, review_id)
                 return
             if parts[3] in ('ack', 'reject') and self.command == 'POST':
                 data = self.read_json(4096)
@@ -244,6 +262,11 @@ class Request(BaseHTTPRequestHandler):
                 return
         raise Problem(404, 'Unknown exchange route.')
 
+    def send_package(self, target, review_id, mirror=False):
+        with self.server.spool.download(target, review_id, mirror=mirror) as (file, size):
+            self.headers_for(200, 'application/octet-stream', size)
+            shutil.copyfileobj(file, self.wfile, BLOCK)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -251,7 +274,7 @@ def main():
     parser.add_argument('--port', type=int, default=45782)
     parser.add_argument('--data-dir', type=Path, default=Path.home() / '.frameviewer-exchange')
     parser.add_argument('--token-file', type=Path, help='Private file containing the shared exchange bearer token')
-    parser.add_argument('--quota-gib', type=int, default=64, help='Maximum total active reservations in GiB')
+    parser.add_argument('--quota-gib', type=int, default=64, help='Total quota for reservations and stored packages in GiB')
     parser.add_argument('--tls-cert', type=Path, help='PEM certificate for built-in HTTPS')
     parser.add_argument('--tls-key', type=Path, help='PEM private key for built-in HTTPS')
     args = parser.parse_args()

@@ -1,6 +1,6 @@
 # FrameViewer
 
-用于动画、镜头和版本对比的桌面逐帧播放器。仓库包含源码、四段测试视频和示例工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建) 或 [macOS 构建](#macos-构建)。
+用于动画、镜头和版本对比的逐帧播放器。桌面端支持 macOS 和 Windows，iPhone / iPad 可从交换服务器镜像桌面收件列表，并在手机上批注、发回工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建)、[macOS 构建](#macos-构建) 或 [iOS 审阅](#ios-审阅)。
 
 打包后，Windows 运行 `dist/FrameViewer-win64/FrameViewer.exe`，Mac 双击 `dist/FrameViewer.app`。从文件菜单打开 [compare.frameview](<ExampleVideos/compare.frameview>)，即可在同一条 60 fps 时间线上审阅 24 fps 和 60 fps 两版素材。
 
@@ -28,6 +28,8 @@
 笔迹、颜色、线宽与 Ghosting 设置随 `.frameview` 一起保存。带手绘数据的工程需要 FrameViewer 0.2 或更新版本。调整工程帧率时，标记按时间换算到最近的工程帧。若多帧落到同一帧，会保留所有笔迹。
 
 ## 交换服务器与离线审阅
+
+从 0.7 开始，服务器长期保留已送达的原包，桌面和手机可以按任意顺序领取。升级时复用原数据目录，旧版已经删除的原包需要重新提交。提交时间取自服务器最初接受这一条提交的时刻。新包可以携带多行工程备注：桌面右键工程标签编辑，悬停查看；MCP 的 `send_review` 可传 `note`，Python 客户端的 `pack` 可传 `--note`。
 
 FrameViewer 0.6 支持按局域网或 VPN 的唯一 IP 投递。发送成功后可以关闭发送端，接收端下次上线时会自动领取。原片和工程内容校验成功后，播放器才确认送达并在审阅列表亮起红点。
 
@@ -58,6 +60,14 @@ python3 tools/frameviewer_review.py send compare.frameviewpkg --server 192.168.1
 ```
 
 Agent 可以在桌面端或交换服务器的 MCP 中直接调用 `get_review_kit`。参数 `part` 取 `format` 得到逐字节格式及例子，取 `schema` 得到清单、工程和标注的 JSON Schema，取 `python` 得到可直接保存运行的完整脚本。这三份内容也可通过 `resources/list` 发现并通过 `resources/read` 读取。[包体规范](docs/review-package.md) · [JSON Schema](docs/review-package.schema.json) · [Python 客户端](tools/frameviewer_review.py)
+
+## iOS 审阅
+
+1. 在 Mac 上用 Xcode 打开 [FrameViewerMobile.xcodeproj](ios/FrameViewerMobile.xcodeproj)，选择 `FrameViewerMobile` scheme 和 iPhone 或 iPad 模拟器，点击运行。目标系统为 iOS / iPadOS 17 或更高版本。真机开发签名可在 Signing & Capabilities 中选择自己的 Team。
+2. 在连接设置中填写 **0.7 或更新版本的交换服务器**地址、服务器令牌和**要镜像的桌面审阅机 IP**。桌面「关于 → 审阅交换服务器」可复制本机收件 IP。应用在前台刷新列表，显示服务器的提交时间。点一条记录即可下载并校验原片，下载后可以离线打开。
+3. 在播放器中播放、拖时间线或逐帧步进，通过右上角信息按钮查看工程备注。用画笔或点选文字工具在当前帧批注，完成后自动保存在手机。点「发回」核对制作端收件 IP，通过交换服务器发送包含原片及逐帧批注的新工程包。制作端打开后，Agent 可用桌面播放器 MCP 读取笔迹坐标和文字原文。
+
+手机列表包含通过该交换服务器投递的审阅，直接上传给桌面播放器的包只保存在桌面。移动端使用 AVFoundation 解码本地视频，素材格式支持取决于 iOS 设备。服务器按原包字节计入磁盘额度。[镜像接口、保留与升级](exchange/README.md)
 
 ## 让 Codex 查看对比画面
 

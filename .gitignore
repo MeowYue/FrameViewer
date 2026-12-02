@@ -5,3 +5,5 @@ dist/
 vcpkg_installed/
 CMakeUserPresets.json
 __pycache__/
+xcuserdata/
+*.xcuserstate

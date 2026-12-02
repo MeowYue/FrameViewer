@@ -324,6 +324,16 @@
           "type": "string",
           "maxLength": 160
         },
+        "metadata": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "maxLength": 4096,
+              "description": "Plain-text project note. The limit is measured in UTF-16 code units."
+            }
+          }
+        },
         "clips": {
           "type": "array",
           "items": {

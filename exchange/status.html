@@ -23,11 +23,11 @@
       <div><span>等待收取</span><strong id="queued"></strong></div>
       <div><span>上传中</span><strong id="uploading"></strong></div>
       <div><span>已送达</span><strong id="delivered"></strong></div>
-      <div><span>队列额度</span><strong id="storage"></strong></div>
+      <div><span>存储占用 / 额度</span><strong id="storage"></strong><small id="usage"></small></div>
     </div>
     <div class="panels">
       <section class="card"><div class="card-head"><h2>最近审阅</h2><span id="time"></span></div>
-        <div class="scroll"><table><thead><tr><th>审阅名称</th><th>目标 IP</th><th>大小</th><th>状态</th></tr></thead>
+        <div class="scroll"><table><thead><tr><th>审阅名称</th><th>目标 IP</th><th>提交时间</th><th>大小</th><th>状态</th></tr></thead>
         <tbody id="reviews"></tbody></table></div><p class="empty" id="no-reviews">暂无审阅</p></section>
       <section class="card"><div class="card-head"><h2>接收端</h2></div><ul id="receivers"></ul>
         <p class="empty" id="no-receivers">暂无接收端连接</p></section>

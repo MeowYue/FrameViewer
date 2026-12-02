@@ -134,6 +134,8 @@ QJsonArray tools() {
              "Returns review_id and exchange status after upload. The tab's save path and edits are preserved.",
              {{"server_ip", QJsonObject{{"type","string"}}}, {"server_token", QJsonObject{{"type","string"}}},
               {"target_ip", QJsonObject{{"type","string"}}}, {"title", QJsonObject{{"type","string"},{"maxLength",256}}},
+              {"note", QJsonObject{{"type","string"},{"maxLength",4096},
+                                   {"description","Optional project-wide plain text, up to 4096 UTF-16 code units. Overrides metadata.note only in the submitted snapshot. An empty string clears it."}}},
               {"request_id", QJsonObject{{"type","string"},{"format","uuid"}}}}, {"server_ip","target_ip"}),
         tool("submit_review",
              "Deliver a review directly to this viewer's inbox. For format, schema and a Python packer use get_review_kit. Save the project "
@@ -183,7 +185,7 @@ QJsonArray tools() {
         tool("close_tab", "Close a saved or empty tab. Save unsaved edits first. Returns the remaining tabs.", {},
              {"tab_id"}),
         tool("get_state",
-             "Read the project, timeline, active comparison and each clip's index and Inspector transform."),
+             "Read the project including its project_note, timeline, active comparison and each clip's index and Inspector transform."),
         tool("add_media", "Append local video files to the open review in the given order.",
              {{"paths", QJsonObject{{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"items", path}}}},
              {"paths"}),

@@ -1,0 +1,311 @@
+import CryptoKit
+import Foundation
+import zlib
+
+struct ReviewAsset: Decodable {
+    let name: String
+    let bytes: Int64
+}
+
+struct ReviewClip: Decodable {
+    let path: String
+    let `in`: Int?
+    let out: Int?
+    let offset: Int?
+    let phaseSeconds: Double?
+    let crop: [Int]?
+    let transform: Placement?
+    struct Placement: Decodable {
+        let x, y, rotation, scale: Double?
+    }
+}
+
+struct PencilStroke: Codable {
+    var color: String
+    var width: Double
+    var points: [Double]
+}
+
+struct PencilText: Codable {
+    var index: Int
+    var x, y: Double
+    var color: String
+    var font_size: Double
+    var text: String
+}
+
+struct PencilFrame: Codable {
+    var frame: Int
+    var strokes: [PencilStroke]
+    var texts: [PencilText]?
+}
+
+struct PencilDocument: Codable {
+    var color: String
+    var width: Double
+    var font_size: Double?
+    var ghosting: Bool
+    var before, after: Int
+    var fade: Bool
+    var referenceSize: [Double]?
+    var frames: [PencilFrame]
+
+    static let blank = PencilDocument(color: "#ffffcf4a", width: 3, font_size: 24, ghosting: false,
+                                      before: 2, after: 2, fade: true, referenceSize: nil, frames: [])
+
+    mutating func edit(frame: Int, change: (inout PencilFrame) -> Void) {
+        if let i = frames.firstIndex(where: { $0.frame == frame }) {
+            change(&frames[i])
+            if frames[i].strokes.isEmpty && (frames[i].texts ?? []).isEmpty { frames.remove(at: i) }
+        } else {
+            var marks = PencilFrame(frame: frame, strokes: [], texts: nil)
+            change(&marks)
+            if !marks.strokes.isEmpty || !(marks.texts ?? []).isEmpty { frames.append(marks) }
+        }
+    }
+}
+
+struct ReviewScene: Decodable {
+    struct Metadata: Decodable { let note: String? }
+    let format: String
+    let version: Int
+    let title: String?
+    let metadata: Metadata?
+    let fps: Double?
+    let frame, timelineStart, primary, reference, mode: Int?
+    let mix: Double?
+    let loop, sound, overlapOnly: Bool?
+    let clips: [ReviewClip]
+    let annotations: PencilDocument?
+}
+
+struct ReviewProject: Identifiable {
+    let directory: URL
+    let scene: ReviewScene
+    let assets: [ReviewAsset]
+    fileprivate let document: Data
+    var id: URL { directory }
+    var title: String { scene.title.flatMap { $0.isEmpty ? nil : $0 } ?? "审阅工程" }
+    var note: String { scene.metadata?.note ?? "" }
+
+    // Change only the annotations subtree, so current and future desktop project fields survive a mobile edit.
+    func saving(_ marks: PencilDocument) throws -> Self {
+        guard var root = try JSONSerialization.jsonObject(with: document) as? [String: Any],
+              var raw = root["scene"] as? [String: Any] else { throw PackageError.invalid("工程清单") }
+        raw["annotations"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(marks))
+        raw["version"] = 3
+        root["scene"] = raw
+        let bytes = try JSONSerialization.data(withJSONObject: root)
+        let updated = try ReviewPackage.parse(bytes, at: directory)
+        try bytes.write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
+        return updated
+    }
+}
+
+enum PackageError: LocalizedError {
+    case invalid(String)
+    case space
+    case existing
+    var errorDescription: String? {
+        switch self {
+        case .invalid(let field): return "审阅包中的" + field + "无效或不完整。"
+        case .space: return "设备空间不足，无法展开审阅素材。"
+        case .existing: return "审阅目录已存在。"
+        }
+    }
+}
+
+enum ReviewPackage {
+    private static let magic = Data([0x46, 0x56, 0x50, 0x4b, 13, 10, 26, 10])
+    private static let blockSize = 1 << 20
+    private static let maxManifest = 32 << 20
+    private static let maxSize: Int64 = 1 << 40
+    private struct Manifest: Decodable {
+        let scene: ReviewScene
+        let assets: [ReviewAsset]
+    }
+    private static func member(_ index: Int, _ asset: ReviewAsset) -> String { "media/\(index)/\(asset.name)" }
+    private static let windowsDeviceName = #"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:[ .]|$)"#
+
+    private static func isPortableMemberName(_ name: String) -> Bool {
+        let scalars = name.unicodeScalars
+        // Swift String equality folds canonically equivalent spellings; the wire format requires NFC bytes.
+        return !name.isEmpty && name.utf8.count <= 160 && !name.hasSuffix(".") &&
+            scalars.first?.properties.isWhitespace == false && scalars.last?.properties.isWhitespace == false &&
+            name.utf8.elementsEqual(name.precomposedStringWithCanonicalMapping.utf8) &&
+            !scalars.contains { $0.value < 32 || $0.value == 127 } &&
+            name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:<>|\"?*")) == nil &&
+            name.range(of: windowsDeviceName, options: [.regularExpression, .caseInsensitive]) == nil
+    }
+
+    fileprivate static func parse(_ data: Data, at directory: URL) throws -> ReviewProject {
+        guard (1...maxManifest).contains(data.count) else { throw PackageError.invalid("清单长度") }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: data)
+        let s = manifest.scene
+        guard s.format == "FrameViewer", (1...3).contains(s.version), (0.001...1000).contains(s.fps ?? 24),
+              manifest.assets.count <= 4096, s.clips.count <= 4096,
+              (s.metadata?.note?.utf16.count ?? 0) <= 4096 else { throw PackageError.invalid("工程属性") }
+        var size: Int64 = 0
+        var members = Set<String>()
+        for (i, a) in manifest.assets.enumerated() {
+            let name = a.name
+            guard isPortableMemberName(name), a.bytes >= 0, a.bytes <= maxSize - size else {
+                throw PackageError.invalid("素材清单")
+            }
+            size += a.bytes
+            members.insert(member(i, a))
+        }
+        guard Set(s.clips.map(\.path)) == members else { throw PackageError.invalid("素材引用") }
+        for clip in s.clips {
+            guard abs(Double(clip.offset ?? 0)) <= 100_000_000,
+                  (clip.in ?? 0) >= 0, (clip.out ?? -1) >= -1,
+                  clip.crop.map({ $0.count == 4 && $0.allSatisfy { $0 >= 0 } }) ?? true,
+                  (0.01...100).contains(clip.transform?.scale ?? 1),
+                  abs(clip.transform?.x ?? 0) <= 10000, abs(clip.transform?.y ?? 0) <= 10000
+            else { throw PackageError.invalid("剪辑设置") }
+        }
+        if let p = s.annotations {
+            if !p.frames.isEmpty {
+                guard let r = p.referenceSize, r.count == 2, r.allSatisfy({ (1...1e8).contains($0) }) else {
+                    throw PackageError.invalid("标注参考画布")
+                }
+            }
+            var indices = Set<Int>()
+            for frame in p.frames {
+                guard Int32(exactly: frame.frame) != nil, indices.insert(frame.frame).inserted,
+                      frame.strokes.allSatisfy({ !$0.points.isEmpty && $0.points.count.isMultiple(of: 2) && $0.width > 0 })
+                else { throw PackageError.invalid("逐帧笔迹") }
+                var previous = -1
+                for text in frame.texts ?? [] {
+                    guard text.index > previous, text.index < frame.strokes.count + (frame.texts?.count ?? 0),
+                          text.font_size > 0, text.text.utf16.count <= 4096 else { throw PackageError.invalid("文字批注") }
+                    previous = text.index
+                }
+            }
+        }
+        return ReviewProject(directory: directory, scene: s, assets: manifest.assets, document: data)
+    }
+
+    private static func exact(_ file: FileHandle, _ count: Int) throws -> Data {
+        var data = try file.read(upToCount: count) ?? Data()
+        while data.count < count {
+            guard let more = try file.read(upToCount: count - data.count), !more.isEmpty else { throw PackageError.invalid("文件长度") }
+            data.append(more)
+        }
+        return data
+    }
+
+    private static func word(_ file: FileHandle) throws -> UInt32 {
+        try exact(file, 4).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+    }
+
+    private static func inflateBlock(_ source: Data, count: Int) throws -> Data {
+        var result = Data(count: count)
+        var outBytes = uLong(count), inBytes = uLong(source.count)
+        let code = result.withUnsafeMutableBytes { dst in
+            source.withUnsafeBytes { src in
+                uncompress2(dst.bindMemory(to: Bytef.self).baseAddress, &outBytes,
+                            src.bindMemory(to: Bytef.self).baseAddress, &inBytes)
+            }
+        }
+        guard code == Z_OK, outBytes == count, inBytes == source.count else { throw PackageError.invalid("压缩块") }
+        return result
+    }
+
+    // The caller provides a new directory. Failed or cancelled extractions remove only files created here.
+    static func open(archive: URL, into directory: URL) throws -> ReviewProject {
+        let fm = FileManager.default
+        let file = try FileHandle(forReadingFrom: archive)
+        defer { try? file.close() }
+        guard try exact(file, 8) == magic, try word(file) == 1 else { throw PackageError.invalid("格式或版本") }
+        let length = Int(try word(file))
+        guard (1...maxManifest).contains(length) else { throw PackageError.invalid("清单长度") }
+        let bytes = try exact(file, length)
+        guard try exact(file, 32) == Data(SHA256.hash(data: bytes)) else { throw PackageError.invalid("清单校验值") }
+        let project = try parse(bytes, at: directory)
+        guard !fm.fileExists(atPath: directory.path) else { throw PackageError.existing }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            let free = try directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+            if let free, Int64(free) < project.assets.reduce(0, { $0 + $1.bytes }) { throw PackageError.space }
+            for (index, asset) in project.assets.enumerated() {
+                let path = directory.appendingPathComponent(member(index, asset))
+                try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard fm.createFile(atPath: path.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                let output = try FileHandle(forWritingTo: path)
+                defer { try? output.close() }
+                var remaining = asset.bytes
+                var hash = SHA256()
+                while remaining > 0 {
+                    try Task.checkCancellation()
+                    let count = Int(min(Int64(blockSize), remaining)), w = try word(file)
+                    let raw = (w & 0x80000000) != 0, n = Int(w & 0x7fffffff)
+                    guard raw ? n == count : (n > 0 && n < count) else { throw PackageError.invalid("数据块长度") }
+                    let compressed = try exact(file, n)
+                    let data = raw ? compressed : try inflateBlock(compressed, count: count)
+                    hash.update(data: data)
+                    try output.write(contentsOf: data)
+                    remaining -= Int64(count)
+                }
+                guard try exact(file, 32) == Data(hash.finalize()) else { throw PackageError.invalid("素材校验值") }
+            }
+            guard (try file.read(upToCount: 1) ?? Data()).isEmpty else { throw PackageError.invalid("文件末尾") }
+            try bytes.write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
+            return project
+        } catch {
+            try? fm.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    static func load(from directory: URL) throws -> ReviewProject {
+        let file = try FileHandle(forReadingFrom: directory.appendingPathComponent("manifest.json"))
+        defer { try? file.close() }
+        let bytes = try file.read(upToCount: maxManifest + 1) ?? Data()
+        let project = try parse(bytes, at: directory)
+        for (index, asset) in project.assets.enumerated() {
+            let url = directory.appendingPathComponent(member(index, asset))
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, Int64(values.fileSize ?? -1) == asset.bytes else { throw PackageError.invalid("本地素材") }
+        }
+        return project
+    }
+
+    // Assemble the exact project snapshot supplied by the editor, streaming pre-compressed originals in raw blocks.
+    static func write(project: ReviewProject, to archive: URL) throws {
+        let fm = FileManager.default
+        let temp = archive.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        guard fm.createFile(atPath: temp.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+        defer { try? fm.removeItem(at: temp) }
+        let output = try FileHandle(forWritingTo: temp)
+        defer { try? output.close() }
+        func writeWord(_ number: UInt32) throws {
+            let value = withUnsafeBytes(of: number.littleEndian) { Data($0) }
+            try output.write(contentsOf: value)
+        }
+        try output.write(contentsOf: magic)
+        try writeWord(1)
+        try writeWord(UInt32(project.document.count))
+        try output.write(contentsOf: project.document)
+        try output.write(contentsOf: Data(SHA256.hash(data: project.document)))
+        for (index, asset) in project.assets.enumerated() {
+            try Task.checkCancellation()
+            let file = try FileHandle(forReadingFrom: project.directory.appendingPathComponent(member(index, asset)))
+            defer { try? file.close() }
+            var hash = SHA256(), remaining = asset.bytes
+            while remaining > 0 {
+                try Task.checkCancellation()
+                let data = try exact(file, Int(min(Int64(blockSize), remaining)))
+                try writeWord(0x80000000 | UInt32(data.count))
+                try output.write(contentsOf: data)
+                hash.update(data: data)
+                remaining -= Int64(data.count)
+            }
+            guard (try file.read(upToCount: 1) ?? Data()).isEmpty else { throw PackageError.invalid("素材长度") }
+            try output.write(contentsOf: Data(hash.finalize()))
+        }
+        try output.synchronize()
+        try output.close()
+        try fm.moveItem(at: temp, to: archive)
+    }
+}

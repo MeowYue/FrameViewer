@@ -47,7 +47,7 @@ $tokenFile = Join-Path $dataDir 'exchange.token'
 & (Join-Path $appDir 'Start-Exchange.cmd') --bind $serverIp --port $port --data-dir "$dataDir"
 ```
 
-这个命令在前台运行，另开同一账户的 PowerShell 做下面的检查，沿用 `$appDir`、`$serverIp`、`$port`、`$base`、`$dataDir` 和 `$tokenFile` 的实际值。启动器也接受 `--help`。无参数启动默认监听 `0.0.0.0:45782`，默认数据目录为当前运行账户的 `~\.frameviewer-exchange`。需要大容量卷时，把 `--data-dir` 指向该账户可读写的本地专用目录，放在解压目录以外。默认待处理额度 64 GiB，可用 `--quota-gib` 调整。
+这个命令在前台运行，另开同一账户的 PowerShell 做下面的检查，沿用 `$appDir`、`$serverIp`、`$port`、`$base`、`$dataDir` 和 `$tokenFile` 的实际值。启动器也接受 `--help`。无参数启动默认监听 `0.0.0.0:45782`，默认数据目录为当前运行账户的 `~\.frameviewer-exchange`。需要大容量卷时，把 `--data-dir` 指向该账户可读写的本地专用目录，放在解压目录以外。上传预留、待收包和签收后保留的原包共用 64 GiB 默认额度，可用 `--quota-gib` 调整。额度用完会拒绝新预留，已收原包仍可下载。
 
 首次启动会在数据目录生成 `exchange.token`。保留原令牌，检查目录的 NTFS 权限仅授予部署账户和必要管理员。通过已约定的私密渠道向两端交付令牌。聊天、终端输出、命令参数、日志和 URL 只写令牌文件路径。已有部署使用 `--token-file` 或环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN` 时沿用原来源，验证命令从同一来源在进程内读取令牌。
 
@@ -94,6 +94,9 @@ New-NetFirewallRule -Name $ruleName -DisplayName "FrameViewer Exchange $port" -D
 2. 在发送端任选下面一种方式投递，记下 `review_id`。状态页应先显示这条审阅已经排队（`queued`）。
 3. 重新启用接收播放器的交换收件。打开其右上角审阅列表，看到新条目后检查工程能打开、视频能解码。在网页上按标题和目标 IP 找到这条记录，确认已变为「已送达」。需要按 ID 精确核对时，用交换令牌请求 `GET /v1/status`，在响应的 `reviews` 数组中检查对应 `review_id` 的 `status` 为 `delivered`。如果现场暂时没有接收机，交接时记录该 ID 和 `queued`，明确注明跨机送达待验。
 
+4. 在手机镜像里选择同一服务器和桌面目标 IP，核对该条目的提交时间，再下载并打开。也可用交换令牌请求 `GET /v1/mirror/reviews?target_ip=<目标IP>` 查找对应 ID，通过 `GET /v1/mirror/<review_id>/package?target_ip=<目标IP>` 取包并核对列表内的 SHA-256。桌面签收后原包仍可获取。镜像只能读取经此服务器提交的审阅，持有服务器令牌的客户端可以选择任一收件 IP。
+5. 需要验收手机批注回传时，打开手机保存后的工程包并投递到制作机收件 IP。确认或修改由首次提交 TCP 来源地址预填的目标，代发机、代理和旧记录可能需要手动填写。收到新 `review_id` 后，在制作端开包检查批注。
+
 **播放器 MCP。** 让 Agent 在发送方播放器上调用 `send_review`。三个路由字段为服务器地址 `server_ip`、服务器令牌 `server_token`、接收机 IP `target_ip`。可在发送方的「关于 → 审阅交换服务器」预存同一地址的令牌，Agent 即可省略 `server_token`。例如工具参数可以是 `{"server_ip":"192.168.1.20:45782","target_ip":"192.168.1.35","title":"走路镜头复核"}`。可指定 `tab_id` 选择要发的标签。
 
 **无播放器的 Python 客户端。** 在有原始素材的 Windows 机器解压同一份部署包，设置 `$appDir` 为该机的解压目录，`$base` 为服务器地址。传工程会把所引用的原片一起打包，也可以直接传一段或多段视频。令牌由发送方终端隐藏输入，非交互环境用 `--token-file` 传私密文件路径。
@@ -139,5 +142,5 @@ Get-ScheduledTask -TaskName $name | Select-Object TaskName,State
 
 - **升级前**记录原发布目录、任务账户、绑定参数、令牌来源以及防火墙规则名。选无活动上传的时段停止前台服务或使用 `Stop-ScheduledTask -TaskName $name`。确认指定端口的旧进程已退出。在同一账户的私密备份位置复制整个数据目录，包括数据库、包和令牌文件。自定义令牌、证书私钥按原有保密方式备份。
 - **升级**另选新目录解压并校验新版，把启动命令或原任务的 Action 指向新的运行时、脚本和工作目录，保持原来的数据目录。例如使用新版路径生成第 5 节的 `$action` 后执行 `Set-ScheduledTask -TaskName $name -Action $action`。防火墙若限制了程序路径，按同一授权范围将该条规则的程序更新为新版的 `runtime\python.exe`。启动一个实例，用原令牌验证仍可访问，核对原有的待收 ID 和离线交付。
-- **回滚**停新版并保留当前数据快照，把任务和程序路径规则切回原发布目录。原版本能读取当前队列时，继续使用同一数据目录。若遇到存储格式不兼容，保留新数据，核对升级后的投递和回执后再决定如何恢复停机备份。直接覆盖会丢失期间收到的新审阅。
+- **回滚**停新版并保留当前数据快照，把任务和程序路径规则切回原发布目录。启用镜像后，旧版服务器会在启动时删除已经签收的原包。回滚到这种版本时，为旧程序使用独立目录和升级前的备份，保管新版数据目录以便恢复镜像和核对期间新增的审阅。
 - **交接报告**填写包 SHA-256、运行账户、发布目录和数据目录、实际绑定的服务器 IP/端口、状态页和 MCP URL、认证检测结果、验收 `review_id` 与状态、是否启用了自启动、实际的防火墙范围。令牌只记录来源和私密交付方式。

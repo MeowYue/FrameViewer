@@ -3,6 +3,7 @@
 #include "Annotations.h"
 #include "ClipTransform.h"
 
+#include <QJsonObject>
 #include <QMargins>
 #include <QString>
 #include <QVector>
@@ -20,7 +21,10 @@ struct ClipSettings {
 };
 
 struct Scene {
+    static constexpr int maxNoteLength = 4096;
     QString title;
+    QJsonObject metadata;
+    QString note() const { return metadata.value("note").toString(); }
     QVector<ClipSettings> clips;
     Annotations annotations;
     double fps = 24.0;

@@ -15,6 +15,28 @@ class PencilSceneTest : public QObject {
     QString path() const { return directory.filePath("review.frameview"); }
 
 private slots:
+    void projectMetadata() {
+        const QString note = QStringLiteral("🐈").repeated(Scene::maxNoteLength / 2);
+        const QJsonObject meta{{"note", note}, {"external", QJsonArray{1, 2}}};
+        QJsonObject doc{{"format", "FrameViewer"}, {"version", 1}, {"clips", QJsonArray{}}, {"metadata", meta}};
+        Scene scene;
+        QString error;
+        QVERIFY2(readSceneDocument(doc, path(), scene, error), qPrintable(error));
+        QCOMPARE(scene.metadata, meta);
+        QVERIFY2(saveScene(path(), scene, error), qPrintable(error));
+        Scene restored;
+        QVERIFY2(loadScene(path(), restored, error), qPrintable(error));
+        QCOMPARE(restored.metadata, meta);
+        for (const QJsonValue &bad : {QJsonValue(note + "a"), QJsonValue(12), QJsonValue(QJsonValue::Null)}) {
+            doc["metadata"] = QJsonObject{{"note", bad}};
+            QVERIFY(!readSceneDocument(doc, path(), scene, error));
+            QCOMPARE(scene.note(), note);
+        }
+        doc.remove("metadata");
+        QVERIFY(readSceneDocument(doc, path(), scene, error));
+        QVERIFY(scene.note().isEmpty());
+    }
+
     void legacyAndSettingsOnly() {
         // This project predates annotations.
         QFile file(path());

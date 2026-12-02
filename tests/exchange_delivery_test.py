@@ -153,15 +153,19 @@ def run(executable, work):
         sender.text("add_media", paths=[str(movie)])
         sender.text("rename_tab", name="镜头复核")
         tab = sender.text("get_state")["tab_id"]
+        package_note = "请检查重心转换。\n第 16 帧 <hold> 🐈"
         sender_args = {"server_ip": addr, "target_ip": "127.0.0.1", "tab_id": tab,
-                       "request_id": str(uuid.uuid4())}
+                       "note": package_note, "request_id": str(uuid.uuid4())}
         assert sender.call("send_review", {**sender_args, "server_token": "incorrect"}).get("isError")
+        for invalid in (12, "🐈" * 2048 + "x"):
+            bad = sender.call("send_review", {**sender_args, "server_token": token, "note": invalid})
+            assert bad.get("isError") and "note" in bad["content"][0]["text"]
         result = sender.text("send_review", **sender_args, server_token=token)
         review_id = result["review_id"]
         assert result["status"] == "queued" and result["request_id"] == sender_args["request_id"]
         assert sender.text("send_review", **sender_args, server_token=token)["review_id"] == review_id
         state = sender.text("get_state")
-        assert state["tab_id"] == tab and state["dirty"] and not state["project"]
+        assert state["tab_id"] == tab and state["dirty"] and not state["project"] and state["project_note"] == ""
 
         # Exercise the client source obtained through MCP, in an empty directory outside the repository.
         script = work / "downloaded_client.py"
@@ -176,6 +180,8 @@ def run(executable, work):
     with ExitStack() as desktop:
         with exchange(work / "relay", token, port) as restarted:
             assert statuses(restarted) == {review_id: "queued", other: "queued"}
+            code, queued = restarted.request("GET", "/v1/inbox/next", None, {"Authorization": "Bearer " + token})
+            assert code == 200 and queued["review_id"] == review_id and queued["submitted_at"] > 0
             receiver = desktop.enter_context(player(executable, work / "destination", restarted))
             wait_for(lambda: statuses(restarted).get(review_id) == "delivered", "Receiver did not confirm storage")
             assert statuses(restarted)[other] == "queued"
@@ -184,9 +190,11 @@ def run(executable, work):
             receipt_file, = (work / "destination/inbox").glob("*/receipt.json")
             receipt = json.loads(receipt_file.read_bytes())
             assert receipt["exchange_id"] == review_id and receipt["unread"]
+            assert receipt["submitted_at"] == queued["submitted_at"]
             project, = receipt_file.parent.glob("*.frameview")
             opened = receiver.text("open_project", path=str(project))
-            assert opened["name"] == "镜头复核"
+            assert opened["name"] == "镜头复核" and opened["project_note"] == package_note
+            assert json.loads(project.read_bytes())["metadata"]["note"] == package_note
             assert Path(opened["clips"][0]["path"]).read_bytes() == movie.read_bytes()
             # Saved credentials may only be reused for the configured origin.
             denied = receiver.call("send_review", {"server_ip":"127.0.0.1:1", "target_ip":"127.0.0.1"})

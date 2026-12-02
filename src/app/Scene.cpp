@@ -61,6 +61,14 @@ QJsonObject pencilMarksJson(const PencilMarks &marks) {
 }
 
 namespace {
+bool validMetadata(const QJsonObject &metadata, QString &error) {
+    const auto note = metadata.value("note");
+    if (note.isUndefined() || (note.isString() && note.toString().size() <= Scene::maxNoteLength))
+        return true;
+    error = QStringLiteral("工程备注必须是文本，长度不能超过 4096 个 UTF-16 码元。");
+    return false;
+}
+
 QJsonObject writeAnnotations(const Annotations &annotations) {
     const auto &settings = annotations.settings;
     QJsonObject object{{"color", settings.color.name(QColor::HexArgb)}, {"width", settings.width},
@@ -174,6 +182,7 @@ QString sourceTag(int index) {
 }
 
 bool saveScene(const QString &path, const Scene &scene, QString &error) {
+    if (!validMetadata(scene.metadata, error)) return false;
     const QDir directory = QFileInfo(path).absoluteDir();
     QJsonArray clips;
     for (const auto &clip : scene.clips) {
@@ -213,6 +222,7 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
                        {"sound", scene.sound},
                        {"overlapOnly", scene.overlapOnly}};
     if (!scene.title.isEmpty()) object.insert("title", scene.title);
+    if (!scene.metadata.isEmpty()) object.insert("metadata", scene.metadata);
     if (withAnnotations)
         object.insert("annotations", writeAnnotations(scene.annotations));
     QSaveFile file(path);
@@ -248,6 +258,12 @@ bool readSceneDocument(const QJsonObject &object, const QString &path, Scene &sc
     }
     Scene result;
     result.title = object.value("title").toString().trimmed().left(160);
+    if (object.contains("metadata") && !object.value("metadata").isObject()) {
+        error = QStringLiteral("工程 metadata 字段必须是对象。");
+        return false;
+    }
+    result.metadata = object.value("metadata").toObject();
+    if (!validMetadata(result.metadata, error)) return false;
     if ((version >= 2 || object.contains("annotations")) &&
         !readAnnotations(object["annotations"].toObject(), result.annotations)) {
         error = QStringLiteral("工程中的手绘标记数据无效。");

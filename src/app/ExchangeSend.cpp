@@ -191,10 +191,18 @@ void sendExchangeReview(QObject &owner, const Scene &scene, const QString &name,
     }
     const auto title = args.contains("title") ? args.value("title").toString().trimmed() : name;
     if (title.isEmpty() || title.size() > 256) { done(failure("Supply a title of 1 to 256 characters.")); return; }
+    Scene snapshot = scene;
+    if (args.contains("note")) {
+        const auto note = args.value("note");
+        if (!note.isString() || note.toString().size() > Scene::maxNoteLength) {
+            done(failure("note must be a string of at most 4096 UTF-16 code units.")); return;
+        }
+        snapshot.metadata.insert("note", note);
+    }
     const QUuid uuid = args.contains("request_id") ? QUuid(args.value("request_id").toString()) : QUuid::createUuid();
     if (uuid.isNull()) { done(failure("Supply a valid nonzero request_id UUID.")); return; }
     auto *delivery = new Delivery(owner, origin, token, target.toString(), title, uuid.toString(QUuid::WithoutBraces),
                                   std::move(done));
-    delivery->start(scene);
+    delivery->start(std::move(snapshot));
 }
 }

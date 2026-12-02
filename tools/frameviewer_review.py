@@ -69,7 +69,7 @@ def _write_asset(out, path, stamp, store):
         out.write(digest.digest())
 
 
-def pack_review(inputs, output, *, title=None, fps=None, store=False):
+def pack_review(inputs, output, *, title=None, note=None, fps=None, store=False):
     """Pack one .frameview or an ordered sequence of movies. Return the output Path."""
     if isinstance(inputs, (str, os.PathLike)):
         inputs = [inputs]
@@ -98,6 +98,17 @@ def pack_review(inputs, output, *, title=None, fps=None, store=False):
         if not title.strip() or len(title.strip().encode("utf-16-le")) > 320:
             raise ValueError("Scene title must contain 1 to 160 UTF-16 code units.")
         scene["title"] = title.strip()
+
+    metadata = scene.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError("Project metadata must be an object.")
+    if note is not None:
+        metadata["note"] = note
+        scene["metadata"] = metadata
+    if "note" in metadata:
+        value = metadata["note"]
+        if not isinstance(value, str) or len(value.encode("utf-16-le")) > 8192:
+            raise ValueError("Project note must be text of up to 4096 UTF-16 code units.")
 
     clips = scene.get("clips")
     if not isinstance(clips, list) or len(clips) > MAX_CLIPS:
@@ -250,6 +261,7 @@ def main():
     pack.add_argument("inputs", nargs="+", metavar="INPUT")
     pack.add_argument("-o", "--output", required=True, metavar="FILE.frameviewpkg")
     pack.add_argument("--title", help="Project tab name")
+    pack.add_argument("--note", help="Global review note, preserved as plain text in the project")
     pack.add_argument("--fps", type=float, help="Project frame rate for movies (default 24)")
     pack.add_argument("--store", action="store_true", help="Store original blocks directly to speed up packaging compressed movies")
     send = actions.add_parser("send", help="Send a package through a FrameViewer exchange")
@@ -262,7 +274,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == "pack":
-            print(pack_review(args.inputs, args.output, title=args.title, fps=args.fps, store=args.store))
+            print(pack_review(args.inputs, args.output, title=args.title, note=args.note, fps=args.fps, store=args.store))
         else:
             token = args.token_file.read_text(encoding="utf-8").strip() if args.token_file else os.environ.get(
                 "FRAMEVIEWER_EXCHANGE_TOKEN")

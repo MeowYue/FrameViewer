@@ -28,7 +28,7 @@ void ProjectTabs::setupInbox(QToolButton *button) {
     m_badge->setGeometry(25, 2, 9, 9);
     m_badge->setStyleSheet("background:#ef6159;border:1px solid #251b1a;border-radius:4px");
     m_inboxDock = new QDockWidget("审阅列表", centralWidget());
-    m_inboxDock->setFixedWidth(320);
+    m_inboxDock->setFixedWidth(408);
     m_inboxDock->setAutoFillBackground(true);
     m_inboxDock->setObjectName("reviewInboxPanel");
     m_inboxDock->setFeatures(QDockWidget::DockWidgetClosable);
@@ -40,10 +40,12 @@ void ProjectTabs::setupInbox(QToolButton *button) {
     m_items = new QTreeWidget;
     m_items->setObjectName("reviewInboxItems");
     m_items->setRootIsDecorated(false);
-    m_items->setHeaderLabels({"工程", "状态"});
+    m_items->setHeaderLabels({"工程", "状态", "提交时间"});
+    m_items->headerItem()->setToolTip(2, "服务器接受提交的时间，以本地时区显示");
     m_items->header()->setStretchLastSection(false);
     m_items->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_items->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_items->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     layout->addWidget(m_items, 1);
     m_inboxDock->setWidget(body);
     m_inboxDock->hide();
@@ -120,6 +122,10 @@ void ProjectTabs::refreshInbox() {
                           : entry.verifying ? QStringLiteral("校验中")
                           : QString("%1%").arg(entry.total > 0 ? 100 * entry.received / entry.total : 0);
         row->setText(1, status);
+        row->setText(2, entry.submittedAt.isValid()
+            ? entry.submittedAt.toLocalTime().toString("yyyy-MM-dd HH:mm:ss") : QStringLiteral("未知"));
+        row->setToolTip(2, entry.submittedAt.isValid()
+            ? entry.submittedAt.toUTC().toString(Qt::ISODate) : QStringLiteral("这条审阅未记录提交时间"));
         auto font = row->font(0);
         font.setBold(entry.unread);
         row->setFont(0, font);
