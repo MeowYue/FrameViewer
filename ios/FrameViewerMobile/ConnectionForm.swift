@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ConnectionForm: View {
+    var isInitial = false
     @EnvironmentObject private var library: ReviewLibrary
     @Environment(\.dismiss) private var dismiss
     @State private var server = ""
@@ -9,71 +10,125 @@ struct ConnectionForm: View {
     @State private var tokenOrigin: URL?
     @State private var ownIP: String?
     @State private var checking = false
+    @State private var initialized = false
+    @State private var connectionTask: Task<Void, Never>?
     @State private var error: String?
+    @FocusState private var field: Field?
+
+    private enum Field { case server, token, target }
+
+    private var incomplete: Bool {
+        server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || token.isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     TextField("服务器 IP 或 HTTPS 地址", text: $server)
-                        .keyboardType(.URL).accessibilityIdentifier("serverAddress")
+                        .keyboardType(.URL).focused($field, equals: .server)
+                        .submitLabel(.next).onSubmit { field = .token }
+                        .accessibilityIdentifier("serverAddress")
                     SecureField("服务器令牌", text: $token).privacySensitive().textContentType(.oneTimeCode)
+                        .focused($field, equals: .token)
+                        .submitLabel(.next).onSubmit { field = .target }
                         .accessibilityIdentifier("serverToken")
                 } header: { Text("交换服务器") } footer: {
-                    Text("裸 IP 默认使用 45782 端口。HTTP 连接适用于可信局域网或加密 VPN。")
+                    Text("只填服务器 IP 时使用 45782 端口。")
                 }
                 .listRowBackground(Palette.card)
                 Section {
                     TextField("镜像目标 IP", text: $target)
+                        .focused($field, equals: .target).submitLabel(.go).onSubmit { connect() }
                         .accessibilityIdentifier("mirrorTarget")
-                    HStack {
-                        Text("本机路由 IP")
-                        Spacer()
-                        if checking { ProgressView() }
-                        else if let ownIP { Text(ownIP).foregroundStyle(Palette.muted) }
-                        Button("检测") { probe() }.disabled(checking || token.isEmpty || server.isEmpty)
-                            .buttonStyle(.borderless)
+                    if !isInitial {
+                        HStack {
+                            Text("本机路由 IP")
+                            Spacer()
+                            if checking { ProgressView() }
+                            else if let ownIP { Text(ownIP).foregroundStyle(Palette.muted) }
+                            Button("检测") { probe() }.disabled(checking || token.isEmpty || server.isEmpty)
+                                .buttonStyle(.borderless)
+                        }
+                        if let ownIP, target != ownIP {
+                            Button("使用本机 IP 作为镜像目标") { target = ownIP }
+                        }
                     }
-                    if let ownIP, target != ownIP {
-                        Button("使用本机 IP 作为镜像目标") { target = ownIP }
-                    }
-                } header: { Text("镜像设置") } footer: {
-                    Text("镜像目标是你要查看的收件机器。服务器看到的本机 IP 单独显示。")
+                } header: { Text("收件机器") } footer: {
+                    Text("填写桌面审阅机的收件 IP，手机会显示发给它的稿件。")
                 }
                 .listRowBackground(Palette.card)
-                if let error { Text(error).foregroundStyle(Palette.accent).listRowBackground(Palette.card) }
-            }
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
-            .scrollContentBackground(.hidden).background(Palette.paper)
-            .navigationTitle("交换连接").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        do {
-                            try library.configure(server: server, target: target, token: token)
-                            dismiss()
-                            Task { await library.refresh() }
-                        } catch { self.error = error.localizedDescription }
-                    }.accessibilityIdentifier("saveConnection")
+                if let error {
+                    Text(error).foregroundStyle(Palette.accent).listRowBackground(Palette.card)
+                        .accessibilityIdentifier("connectionError")
                 }
             }
+            .disabled(connectionTask != nil)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .scrollContentBackground(.hidden).background(Palette.paper)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Button(action: connect) {
+                    HStack {
+                        if connectionTask != nil { ProgressView().tint(.white) }
+                        Text(connectionTask == nil ? "连接服务器" : "正在连接…")
+                            .font(.headline)
+                    }
+                    .foregroundStyle(.white).frame(maxWidth: .infinity, minHeight: 46)
+                    .background(Palette.accent, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain).disabled(incomplete || connectionTask != nil)
+                .opacity(incomplete || connectionTask != nil ? 0.6 : 1)
+                .accessibilityIdentifier("saveConnection")
+                .frame(maxWidth: 490).padding(.horizontal, 20).padding(.vertical, 10)
+                .frame(maxWidth: .infinity).background(Palette.paper)
+            }
+            .navigationTitle(isInitial ? "连接服务器" : "连接设置").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !isInitial {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { connectionTask?.cancel(); dismiss() }
+                    }
+                }
+            }
+            .interactiveDismissDisabled(connectionTask != nil)
             .onAppear {
-                if let scope = library.scope {
-                    server = scope.server.absoluteString; target = scope.target
-                    tokenOrigin = scope.server; token = (try? ExchangeKeychain.read(scope.server)) ?? ""
-                    ownIP = library.route
+                guard !initialized else { return }
+                initialized = true
+                if let scope = library.suggestedScope {
+                    server = scope.server.absoluteString
+                    target = scope.target
+                    tokenOrigin = scope.server
+                    token = (try? ExchangeKeychain.read(scope.server)) ?? ""
                 }
             }
             .onChange(of: server) { _, text in
                 let origin = try? MirrorScope.origin(text)
                 if origin != tokenOrigin {
                     token = (try? origin.flatMap { try ExchangeKeychain.read($0) }) ?? ""
-                    ownIP = nil; tokenOrigin = origin
+                    ownIP = nil
+                    tokenOrigin = origin
                 }
             }
+            .onDisappear { connectionTask?.cancel() }
         }.tint(Palette.accent).preferredColorScheme(.light)
     }
+
+    private func connect() {
+        guard connectionTask == nil, !incomplete else { return }
+        field = nil
+        error = nil
+        connectionTask = Task {
+            defer { connectionTask = nil }
+            do {
+                try await library.configure(server: server, target: target, token: token)
+                if !isInitial { dismiss() }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+
     private func probe() {
         do {
             let origin = try MirrorScope.origin(server)
@@ -84,7 +139,9 @@ struct ConnectionForm: View {
                 do {
                     let ip = try await ExchangeAPI(origin: origin, token: key).whoAmI()
                     if origin == (try? MirrorScope.origin(server)) && key == token { ownIP = ip }
-                } catch { self.error = error.localizedDescription }
+                } catch {
+                    if origin == (try? MirrorScope.origin(server)) && key == token { self.error = error.localizedDescription }
+                }
             }
         } catch { self.error = error.localizedDescription }
     }

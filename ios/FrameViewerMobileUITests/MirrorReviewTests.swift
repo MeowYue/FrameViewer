@@ -6,14 +6,13 @@ final class MirrorReviewTests: XCTestCase {
         // tests/ios_mirror_test.py runs this on a dedicated simulator against an isolated exchange.
         let environment = ProcessInfo.processInfo.environment
         guard let origin = environment["FV_TEST_ORIGIN"], let token = environment["FV_TEST_TOKEN"],
-              let rowID = environment["FV_TEST_ID"] else {
+              let rowID = environment["FV_TEST_ID"], let otherID = environment["FV_TEST_OTHER_TARGET_ID"] else {
             throw XCTSkip("Run the simulator exchange fixture to exercise the complete mirror flow.")
         }
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launch()
-        app.buttons["connectionSettings"].tap()
         func fill(_ field: XCUIElement, _ value: String, masked: Bool = false) {
             field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
             if let old = field.value as? String, old != field.placeholderValue, !old.isEmpty {
@@ -26,27 +25,71 @@ final class MirrorReviewTests: XCTestCase {
                 XCTAssertEqual(field.value as? String, value)
             }
         }
-        fill(app.textFields["serverAddress"], origin)
+        let schema = app.textFields["serverAddress"]
         let secure = app.secureTextFields["serverToken"]
-        fill(secure, token, masked: true)
-        fill(app.textFields["mirrorTarget"], "192.0.2.41")
-        app.buttons["saveConnection"].tap()
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        for owner in [app, springboard] {
-            let later = owner.buttons.matching(NSPredicate(format: "label IN %@", ["以后", "稍后", "Not Now"])).firstMatch
-            if later.waitForExistence(timeout: 2) { later.tap(); break }
-        }
+        let mirrorTarget = app.textFields["mirrorTarget"]
+        let connect = app.buttons["saveConnection"]
+        let title = app.staticTexts["serverReviewListTitle"]
+        let currentFrame = app.staticTexts["review.frame"]
         let row = app.buttons["review-" + rowID]
-        XCTAssertTrue(row.waitForExistence(timeout: 30), app.debugDescription)
-        let openReview = app.buttons["openReview"]
+        let older = app.buttons["review-" + (environment["FV_TEST_OLDER"] ?? "")]
+        let otherRow = app.buttons["review-" + otherID]
+        let rowInfo = app.buttons["reviewInfo-" + rowID]
+
+        XCTAssertTrue(schema.waitForExistence(timeout: 8), "A fresh install must open the connection form.")
+        XCTAssertFalse(title.exists)
+        try screenshot("Connect")
+        fill(schema, origin)
+        fill(mirrorTarget, "192.0.2.42")
+        fill(secure, "invalid-fixture-token", masked: true)
+        connect.tap()
+        let connectionError = app.staticTexts["connectionError"]
+        XCTAssertTrue(connectionError.waitForExistence(timeout: 12))
+        XCTAssertTrue(connectionError.label.contains("令牌"))
+        XCTAssertTrue(connect.isHittable)
+        XCTAssertFalse(title.exists)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(schema.waitForExistence(timeout: 8), "Rejected credentials must not become the saved connection.")
+        fill(schema, origin)
+        fill(mirrorTarget, "192.0.2.42")
+        fill(secure, token, masked: true)
+        connect.tap()
+        XCTAssertTrue(otherRow.waitForExistence(timeout: 20))
+        XCTAssertTrue(title.isHittable)
+        XCTAssertFalse(currentFrame.exists, "Connecting must stop at the review list.")
+        XCTAssertFalse(row.exists)
+
+        // With an empty cache, seeing the row again requires the saved connection and its Keychain token.
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(otherRow.waitForExistence(timeout: 20))
+        otherRow.tap()
+        XCTAssertTrue(currentFrame.waitForExistence(timeout: 30), "One tap should download and open the review.")
+        app.buttons["review.backToList"].tap()
+        app.buttons["connectionSettings"].tap()
+        fill(mirrorTarget, "192.0.2.41")
+        fill(secure, "invalid-fixture-token", masked: true)
+        connect.tap()
+        XCTAssertTrue(connectionError.waitForExistence(timeout: 12))
+        app.buttons["取消"].tap()
+        XCTAssertTrue(otherRow.waitForExistence(timeout: 8))
+        XCTAssertFalse(row.exists)
+        app.buttons["connectionSettings"].tap()
+        XCTAssertEqual(mirrorTarget.value as? String, "192.0.2.42")
+        XCTAssertEqual((secure.value as? String)?.count, token.count)
+        fill(mirrorTarget, "192.0.2.41")
+        connect.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 25), app.debugDescription)
+        XCTAssertFalse(otherRow.exists, "A cached review from another target must stay out of the new target's list.")
+        XCTAssertTrue(title.isHittable)
+        XCTAssertFalse(currentFrame.exists)
         if environment["FV_TEST_ARRIVALS"] == "1" {
             row.tap()
-            openReview.tap()
             XCTAssertTrue(app.alerts["审阅操作失败"].waitForExistence(timeout: 20))
             XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'SHA'")).firstMatch.exists)
             app.buttons["知道了"].tap()
             app.buttons["moreReviews"].tap()
-            let older = app.buttons["review-" + (environment["FV_TEST_OLDER"] ?? "")]
             XCTAssertTrue(older.waitForExistence(timeout: 10))
             let updates = app.buttons["有新审阅，轻点查看"]
             XCTAssertTrue(updates.waitForExistence(timeout: 35), "The foreground mirror should check for arrivals.")
@@ -55,20 +98,16 @@ final class MirrorReviewTests: XCTestCase {
             XCTAssertTrue(app.buttons["moreReviews"].waitForExistence(timeout: 8))
             app.buttons["moreReviews"].tap()
         }
-        row.tap()
-        XCTAssertTrue(openReview.waitForExistence(timeout: 6))
-        let sidebarHeading = app.staticTexts["duoLibrarySidebar"]
-        XCTAssertTrue(sidebarHeading.exists && sidebarHeading.isHittable, "Unfold iPhone Duo. The shelf and selected detail must be visible together.")
-        XCTAssertGreaterThan(openReview.frame.midX, row.frame.maxX)
+        XCTAssertTrue(older.waitForExistence(timeout: 10))
+        try screenshot("Mirror")
+        rowInfo.tap()
         let epoch = try XCTUnwrap(Double(environment["FV_TEST_SUBMITTED"] ?? ""))
         let style = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: Locale(identifier: "zh_CN"))
         let stamp = Date(timeIntervalSince1970: epoch).formatted(style)
         XCTAssertEqual(app.staticTexts["detailSubmittedAt"].label.filter { !$0.isWhitespace },
                        stamp.filter { !$0.isWhitespace }, "Show the server submission time in the device time zone.")
-        try screenshot("Mirror")
-        openReview.tap()
-
-        let currentFrame = app.staticTexts["review.frame"]
+        app.buttons["reviewInfoDone"].tap()
+        row.tap()
         XCTAssertTrue(currentFrame.waitForExistence(timeout: 45), app.debugDescription)
         let inspector = app.buttons["review.inspectorToggle"]
         if inspector.label == "展开检查器" { inspector.tap() }
@@ -132,28 +171,50 @@ final class MirrorReviewTests: XCTestCase {
         app.buttons["submitReturn"].tap()
         XCTAssertTrue(app.staticTexts["交换服务器已接收审阅包"].waitForExistence(timeout: 60), app.debugDescription)
         try screenshot("Receipt")
+        app.buttons["完成"].tap()
+        app.buttons["review.backToList"].tap()
+        app.buttons["刷新审阅列表"].tap()
+        let offline = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == NO"), object: older)
+        XCTAssertEqual(XCTWaiter.wait(for: [offline], timeout: 15), .completed)
+        XCTAssertTrue(row.exists)
+        XCTAssertFalse(otherRow.exists)
         app.terminate()
         app.launch()
-        app.buttons["savedShelf"].tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 10))
-        row.tap()
-        XCTAssertEqual(openReview.label, "打开审阅")
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "The current target's cached review must survive an offline launch.")
+        XCTAssertTrue(title.isHittable)
+        XCTAssertFalse(otherRow.exists)
+        XCTAssertFalse(older.exists)
+        rowInfo.tap()
         XCTAssertTrue(app.staticTexts["Foot contact"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.images["primaryPreview"].waitForExistence(timeout: 15))
         try screenshot("OfflineProject")
-        openReview.tap()
+        app.buttons["reviewInfoDone"].tap()
+        row.tap()
         XCTAssertTrue(currentFrame.waitForExistence(timeout: 10))
         inspector.tap()
         app.terminate()
         app.launch()
-        app.buttons["savedShelf"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
-        openReview.tap()
         XCTAssertTrue(inspector.waitForExistence(timeout: 10))
         XCTAssertEqual(inspector.label, "展开检查器")
         XCTAssertFalse(tools.exists)
         inspector.tap()
         XCTAssertTrue(tools.isHittable)
+        app.buttons["review.backToList"].tap()
+        let signals = try captureFolder()
+        try Data().write(to: signals.appendingPathComponent("resume-exchange"), options: .atomic)
+        let listening = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: signals.appendingPathComponent("exchange-online").path)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [listening], timeout: 10), .completed)
+        app.buttons["刷新审阅列表"].tap()
+        if environment["FV_TEST_ARRIVALS"] == "1" {
+            XCTAssertTrue(app.buttons["moreReviews"].waitForExistence(timeout: 12))
+            app.buttons["moreReviews"].tap()
+        }
+        XCTAssertTrue(older.waitForExistence(timeout: 12), "A recovered server should make its undownloaded reviews visible again.")
+        XCTAssertFalse(otherRow.exists)
     }
 
     @MainActor
@@ -166,13 +227,13 @@ final class MirrorReviewTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launch()
-        app.buttons["savedShelf"].tap()
         let row = app.buttons["review-" + rowID]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
-        row.tap()
+        app.buttons["reviewInfo-" + rowID].tap()
         XCTAssertTrue(app.images["primaryPreview"].waitForExistence(timeout: 15))
         try screenshot("OfflineProject")
-        app.buttons["openReview"].tap()
+        app.buttons["reviewInfoDone"].tap()
+        row.tap()
         let frame = app.staticTexts["review.frame"]
         XCTAssertTrue(frame.waitForExistence(timeout: 10))
         let next = app.buttons["下一帧"]

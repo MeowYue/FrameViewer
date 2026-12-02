@@ -60,9 +60,6 @@ enum ExchangeKeychain {
     }
 
     static func save(_ token: String, for origin: URL) throws {
-        guard (1...1024).contains(token.utf8.count), token.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw MirrorError("服务器令牌须为 1–1024 个可打印 ASCII 字符，且不含空格。")
-        }
         let match = query(origin)
         let attributes: [String: Any] = [kSecValueData as String: Data(token.utf8),
                                          kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -129,6 +126,14 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate, @unc
 struct ExchangeAPI {
     let origin: URL
     let token: String
+
+    init(origin: URL, token: String) throws {
+        guard (1...1024).contains(token.utf8.count), token.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw MirrorError("服务器令牌须为 1–1024 个可打印 ASCII 字符，且不含空格。")
+        }
+        self.origin = origin
+        self.token = token
+    }
 
     private func request(_ path: String, query: [URLQueryItem] = []) -> URLRequest {
         var c = URLComponents(url: origin, resolvingAgainstBaseURL: false)!

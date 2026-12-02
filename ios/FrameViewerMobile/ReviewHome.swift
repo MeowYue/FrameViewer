@@ -1,75 +1,27 @@
 import SwiftUI
 
-private enum ReviewShelf { case mirror, saved }
-
 struct ReviewHome: View {
     @EnvironmentObject private var library: ReviewLibrary
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var shelf = ReviewShelf.mirror
-    @State private var selection: LocalReview?
-    @State private var compactDetails = false
     @State private var settings = false
+    @State private var information: LocalReview?
     @State private var started = false
     @State private var alertMessage: String?
 
-    private var items: [LocalReview] {
-        if shelf == .saved { return library.saved }
-        guard let scope = library.scope else { return [] }
-        return library.entries.map { LocalReview(scope: scope, item: $0) }
-    }
-
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                let wide = geometry.size.width >= 570 && !typeSize.isAccessibilitySize
-                let records = items
-                let active = selection.flatMap { selected in records.first { $0.id == selected.id } } ?? records.first
-                let showDetails = wide || (compactDetails && active != nil)
-                let monitor = started && scenePhase == .active && shelf == .mirror && !settings &&
-                    library.scope != nil && library.opened == nil && (wide || !showDetails)
-                HStack(spacing: 0) {
-                    if wide || !showDetails {
-                        sidebar(records: records, current: wide ? active : nil, wide: wide)
-                            .frame(width: wide ? min(306, max(211, geometry.size.width * 0.36)) : nil)
-                        if wide { Divider() }
-                    }
-                    if showDetails {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if !wide {
-                                Button { compactDetails = false } label: { Label("审阅库", systemImage: "chevron.left") }
-                                    .accessibilityIdentifier("libraryBack")
-                                    .padding(.horizontal, 20).frame(minHeight: 44)
-                            }
-                            if let active {
-                                ReviewDetail(review: active)
-                                    .id(active.id)
-                            } else { empty }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .background(Palette.card)
-                    }
+        Group {
+            if let scope = library.scope {
+                NavigationStack {
+                    inbox(scope)
+                        .toolbar(.hidden, for: .navigationBar)
+                        .navigationDestination(item: $library.opened) { ReviewDestination(review: $0) }
                 }
-                .onChange(of: showDetails ? active?.id : nil) { _, visibleID in
-                    library.keepOpenRequest(for: visibleID)
-                }
-                .task(id: monitor) {
-                    guard monitor else { return }
-                    while !Task.isCancelled {
-                        do { try await Task.sleep(for: .seconds(20)) } catch { return }
-                        await library.checkForUpdates()
-                    }
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active && monitor { Task { await library.checkForUpdates() } }
-                }
+            } else {
+                ConnectionForm(isInitial: true)
             }
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(item: $library.opened) { ReviewDestination(review: $0) }
         }
-        .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .sheet(isPresented: $settings) { ConnectionForm() }
         .onChange(of: library.transferError) { _, message in
             if let message {
                 alertMessage = message
@@ -83,121 +35,156 @@ struct ReviewHome: View {
         .task { await library.start(); started = true }
     }
 
-    private func sidebar(records: [LocalReview], current: LocalReview?, wide: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("审阅库").font(.title.bold()).accessibilityIdentifier(wide ? "duoLibrarySidebar" : "libraryTitle")
-                Spacer()
-                Button { settings = true } label: {
-                    Image(systemName: "slider.horizontal.3").frame(width: 40, height: 40)
-                }
-                .accessibilityLabel("交换连接设置").accessibilityIdentifier("connectionSettings")
-            }.padding(.horizontal, 18).padding(.top, 8)
-            HStack(spacing: 3) {
-                shelfButton(.mirror, "镜像", "rectangle.on.rectangle", id: "mirrorShelf")
-                shelfButton(.saved, "已下载", "arrow.down.circle", id: "savedShelf")
-            }
-            .padding(3).background(Palette.wash.opacity(0.68), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 16).padding(.top, 9)
-            if shelf == .mirror, let scope = library.scope {
-                HStack(spacing: 7) {
-                    Image(systemName: "desktopcomputer")
-                    Text(scope.target).font(.footnote.monospaced()).lineLimit(1).truncationMode(.middle)
-                        .accessibilityLabel("镜像目标 " + scope.target)
-                    Spacer(minLength: 1)
+    private func inbox(_ scope: MirrorScope) -> some View {
+        let monitor = started && scenePhase == .active && library.opened == nil && !settings && information == nil
+        return GeometryReader { geometry in
+            let wide = geometry.size.width >= 570 && !typeSize.isAccessibilitySize
+            let inset: CGFloat = wide ? 28 : 16
+            let records = library.visibleReviews
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 4) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("审阅列表").font(.title.bold()).accessibilityIdentifier("serverReviewListTitle")
+                        Text("收件 IP　\(scope.target)")
+                            .font(.footnote.monospacedDigit()).foregroundStyle(Palette.muted)
+                    }
+                    Spacer(minLength: 2)
                     Button { Task { await library.refresh() } } label: {
-                        Image(systemName: "arrow.clockwise").frame(width: 36, height: 36)
+                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }.accessibilityLabel("刷新审阅列表").disabled(library.busy)
-                }.font(.footnote).foregroundStyle(Palette.muted).padding(.horizontal, 20)
-            }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 5) {
-                    if shelf == .mirror {
-                        if let message = library.status { Text(message).font(.footnote).foregroundStyle(Palette.accent) }
-                        if library.hasNewReviews {
-                            Button { Task { await library.refresh() } } label: {
-                                Label("有新审阅，轻点查看", systemImage: "arrow.up.circle.fill").font(.subheadline)
-                            }.frame(minHeight: 40)
+                    Button {
+                        library.keepOpenRequest(for: nil)
+                        settings = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                    }.accessibilityLabel("交换连接设置").accessibilityIdentifier("connectionSettings")
+                }
+                .padding(.horizontal, inset).padding(.vertical, 12)
+                Divider()
+
+                if let message = library.status {
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .font(.footnote).foregroundStyle(Palette.accent)
+                        .padding(.horizontal, inset).padding(.vertical, 8)
+                }
+                if library.hasNewReviews {
+                    Button { Task { await library.refresh() } } label: {
+                        Label("有新审阅，轻点查看", systemImage: "arrow.up.circle.fill")
+                            .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                    }.padding(.horizontal, inset).disabled(library.busy)
+                }
+                if records.isEmpty {
+                    Group {
+                        if library.busy || !started { ProgressView("正在读取审阅") }
+                        else if library.status == nil {
+                            ContentUnavailableView("暂无审阅项目", systemImage: "tray",
+                                description: Text("发往该收件 IP 的审阅会出现在这里。"))
+                        } else {
+                            ContentUnavailableView("暂无已下载项目", systemImage: "tray",
+                                description: Text("连接恢复后可刷新列表。"))
                         }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    if wide {
+                        HStack(spacing: 12) {
+                            Text("项目").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("提交时间").frame(width: 151, alignment: .leading)
+                            Text("状态").frame(width: 84, alignment: .leading)
+                            Color.clear.frame(width: 44, height: 1)
+                        }
+                        .font(.caption.weight(.semibold)).foregroundStyle(Palette.muted)
+                        .padding(.horizontal, inset).padding(.vertical, 10)
+                        .accessibilityHidden(true)
                     }
-                    ForEach(records) { review in
-                        recordRow(review, selected: review.id == current?.id)
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(records) { review in
+                                recordRow(review, wide: wide)
+                                Divider().accessibilityHidden(true)
+                            }
+                            if library.cursor != nil {
+                                Button("载入更多") { Task { await library.refresh(more: true) } }
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .disabled(library.busy).accessibilityIdentifier("moreReviews")
+                            }
+                        }
+                        .padding(.horizontal, inset)
+                        .background(Palette.card)
                     }
-                    if shelf == .mirror && library.cursor != nil {
-                        Button("载入更多") { Task { await library.refresh(more: true) } }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .disabled(library.busy).accessibilityIdentifier("moreReviews")
-                    }
-                    if shelf == .mirror && library.busy && records.isEmpty {
-                        ProgressView("正在读取审阅").font(.footnote).frame(maxWidth: .infinity).padding(.vertical)
-                    } else if records.isEmpty && !wide { empty.padding(.top, 40) }
-                }.padding(.horizontal, 10).padding(.vertical, 9)
-            }
-            .refreshable { if shelf == .mirror { await library.refresh() } }
-            if let transfer = library.transfer, transfer.review.id != current?.id {
-                TransferStatus(stage: transfer.stage, progress: transfer.progress, cancel: library.cancelDownload)
-                    .padding(.horizontal, 16).padding(.bottom, 8)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Palette.paper)
-    }
-
-    private func shelfButton(_ value: ReviewShelf, _ label: String, _ symbol: String, id: String) -> some View {
-        let selected = shelf == value
-        return Button {
-            if shelf != value { shelf = value; selection = nil; compactDetails = false }
-        } label: {
-            Label(label, systemImage: symbol).font(.subheadline.weight(.semibold)).lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 37)
-                .foregroundStyle(selected ? Color.white : Palette.muted)
-                .background(selected ? Palette.accent : .clear, in: RoundedRectangle(cornerRadius: 9))
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityIdentifier(id)
-    }
-
-    private func recordRow(_ review: LocalReview, selected: Bool) -> some View {
-        Button {
-            selection = review
-            compactDetails = true
-        } label: {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(review.item.title).font(.headline).foregroundStyle(Palette.ink).lineLimit(2)
-                    Text(review.item.date.formatted(date: .abbreviated, time: .shortened))
-                        .font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
+                    .refreshable { await library.refresh() }
                 }
-                Spacer(minLength: 1)
-                if library.isLocal(review) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.accent)
-                        .accessibilityLabel("已下载")
-                } else if selected {
-                    Image(systemName: "chevron.right").font(.caption.weight(.bold)).foregroundStyle(Palette.accent)
+                if let transfer = library.transfer {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(transfer.review.item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        TransferStatus(stage: transfer.stage, progress: transfer.progress, cancel: library.cancelDownload)
+                    }
+                    .padding(.horizontal, inset).padding(.vertical, 8).background(Palette.card)
                 }
             }
-            .padding(.horizontal, 13).padding(.vertical, 13)
-            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            .background(selected ? Palette.wash : .clear, in: RoundedRectangle(cornerRadius: 12))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Palette.paper).foregroundStyle(Palette.ink)
         }
-        .buttonStyle(.plain).accessibilityIdentifier("review-\(review.item.id.uuidString.lowercased())")
-        .accessibilityAddTraits(selected ? .isSelected : []).accessibilityHint("查看稿件详情")
+        .sheet(isPresented: $settings) { ConnectionForm() }
+        .sheet(item: $information) { review in ReviewDetail(review: review) }
+        .task(id: monitor) {
+            guard monitor else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                await library.checkForUpdates()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && monitor { Task { await library.checkForUpdates() } }
+        }
     }
 
-    @ViewBuilder private var empty: some View {
-        if shelf == .mirror && library.scope == nil {
-            ContentUnavailableView {
-                Label("连接交换服务器", systemImage: "rectangle.connected.to.line.below")
-            } description: {
-                Text("填写服务器地址和要镜像的审阅机 IP，查看它收到的稿件。")
-            } actions: {
-                Button("设置连接") { settings = true }.buttonStyle(.borderedProminent).foregroundStyle(.white)
+    private func recordRow(_ review: LocalReview, wide: Bool) -> some View {
+        let local = library.isLocal(review)
+        let downloading = library.transfer?.review.id == review.id
+        let state = downloading ? "下载中" : local ? "已下载" : "待下载"
+        let symbol = downloading ? "arrow.down.circle" : local ? "checkmark.circle.fill" : "icloud.and.arrow.down"
+        let status = Label(state, systemImage: symbol)
+            .font(.footnote.weight(.medium)).foregroundStyle(local || downloading ? Palette.accent : Palette.muted)
+        let id = review.item.id.uuidString.lowercased()
+        let submitted = review.item.date.formatted(date: .abbreviated, time: .shortened)
+        let title = Text(review.item.title).font(.headline).foregroundStyle(Palette.ink).lineLimit(2)
+        return HStack(spacing: 12) {
+            Button { library.open(review) } label: {
+                if wide {
+                    HStack(spacing: 12) {
+                        title.frame(maxWidth: .infinity, alignment: .leading)
+                        Text(submitted).font(.subheadline.monospacedDigit()).foregroundStyle(Palette.muted)
+                            .frame(width: 151, alignment: .leading)
+                        status.frame(width: 84, alignment: .leading)
+                    }.frame(minHeight: 58).contentShape(Rectangle())
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        title
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) { Text(submitted); status }
+                            VStack(alignment: .leading, spacing: 3) { Text(submitted); status }
+                        }.font(.footnote.monospacedDigit()).foregroundStyle(Palette.muted)
+                    }
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading).contentShape(Rectangle())
+                }
             }
-        } else if shelf == .saved {
-            ContentUnavailableView("暂无离线稿件", systemImage: "arrow.down.circle",
-                description: Text("选择镜像稿件并下载，之后可在这里离线打开。"))
-        } else if !library.busy {
-            ContentUnavailableView("暂无审阅", systemImage: "tray",
-                description: Text("发往该审阅机的稿件会显示在这里。"))
+            .buttonStyle(.plain).disabled(!local && library.transfer != nil)
+            .accessibilityLabel(review.item.title)
+            .accessibilityValue("提交时间 \(submitted)，\(state)")
+            .accessibilityHint(local ? "打开审阅项目" : "下载并打开审阅项目")
+            .accessibilityIdentifier("review-" + id)
+
+            Button {
+                library.keepOpenRequest(for: nil)
+                information = review
+            } label: {
+                Image(systemName: "info.circle").font(.body)
+                    .foregroundStyle(Palette.muted).frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain).accessibilityLabel("查看\(review.item.title)的信息")
+            .accessibilityIdentifier("reviewInfo-" + id)
         }
     }
 }

@@ -3,16 +3,16 @@ import SwiftUI
 
 struct ReviewDetail: View {
     @EnvironmentObject private var library: ReviewLibrary
+    @Environment(\.dismiss) private var dismiss
     let review: LocalReview
     @State private var note = ""
     @State private var preview: CGImage?
     @State private var localError: String?
 
     private var isLocal: Bool { library.isLocal(review) }
-    private var downloading: Bool { library.transfer?.review.id == review.id }
 
     var body: some View {
-        VStack(spacing: 0) {
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 21) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -33,6 +33,7 @@ struct ReviewDetail: View {
                         information("提交时间", value: review.item.date.formatted(date: .abbreviated, time: .shortened), id: "detailSubmittedAt")
                         information("审阅包大小", value: ByteCountFormatter.string(fromByteCount: review.item.size, countStyle: .file))
                         Divider()
+                        information("交换服务器", value: review.scope.server.absoluteString, numeric: true)
                         information("审阅机", value: review.scope.target, numeric: true)
                         if let source = review.item.sourceIP {
                             information("发送端", value: source, numeric: true)
@@ -51,22 +52,15 @@ struct ReviewDetail: View {
                 .padding(.horizontal, 22).padding(.vertical, 22)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            Divider()
-            if downloading, let transfer = library.transfer {
-                TransferStatus(stage: transfer.stage, progress: transfer.progress, cancel: library.cancelDownload)
-                    .padding(.horizontal, 20).padding(.vertical, 12)
-            } else {
-                Button { library.open(review) } label: {
-                    Label(isLocal ? "打开审阅" : "下载并打开审阅", systemImage: isLocal ? "play.fill" : "arrow.down.to.line")
-                        .foregroundStyle(.white)
-                        .font(.headline).frame(maxWidth: .infinity, minHeight: 43)
+            .background(Palette.card).foregroundStyle(Palette.ink)
+            .navigationTitle("项目信息").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.accessibilityIdentifier("reviewInfoDone")
                 }
-                .buttonStyle(.borderedProminent).buttonBorderShape(.roundedRectangle(radius: 11))
-                .accessibilityIdentifier("openReview")
-                .disabled(!isLocal && library.transfer != nil)
-                .padding(.horizontal, 20).padding(.vertical, 12)
             }
         }
+        .presentationDragIndicator(.visible)
         .task(id: isLocal) {
             guard isLocal else { return }
             do {

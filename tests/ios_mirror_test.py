@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import struct
 import subprocess
 import sys
@@ -52,7 +51,7 @@ def collect_screens(simulator, folder):
             print(f"Rotate the fully-open Duo inner display to {direction}. Current {signal.read_text()}.", flush=True)
             signal.rename(signal.with_suffix(".ready"))
     for request in folder.glob("*.capture"):
-        if request.stem not in {"Mirror", "Annotation", "InspectorCollapsed", "Receipt", "OfflineProject", "PortraitWorkspace"}:
+        if request.stem not in {"Connect", "Mirror", "Annotation", "InspectorCollapsed", "Receipt", "OfflineProject", "PortraitWorkspace"}:
             raise ValueError("Unknown simulator capture")
         image = request.with_suffix(".partial.png")
         subprocess.run(["xcrun", "simctl", "io", simulator, "screenshot", "--display=primary-1", image],
@@ -68,7 +67,12 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
     # XCTest abbreviates long input in console activities. The visible prefix is public.
     token = "frameviewer-simulator-fixture-" + secrets.token_hex(16)
     target = "192.0.2.41"
-    capture_name = "FrameViewer-Duo-" + secrets.token_hex(8)
+    fixture_id = secrets.token_hex(8)
+    capture_name = "FrameViewer-Duo-" + fixture_id
+    # Distinct bundle IDs give each run real, empty preferences, Keychain access group and file containers.
+    bundle_prefix = "local.frameviewer.fixture" + fixture_id
+    runner_bundle = bundle_prefix + ".FrameViewerMobileUITests.xctrunner"
+    app_bundle = bundle_prefix + ".FrameViewerMobile"
     capture_path = None
     first_page = threading.Event()
 
@@ -83,9 +87,13 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
     if arrivals:
         storage.MIRROR_PAGE_SIZE = 2
     spool = FixtureSpool(work / "spool", 1 << 32)
-    server = Exchange(("127.0.0.1", 0), spool, hashlib.sha256(token.encode("ascii")).digest())
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    def start_server(port):
+        server = Exchange(("127.0.0.1", port), spool, hashlib.sha256(token.encode("ascii")).digest())
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    server, thread = start_server(0)
     origin = "http://127.0.0.1:" + str(server.server_port)
     try:
         path = work / "motion.frameviewpkg"
@@ -93,13 +101,16 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
         older = [send_review(path, origin, target, token, title=title)
                  for title in ("转身练习 · 第一版", "重心过渡 · 阻尼对照")]
         original = send_review(path, origin, target, token, title="弹跳练习 · 动势与落点")
+        other_target_id = send_review(path, origin, "192.0.2.42", token, title="另一台审阅机 · 已下载")
         submitted = spool.targeted(target, original)["created"]
         args = ["xcodebuild", "test", "-project", str(ROOT / "ios/FrameViewerMobile.xcodeproj"),
                 "-scheme", "FrameViewerMobile", "-destination", "platform=iOS Simulator,id=" + simulator,
                 "-parallel-testing-enabled", "NO", "-derivedDataPath", str(derived),
-                "-resultBundlePath", str(result), "ONLY_ACTIVE_ARCH=YES"]
+                "-resultBundlePath", str(result), "ONLY_ACTIVE_ARCH=YES",
+                "PRODUCT_BUNDLE_IDENTIFIER=" + bundle_prefix + ".$(TARGET_NAME)"]
         env = dict(os.environ, TEST_RUNNER_FV_TEST_ORIGIN=origin, TEST_RUNNER_FV_TEST_TOKEN=token,
                    TEST_RUNNER_FV_TEST_ID=original, TEST_RUNNER_FV_TEST_OLDER=older[0],
+                   TEST_RUNNER_FV_TEST_OTHER_TARGET_ID=other_target_id,
                    TEST_RUNNER_FV_TEST_SUBMITTED=str(submitted), TEST_RUNNER_FV_TEST_CAPTURE=capture_name,
                    TEST_RUNNER_FV_TEST_PORTRAIT="1" if portrait else "0",
                    TEST_RUNNER_FV_TEST_ARRIVALS="1" if arrivals else "0")
@@ -115,13 +126,17 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
                 if capture_path is None or not capture_path.exists():
                     if time.monotonic() >= next_lookup:
                         runner = subprocess.run(
-                            ["xcrun", "simctl", "get_app_container", simulator, "local.frameviewer.mobile.uitests.xctrunner", "data"],
+                            ["xcrun", "simctl", "get_app_container", simulator, runner_bundle, "data"],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
                         if not runner.returncode:
                             capture_path = Path(runner.stdout.strip()) / "Documents" / capture_name
                         next_lookup = time.monotonic() + 1
                 if capture_path is not None and capture_path.is_dir():
                     collect_screens(simulator, capture_path)
+                    resume = capture_path / "resume-exchange"
+                    if resume.exists():
+                        server, thread = start_server(server.server_port)
+                        resume.rename(capture_path / "exchange-online")
                 if arrivals and first_page.is_set() and not added:
                     send_review(path, origin, target, token, title="补交 · 落点调整")
                     added = True
@@ -129,6 +144,7 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
                     # The next launch opens the persisted copy with the exchange offline.
                     server.shutdown()
                     server.server_close()
+                    thread.join()
                     offline = True
                 time.sleep(.15)
             if process.returncode:
@@ -148,8 +164,9 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
         check_originals(replied, originals)
         print("PASS: iOS mirror, offline reopen, frame step, pen, editable text, return receipt and original media bytes")
     finally:
-        if capture_path is not None:
-            shutil.rmtree(capture_path, ignore_errors=True)
+        for bundle in (runner_bundle, app_bundle):
+            subprocess.run(["xcrun", "simctl", "uninstall", simulator, bundle],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         server.shutdown()
         server.server_close()
         thread.join()

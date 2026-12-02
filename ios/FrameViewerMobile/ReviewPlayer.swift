@@ -224,7 +224,7 @@ struct ReviewPlayer: View {
         HStack(spacing: 12) {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.backward").font(.headline).frame(width: 44, height: 44)
-            }.accessibilityLabel("返回审阅库")
+            }.accessibilityLabel("返回审阅列表").accessibilityIdentifier("review.backToList")
             VStack(alignment: .leading, spacing: 2) {
                 Text(review.title).font(.headline).lineLimit(2)
                 Text(compareDescription).font(.caption).foregroundStyle(Palette.muted)

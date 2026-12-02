@@ -95,11 +95,11 @@ actor ReviewFiles {
 @MainActor
 final class ReviewLibrary: ObservableObject {
     @Published private(set) var scope: MirrorScope?
-    @Published private(set) var entries: [MirrorItem] = []
-    @Published private(set) var saved: [LocalReview] = []
-    @Published private(set) var route: String?
+    @Published private var entries: [MirrorItem]?
+    @Published private var saved: [LocalReview] = []
     @Published private(set) var busy = false
-    @Published private(set) var cursor: String?
+    @Published private var nextCursor: String?
+    @Published private var offline = false
     @Published private(set) var hasNewReviews = false
     @Published private(set) var status: String?
     @Published private(set) var transfer: (review: LocalReview, stage: String, progress: Double?)?
@@ -108,6 +108,9 @@ final class ReviewLibrary: ObservableObject {
 
     let files = ReviewFiles()
     private let defaults = UserDefaults.standard
+    private static let scopeKey = "verifiedExchangeScope"
+    private var legacyScope: MirrorScope?
+    private var configurationID = UUID()
     private var listID = UUID()
     private var pollID: UUID?
     private var requestedReview: String?
@@ -116,48 +119,121 @@ final class ReviewLibrary: ObservableObject {
     private var started = false
 
     init() {
-        if let bytes = defaults.data(forKey: "exchangeScope") {
+        if let bytes = defaults.data(forKey: Self.scopeKey) {
             scope = try? JSONDecoder().decode(MirrorScope.self, from: bytes)
+        } else if let bytes = defaults.data(forKey: "exchangeScope") {
+            // Older versions saved this draft before contacting the mirror.
+            legacyScope = try? JSONDecoder().decode(MirrorScope.self, from: bytes)
         }
     }
+
+    var suggestedScope: MirrorScope? { scope ?? legacyScope }
+    var cursor: String? { offline ? nil : nextCursor }
+
+    var visibleReviews: [LocalReview] {
+        guard let scope else { return [] }
+        guard let entries, !offline else { return saved.filter { $0.scope == scope } }
+        return entries.map { LocalReview(scope: scope, item: $0) }
+    }
+
     func start() async {
         guard !started else { return }
         started = true
+        let version = configurationID
         do { saved = try await files.inventory() } catch { transferError = error.localizedDescription }
-        await refresh()
+        guard version == configurationID else { return }
+        if scope != nil {
+            await refresh()
+        } else if let legacy = legacyScope {
+            if saved.contains(where: { $0.scope == legacy }) {
+                // A successfully downloaded review proves the old mirror worked, even offline.
+                guard let bytes = try? JSONEncoder().encode(legacy) else { return }
+                persistScope(legacy, encoded: bytes)
+                await refresh()
+            } else if let token = try? ExchangeKeychain.read(legacy.server) {
+                // If verification fails, keep the old values available for correction in the form.
+                try? await configure(server: legacy.server.absoluteString, target: legacy.target, token: token)
+            }
+        }
     }
+
     func connection(_ origin: URL) throws -> ExchangeAPI {
         guard let secret = try ExchangeKeychain.read(origin) else { throw MirrorError("请先在连接设置中填写这个服务器的令牌。") }
-        return ExchangeAPI(origin: origin, token: secret)
+        return try ExchangeAPI(origin: origin, token: secret)
     }
-    func configure(server: String, target: String, token: String) throws {
+
+    func configure(server: String, target: String, token: String) async throws {
+        let id = UUID()
+        configurationID = id
         let origin = try MirrorScope.origin(server)
         let next = MirrorScope(server: origin, target: try routeIP(target))
-        try ExchangeKeychain.save(token, for: origin)
+        let api = try ExchangeAPI(origin: origin, token: token)
+        let page = try await api.list(next)
+        try Task.checkCancellation()
+        guard configurationID == id else { throw CancellationError() }
+
         let bytes = try JSONEncoder().encode(next)
-        defaults.set(bytes, forKey: "exchangeScope")
-        cancelDownload()
+        try ExchangeKeychain.save(token, for: origin)
         listID = UUID()
-        scope = next; hasNewReviews = false; route = nil; entries = []; cursor = nil; status = nil; busy = false
+        pollID = nil
+        cancelDownload()
+        opened = nil
+        transferError = nil
+        busy = false
+        offline = false
+        apply(page, appending: false)
+        persistScope(next, encoded: bytes)
     }
+
+    private func persistScope(_ next: MirrorScope, encoded: Data) {
+        defaults.set(encoded, forKey: Self.scopeKey)
+        defaults.removeObject(forKey: "exchangeScope")
+        legacyScope = nil
+        scope = next
+    }
+
+    private func apply(_ page: MirrorPage, appending: Bool) {
+        var rows = page.reviews
+        var next = page.nextCursor
+        if appending {
+            rows = (entries ?? []) + rows
+        } else if offline, page.nextCursor != nil, let previous = entries, let boundary = rows.last?.id,
+                  let index = previous.firstIndex(where: { $0.id == boundary }), index + 1 < previous.count {
+            // The recovered first page overlaps our old pages. Keep the already loaded tail
+            // and its cursor, otherwise begin paging again from the new server response.
+            rows.append(contentsOf: previous.dropFirst(index + 1))
+            next = nextCursor
+        }
+        var seen = Set<UUID>()
+        entries = rows.filter { seen.insert($0.id).inserted }
+        nextCursor = next
+        offline = false
+        if !appending { hasNewReviews = false }
+        status = nil
+    }
+
+    private func reportListFailure(_ error: Error) {
+        if let transport = error as? URLError {
+            guard transport.code != .cancelled else { return }
+            offline = true
+            hasNewReviews = false
+        }
+        status = error.localizedDescription
+    }
+
     func refresh(more: Bool = false) async {
         guard let scope, !more || (!busy && cursor != nil) else { return }
         let id = UUID()
         listID = id
-        busy = true; status = nil
+        busy = true
         defer { if listID == id { busy = false } }
         do {
-            let api = try connection(scope.server)
-            async let ownIP: String? = more ? nil : try? api.whoAmI()
-            let page = try await api.list(scope, before: more ? cursor : nil)
-            let address = await ownIP
+            let page = try await connection(scope.server).list(scope, before: more ? cursor : nil)
+            try Task.checkCancellation()
             guard listID == id else { return }
-            if !more { route = address; hasNewReviews = false }
-            var seen = Set<UUID>()
-            entries = ((more ? entries : []) + page.reviews).filter { seen.insert($0.id).inserted }
-            cursor = page.nextCursor
+            apply(page, appending: more)
         } catch {
-            if listID == id && !Task.isCancelled { status = error.localizedDescription }
+            if listID == id && !Task.isCancelled { reportListFailure(error) }
         }
     }
     func checkForUpdates() async {
@@ -169,16 +245,17 @@ final class ReviewLibrary: ObservableObject {
             let page = try await connection(scope.server).list(scope)
             try Task.checkCancellation()
             guard listID == version else { return }
-            if entries.isEmpty {
-                entries = page.reviews
-                cursor = page.nextCursor
-            } else if let newest = page.reviews.first, !entries.contains(where: { $0.id == newest.id }) {
-                // Keep the current scroll position and all previously paged rows until the user opens the new arrivals.
-                hasNewReviews = true
+            if let entries, !entries.isEmpty, !offline {
+                if let newest = page.reviews.first, !entries.contains(where: { $0.id == newest.id }) {
+                    // Keep paged rows and scroll position until the user opens the new arrivals.
+                    hasNewReviews = true
+                }
+                status = nil
+            } else {
+                apply(page, appending: false)
             }
-            status = nil
         } catch {
-            if listID == version && !Task.isCancelled && entries.isEmpty { status = error.localizedDescription }
+            if listID == version && !Task.isCancelled { reportListFailure(error) }
         }
     }
     func isLocal(_ review: LocalReview) -> Bool { saved.contains { $0.id == review.id } }
@@ -186,6 +263,7 @@ final class ReviewLibrary: ObservableObject {
         if requestedReview != visibleID { requestedReview = nil }
     }
     func open(_ review: LocalReview) {
+        guard review.scope == scope else { return }
         requestedReview = review.id
         if isLocal(review) { opened = review; return }
         guard transfer == nil else { return }

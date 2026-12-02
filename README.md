@@ -63,8 +63,8 @@ Agent 可以在桌面端或交换服务器的 MCP 中直接调用 `get_review_ki
 
 ## iOS 审阅
 
-1. 在 Xcode 27.2 打开 iOS 工程，选择 `FrameViewerMobile` scheme 和 iPhone Duo 模拟器，展开内屏体验两栏布局。应用面向 iOS 17 或更新版本的 iPhone。真机运行时，在 Signing & Capabilities 中选择开发团队和可用的 Bundle Identifier。[iOS 工程](ios/FrameViewerMobile.xcodeproj)
-2. 在「审阅库」连接设置中填写 **0.7 或更新版本的交换服务器**地址、服务器令牌和目标桌面审阅机 IP。该 IP 可从桌面「关于 → 审阅交换服务器」复制。左栏选中稿件，在右栏核对提交时间、包大小和目标地址，再点「下载并打开审阅」。下载后可从「已下载」离线打开。[镜像接口与保留规则](exchange/README.md)
+1. 在 Xcode 27.2 打开 iOS 工程，选择 `FrameViewerMobile` scheme 和 iPhone Duo 模拟器，展开内屏运行。应用面向 iOS 17 或更新版本的 iPhone。真机运行时，在 Signing & Capabilities 中选择开发团队和可用的 Bundle Identifier。[iOS 工程](ios/FrameViewerMobile.xcodeproj)
+2. 首次打开时，填写 **0.7 或更新版本的交换服务器**地址、令牌和目标桌面审阅机 IP，点「连接服务器」。该 IP 可从桌面「关于 → 审阅交换服务器」复制。连接成功就会看到这台审阅机的稿件列表。点稿件即可审片。下次启动直接进入列表，离线时也能重看这条连接下已下载的稿件。[镜像接口与保留规则](exchange/README.md)
 3. 在展开内屏的横向布局中，左侧画布和时间线用于对比与逐帧定位，右侧工具可给当前帧加画笔或文字批注。点「发回」核对制作端收件 IP。交换服务器收到含原片、工程备注和新批注的工程包后返回新的审阅 ID。制作端打开这份包，即可在桌面或通过播放器 MCP 查看画面与批注。[iPhone 操作与端到端测试](ios/README.md)
 
 ## 让 Codex 查看对比画面
