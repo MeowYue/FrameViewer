@@ -374,10 +374,10 @@ public:
         // Actual frame sizes and shared-file contention can shrink the window.
         // Replace only a strictly more distant frame; equal-distance neighbors
         // must not continuously evict and decode one another at a full budget.
-        int far = entries.begin()->first;
-        if (distance(s, entries.rbegin()->first) > distance(s, far))
-            far = entries.rbegin()->first;
-        return !pinned(s, far) && distance(s, far) > distance(s, incoming) ? far : -1;
+        int farthest = entries.begin()->first;
+        if (distance(s, entries.rbegin()->first) > distance(s, farthest))
+            farthest = entries.rbegin()->first;
+        return !pinned(s, farthest) && distance(s, farthest) > distance(s, incoming) ? farthest : -1;
     }
 
     struct Victim { Source *source = nullptr; int frame = -1; };
