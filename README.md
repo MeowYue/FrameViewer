@@ -2,7 +2,7 @@
 
 用于动画、镜头和版本对比的逐帧播放器。桌面端支持 macOS 和 Windows，iPhone 可从交换服务器镜像桌面收件列表，并在手机上批注、发回工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建)、[macOS 构建](#macos-构建) 或 [iOS 审阅](#ios-审阅)。
 
-打包后，Windows 运行 `dist/FrameViewer-win64/FrameViewer.exe`，Mac 双击 `dist/FrameViewer.app`。从文件菜单打开 [compare.frameview](<ExampleVideos/compare.frameview>)，即可在同一条 60 fps 时间线上审阅 24 fps 和 60 fps 两版素材。
+打包后，Windows 运行 `dist/FrameViewer-win64/FrameViewer.exe`，Mac 双击 `dist/FrameViewer.app`。将要对比的视频一起拖入画布，选择「并排」，即可在同一条工程时间线上逐帧审阅。
 
 ## 审阅操作
 
@@ -131,7 +131,7 @@ codex mcp add frameviewer --url http://127.0.0.1:45781/mcp --bearer-token-env-va
 
 ## 在测试素材上的表现
 
-本机为 Apple M5 Max、128 GiB 内存。下表使用 Release 构建、默认 2 GiB 帧缓存、Retina 窗口和四段原始 H.264 短片。两路测试使用 24 fps 和 60 fps 的 Maya 素材，四路测试再加入两段对比素材。
+测试机器为 Apple M5 Max、128 GiB 内存。下表使用 Release 构建、默认 2 GiB 帧缓存和 Retina 窗口。两路测试各用一段 24 fps 和 60 fps 的 H.264 短片，四路测试另加入两段 H.264 短片。
 
 | 审阅操作 | 两路 | 四路 |
 | --- | ---: | ---: |
@@ -141,7 +141,7 @@ codex mcp add frameviewer --url http://127.0.0.1:45781/mcp --bearer-token-env-va
 
 跳帧数据来自每组 32 次前后跳转，计时截止于 Qt 窗口交换缓冲区。测试也读取渲染结果，对照各路应显示的源帧检查像素。首次打开、远距离跳到尚未解码的长 GOP 以及屏幕面板自身的延迟须分别考虑。把每路缓存限制为 4 MiB，再对每段原片各做 48 次含首尾和随机位置的定位，各片从请求到取得解码帧的 P95 为 24–84 ms。使用大文件、不同编码或更小的缓存时，结果会变化。
 
-另外将 Maya 素材生成两段 3840 × 2160、60 fps、311 帧的 H.264 / HEVC 片段，在相同的取帧和缓存负载下比较解码方案。6 线程 CPU 解码加缓存的顺序吞吐分别约为 615 和 483 帧/秒，VideoToolbox 映射解码表面的原型约为 297 和 330 帧/秒。H.264 随机冷定位的 CPU 路径也更快，HEVC 的冷定位接近。首版据此选择多线程 CPU 解码，GPU 负责监看画面。这里的吞吐仅计解码与入缓存，实际显示速度见上表。
+另外将同一段素材分别转成 H.264 和 HEVC，两段均为 3840 × 2160、60 fps、311 帧，用相同的取帧和缓存负载比较解码方案。6 线程 CPU 解码加缓存的顺序吞吐分别约为 615 和 483 帧/秒，VideoToolbox 映射解码表面的原型约为 297 和 330 帧/秒。H.264 随机冷定位的 CPU 路径也更快，HEVC 的冷定位接近。首版据此选择多线程 CPU 解码，GPU 负责监看画面。这里的吞吐仅计解码与入缓存，实际显示速度见上表。
 
 `review_test` 测量交互、渲染和播放，`decoder_reference` 将指定源帧与 FFmpeg 顺序解码的校验值逐帧对照，覆盖反向、随机跳转、可变帧率、旋转和 10 位 ProRes 的 8 位预览。`mixed_timing` 使用已知时间戳和灰度的两路素材，检查逐帧进退、切换工程帧率和重开工程后实际显示的像素。这些测试可通过下方的 CTest 命令重跑。
 
@@ -210,7 +210,7 @@ cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 `
 cmake --build build-win --config Release --parallel
 ctest --test-dir build-win -C Release --output-on-failure
 ./scripts/package-windows.ps1 -QtRoot $qtRoot
-& "./dist/FrameViewer-win64/FrameViewer.exe" "./ExampleVideos/compare.frameview"
+& "./dist/FrameViewer-win64/FrameViewer.exe"
 ```
 
 输出目录为 `dist/FrameViewer-win64`。目标机器需要对应的微软 VC++ 运行时。Windows 上 Qt 自带的多媒体后端和应用使用的 FFmpeg 都随部署目录交付。[vcpkg 与 CMake 集成](https://learn.microsoft.com/en-us/vcpkg/users/buildsystems/cmake-integration)

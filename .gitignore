@@ -2,6 +2,7 @@
 .deps/
 build*/
 dist/
+/ExampleVideos/
 vcpkg_installed/
 CMakeUserPresets.json
 __pycache__/

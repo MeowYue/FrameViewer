@@ -829,8 +829,8 @@ void dropVideoFiles(ReviewWindow &window, QWidget *viewport, const QStringList &
     require(drop.isAccepted() && drop.dropAction() == Qt::CopyAction, "Viewport did not import a copy");
 }
 
-void review(ReviewWindow &window, const QString &root) {
-    QDir media(QDir(root).filePath("ExampleVideos"));
+void review(ReviewWindow &window, const QString &mediaDirectory) {
+    QDir media(mediaDirectory);
     QStringList paths;
     for (const auto &filename : {"frame24.mp4", "frame60.mp4", "reference24.mp4",
                                  "long24.mp4"}) {
@@ -862,7 +862,7 @@ void review(ReviewWindow &window, const QString &root) {
     setProjectRate(window, 24);
     checkInspectorNumbers(window);
     checkViewportScrub(window);
-    require(window.source(0)->info().frameCount == 124 && window.source(1)->info().frameCount == 311,
+    require(window.source(0)->info().frameCount == 240 && window.source(1)->info().frameCount == 600,
             "Unexpected 24/60 fps sample frame counts");
     auto *start = control<QSpinBox>(window, "clipOffset");
     auto *inPoint = control<QSpinBox>(window, "clipIn");
@@ -894,7 +894,7 @@ void review(ReviewWindow &window, const QString &root) {
             window.scene().reference == pair.reference && window.currentFrame() == pair.frame,
             "A multi-file viewport drop changed the comparison or the playhead");
     awaitMedia(window, 4);
-    require(window.source(2)->info().frameCount == 124 && window.source(3)->info().frameCount == 495,
+    require(window.source(2)->info().frameCount == 120 && window.source(3)->info().frameCount == 480,
             "Unexpected reference clip frame counts");
     selectMode(window, CompareMode::Tiles, "并排");
     verifyTiles(window, monitor, 59, {59,147,59,59});
@@ -983,7 +983,7 @@ int main(int argc, char **argv) {
     applyTheme(app);
     try {
         const auto args = app.arguments();
-        require(args.size() == 2, "Usage: review_test <FrameViewer source directory>");
+        require(args.size() == 2, "Usage: review_test <test media directory>");
         QTemporaryDir settingsDir;
         require(settingsDir.isValid(), "Could not create temporary preferences directory");
         app.setOrganizationName("FrameViewerTests");

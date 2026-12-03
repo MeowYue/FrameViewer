@@ -14,7 +14,6 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
-#include <QFileInfo>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -103,17 +102,6 @@ void line(QVBoxLayout *l) {
     w->setObjectName("rule");
     w->setFixedHeight(1);
     l->addWidget(w);
-}
-QString demoPath() {
-    QDir dir(QCoreApplication::applicationDirPath());
-    for (int i = 0; i < 7; ++i) {
-        QString test = dir.filePath("ExampleVideos/compare.frameview");
-        if (QFileInfo::exists(test))
-            return QFileInfo(test).absoluteFilePath();
-        if (!dir.cdUp())
-            break;
-    }
-    return {};
 }
 } // namespace
 
@@ -223,18 +211,9 @@ void ReviewWindow::buildUi() {
     ev->addWidget(big);
     ev->addWidget(label("将视频拖到这里", "emptyTitle"), 0, Qt::AlignHCenter);
     ev->addWidget(label("多选文件即可在同一条时间线上对比", "muted"), 0, Qt::AlignHCenter);
-    auto *emptyActions = new QHBoxLayout;
-    emptyActions->setAlignment(Qt::AlignCenter);
     auto *open = button("选择视频", Glyph::Open);
-    emptyActions->addWidget(open);
+    ev->addWidget(open, 0, Qt::AlignHCenter);
     connect(open, &QPushButton::clicked, this, &ReviewWindow::openDialog);
-    if (auto demo = demoPath(); !demo.isEmpty()) {
-        auto *sample = new QPushButton("打开示例");
-        sample->setProperty("role", "flat");
-        emptyActions->addWidget(sample);
-        connect(sample, &QPushButton::clicked, this, [this, demo] { openPaths({demo}); });
-    }
-    ev->addLayout(emptyActions);
     m_stack->addWidget(empty);
     m_canvas = new VideoCanvas;
     m_canvas->setObjectName("videoCanvas");

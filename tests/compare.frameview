@@ -1,0 +1,15 @@
+{
+    "format": "FrameViewer",
+    "version": 1,
+    "fps": 60,
+    "mode": 1,
+    "frame": 60,
+    "primary": 0,
+    "reference": 1,
+    "loop": true,
+    "mix": 0.5,
+    "clips": [
+        { "path": "frame24.mp4", "in": 0, "out": -1, "offset": 0 },
+        { "path": "frame60.mp4", "in": 0, "out": -1, "offset": 0 }
+    ]
+}

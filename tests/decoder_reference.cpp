@@ -246,7 +246,7 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
     if (args.size() != 4) {
-        std::cerr << "Usage: decoder_reference <ffmpeg> <ffprobe> <ExampleVideos directory>\n";
+        std::cerr << "Usage: decoder_reference <ffmpeg> <ffprobe> <test media directory>\n";
         return 2;
     }
     try {

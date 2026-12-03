@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
     tabs->setCurrentWidget(report);
     if (!QTest::qWaitFor([&] {
         const QString text = report->toPlainText();
-        return text.contains("1280 × 720 px") && text.contains("24/1（24 fps）") &&
+        return text.contains("960 × 540 px") && text.contains("24/1（24 fps）") &&
                text.contains("文件总码率") && text.contains("bit/s）") && text.contains("FFmpeg") &&
                text.contains("容器格式  ISO 基础媒体（MP4 家族）") && text.contains("0（无音轨）") &&
                text.contains("素材 B · 双声道.wav") && text.contains("音频流 #0") && text.contains("音轨数量  1") &&

@@ -320,7 +320,12 @@ def check_tab_workflow(client, folder, original, project, legacy, marks):
     assert client.text("get_state")["tab_id"] == visible
 
 
-def check_review_delivery(client, work, media):
+def check_review_delivery(client, work, source_clip):
+    # An MP4 free-space box keeps the movie playable and guarantees a multi-block
+    # transfer even when the source is a small, highly compressible test pattern.
+    media = work / "delivery.mp4"
+    padding = os.urandom(1 << 20)
+    media.write_bytes(source_clip.read_bytes() + struct.pack(">I4s", len(padding) + 8, b"free") + padding)
     tabs_before = client.text("list_tabs")["active_tab_id"]
     draft = client.text("new_tab", activate=False)["tab_id"]
     client.text("add_media", tab_id=draft, paths=[str(media)])

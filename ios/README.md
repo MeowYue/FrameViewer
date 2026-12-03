@@ -27,14 +27,15 @@
 
 ## 验证
 
-从仓库根目录运行。端到端测试需要专用的 iPhone Duo 模拟器和展开的内屏。用第一行列出可用设备，把 `duo_id` 换成该模拟器的 UUID。
+端到端测试需要专用的 iPhone Duo 模拟器和展开的内屏。先按[桌面端构建说明](../README.md#macos-构建)配置启用了测试的 `build` 目录，再从仓库根目录生成两段带帧号的测试视频。将 `duo_id` 换成该模拟器的 UUID。
 
 ```sh
+cmake --build build --config Release --target review_media
 xcrun simctl list devices available
 duo_id="替换为 iPhone Duo 模拟器的 UUID"
 qa_dir="$(mktemp -d)"
-python3 tests/ios_mirror_test.py "$duo_id" ExampleVideos/frame24.mp4 \
-  --reference ExampleVideos/frame60.mp4 \
+python3 tests/ios_mirror_test.py "$duo_id" build/test-media/frame24.mp4 \
+  --reference build/test-media/frame60.mp4 \
   --check-arrivals --result "$qa_dir/FrameViewerMobile.xcresult"
 open "$qa_dir/FrameViewerMobile.xcresult"
 ```
