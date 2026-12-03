@@ -87,7 +87,7 @@ class ReviewWindow final : public DisplayWindow {
     QLabel *m_project{}, *m_trackCount{}, *m_spec{}, *m_srcFrame{}, *m_status{}, *m_cache{}, *m_range{},
         *m_mixText{}, *m_error{};
     QListWidget *m_list{};
-    QComboBox *m_reference{}, *m_fps{}, *m_budgetBox{};
+    QComboBox *m_reference{}, *m_fps{}, *m_speed{}, *m_budgetBox{};
     QSpinBox *m_frame{}, *m_in{}, *m_out{}, *m_offset{}, *m_anchor{};
     QComboBox *m_offsetMode{};
     std::array<QSpinBox *, 4> m_crop{};
@@ -109,6 +109,8 @@ class ReviewWindow final : public DisplayWindow {
     QAudioOutput *m_audio{};
     QString m_audioPath;
     bool m_audioNeedsSeek = false;
+    bool m_waitingForPlaybackFrame = false;
+    double m_requestedAudioRate = 1.0;
     void buildUi();
     void buildMenus();
     void showAbout();
@@ -141,6 +143,9 @@ class ReviewWindow final : public DisplayWindow {
     void updateEditor();
     void updateRange(bool clamp = true);
     void setRate(double rate);
+    void setPlaybackSpeed(const PlaybackSpeed &speed);
+    void syncPlaybackSpeedControls();
+    void showRangeSpeedMenu(int first, int last, QPoint globalPos);
     void customRateDialog();
     std::pair<int, int> playbackRange() const;
     void setOverlap(bool enabled);

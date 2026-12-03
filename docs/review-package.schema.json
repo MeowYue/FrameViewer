@@ -301,6 +301,38 @@
         }
       ]
     },
+    "playbackRate": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 8
+    },
+    "projectFrame": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647
+    },
+    "playbackSpeed": {
+      "type": "object",
+      "required": ["global", "ranges"],
+      "default": {"global": 1, "ranges": []},
+      "properties": {
+        "global": {"$ref": "#/$defs/playbackRate"},
+        "ranges": {
+          "type": "array",
+          "maxItems": 4096,
+          "description": "Sorted, nonoverlapping inclusive project-frame ranges. Each first <= last, and each following first must be strictly greater than the preceding last. Multiply the matching rate by the global rate during playback.",
+          "items": {
+            "type": "object",
+            "required": ["first", "last", "rate"],
+            "properties": {
+              "first": {"$ref": "#/$defs/projectFrame"},
+              "last": {"$ref": "#/$defs/projectFrame"},
+              "rate": {"$ref": "#/$defs/playbackRate"}
+            }
+          }
+        }
+      }
+    },
     "scene": {
       "type": "object",
       "required": [
@@ -317,8 +349,10 @@
           "enum": [
             1,
             2,
-            3
-          ]
+            3,
+            4
+          ],
+          "description": "New projects with nondefault playback speeds use scene version 4. The binary package container remains version 1."
         },
         "title": {
           "type": "string",
@@ -347,10 +381,11 @@
           "maximum": 1000,
           "default": 24
         },
+        "playback_speed": {
+          "$ref": "#/$defs/playbackSpeed"
+        },
         "frame": {
-          "type": "integer",
-          "minimum": -2147483648,
-          "maximum": 2147483647,
+          "$ref": "#/$defs/projectFrame",
           "default": 0
         },
         "timelineStart": {
@@ -420,6 +455,10 @@
               "annotations"
             ]
           }
+        },
+        {
+          "if": {"properties": {"version": {"const": 4}}},
+          "then": {"required": ["playback_speed"]}
         }
       ]
     }

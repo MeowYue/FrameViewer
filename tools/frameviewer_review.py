@@ -44,6 +44,67 @@ def _file_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def _validate_playback_speed(speed):
+    def valid_rate(value):
+        return type(value) in (float, int) and 0.1 <= value <= 8
+
+    def valid_frame(value):
+        return type(value) in (float, int) and -(2**31) <= value < 2**31 and value == int(value)
+
+    if not isinstance(speed, dict) or not valid_rate(speed.get("global")):
+        raise ValueError("playback_speed.global must be a number from 0.1 to 8.")
+    ranges = speed.get("ranges")
+    if not isinstance(ranges, list) or len(ranges) > 4096:
+        raise ValueError("playback_speed.ranges must be an array of at most 4096 ranges.")
+    previous_end = None
+    for item in ranges:
+        if not isinstance(item, dict) or not valid_rate(item.get("rate")):
+            raise ValueError("Each local playback rate must be a number from 0.1 to 8.")
+        first, last = item.get("first"), item.get("last")
+        if not valid_frame(first) or not valid_frame(last) or first > last:
+            raise ValueError("A playback range needs signed 32-bit frame numbers with first <= last.")
+        if previous_end is not None and first <= previous_end:
+            raise ValueError("Playback ranges must be sorted and cannot overlap, including their endpoints.")
+        previous_end = last
+
+
+def _set_scene_version(scene):
+    version = scene["version"]
+    marks = scene.get("annotations")
+    if (version in (2, 3) or "annotations" in scene) and not isinstance(marks, dict):
+        raise ValueError("This scene requires an annotations object.")
+    if version == 4 or "playback_speed" in scene:
+        speed = scene.get("playback_speed")
+        _validate_playback_speed(speed)
+        if speed["global"] != 1 or speed["ranges"]:
+            scene["version"] = 4
+            return
+    # Preserve the original legacy scene when only rebundling media. A v4
+    # scene whose speeds were reset can return to the minimum annotation format.
+    if version != 4:
+        return
+    if marks is None:
+        scene["version"] = 1
+        return
+    frames = marks.get("frames")
+    if not isinstance(frames, list):
+        raise ValueError("annotations.frames must be an array.")
+    scene["version"] = 2
+    for frame in frames:
+        if not isinstance(frame, dict) or not isinstance(frame.get("strokes"), list):
+            raise ValueError("Each annotation frame needs a strokes array.")
+        if frame.get("texts"):
+            scene["version"] = 3
+            return
+        for stroke in frame["strokes"]:
+            width = stroke.get("width") if isinstance(stroke, dict) else None
+            if type(width) not in (float, int) or not width > 0:
+                raise ValueError("Each stroke needs a positive numeric width.")
+            if not .25 <= width <= 256:
+                scene["version"] = 3
+                return
+
+
 def _write_asset(out, path, stamp, store):
     with path.open("rb") as source:
         if _file_stamp(os.fstat(source.fileno())) != stamp:
@@ -82,7 +143,7 @@ def pack_review(inputs, output, *, title=None, note=None, fps=None, store=False)
             raise ValueError("Supply the project on its own. Its timeline provides the frame rate.")
         scene = json.loads(project.read_text(encoding="utf-8-sig"))
         if (not isinstance(scene, dict) or scene.get("format") != "FrameViewer"
-                or type(scene.get("version")) is not int or scene["version"] not in (1, 2, 3)):
+                or type(scene.get("version")) is not int or scene["version"] not in (1, 2, 3, 4)):
             raise ValueError("Unsupported FrameViewer scene.")
         base = project.parent
     else:
@@ -99,6 +160,7 @@ def pack_review(inputs, output, *, title=None, note=None, fps=None, store=False)
             raise ValueError("Scene title must contain 1 to 160 UTF-16 code units.")
         scene["title"] = title.strip()
 
+    _set_scene_version(scene)
     metadata = scene.get("metadata", {})
     if not isinstance(metadata, dict):
         raise ValueError("Project metadata must be an object.")

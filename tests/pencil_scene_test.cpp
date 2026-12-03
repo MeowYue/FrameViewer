@@ -6,6 +6,8 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QTest>
+#include <array>
+#include <limits>
 
 using namespace fv;
 
@@ -15,6 +17,96 @@ class PencilSceneTest : public QObject {
     QString path() const { return directory.filePath("review.frameview"); }
 
 private slots:
+    void playbackSpeedRoundTrip() {
+        Scene scene;
+        scene.playbackSpeed = {2., {{-2, 0, .5}, {1, 1, 3.}}};
+        const auto &speed = scene.playbackSpeed;
+        QCOMPARE(speed.effectiveAt(-3), 2.);
+        QCOMPARE(speed.effectiveAt(-2), 1.);
+        QCOMPARE(speed.effectiveAt(0), 1.);
+        QCOMPARE(speed.effectiveAt(1), 6.);
+        QCOMPARE(speed.effectiveAt(2), 2.);
+
+        QString error;
+        QVERIFY2(saveScene(path(), scene, error), qPrintable(error));
+        QFile file(path());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto rated = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        QCOMPARE(rated["version"].toInt(), 4);
+        QVERIFY(!rated.contains("annotations"));
+        Scene loaded;
+        QVERIFY2(loadScene(path(), loaded, error), qPrintable(error));
+        QVERIFY(loaded.playbackSpeed == speed);
+        QJsonObject doc{{"format", "FrameViewer"}, {"version", 1}, {"clips", QJsonArray{}}};
+        auto invalid = [&](const QJsonValue &value) {
+            doc["playback_speed"] = value;
+            return !readSceneDocument(doc, path(), loaded, error) && loaded.playbackSpeed == speed;
+        };
+        const QJsonObject segment{{"first", -2}, {"last", 0}, {"rate", .5}};
+        QVERIFY(invalid(QJsonValue::Null));
+        QVERIFY(invalid(QJsonObject{{"ranges", QJsonArray{}}}));
+        QVERIFY(invalid(QJsonObject{{"global", 1}}));
+        for (const QJsonValue &bad : {QJsonValue(0.), QJsonValue(8.1), QJsonValue(true), QJsonValue("1")})
+            QVERIFY(invalid(QJsonObject{{"global", bad}, {"ranges", QJsonArray{}}}));
+        for (const QJsonObject &bad : {QJsonObject{{"first", 0}, {"last", 2}, {"rate", 3}},   // shared frame
+                                      QJsonObject{{"first", -5}, {"last", -3}, {"rate", 1}}, // unsorted
+                                      QJsonObject{{"first", 4}, {"last", 3}, {"rate", 1}},
+                                      QJsonObject{{"first", 1.5}, {"last", 3}, {"rate", 1}},
+                                      QJsonObject{{"first", 1}, {"last", 2147483648.}, {"rate", 1}},
+                                      QJsonObject{{"first", true}, {"last", 3}, {"rate", 1}},
+                                      QJsonObject{{"first", 1}, {"last", 3}, {"rate", false}},
+                                      QJsonObject{{"first", 1}, {"last", 3}}}) {
+            QVERIFY(invalid(QJsonObject{{"global", 1}, {"ranges", QJsonArray{segment, bad}}}));
+        }
+        doc.remove("playback_speed");
+        doc["version"] = 4;
+        QVERIFY(!readSceneDocument(doc, path(), loaded, error));
+        doc["version"] = 1;
+        QVERIFY(readSceneDocument(doc, path(), loaded, error));
+        QVERIFY(loaded.playbackSpeed == PlaybackSpeed{});
+        loaded.playbackSpeed.global = std::numeric_limits<double>::quiet_NaN();
+        QVERIFY(!saveScene(path(), loaded, error));
+        QVERIFY(loadScene(path(), loaded, error));
+        QVERIFY(loaded.playbackSpeed == speed);
+        loaded.playbackSpeed = {};
+        QVERIFY(saveScene(path(), loaded, error));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto plain = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(plain["version"].toInt(), 1);
+        QVERIFY(!plain.contains("playback_speed"));
+    }
+
+    void playbackSpeedBoundariesAndRetime() {
+        PlaybackSpeed speed{2., {{-3, -2, .5}, {-1, -1, 3.}, {2, 4, 2.}}};
+        for (const auto &[frame, forward, reverse] : {
+                 std::array{-5, -3, -10}, std::array{-3, -1, -4}, std::array{-2, -1, -4},
+                 std::array{-1, 0, -2}, std::array{0, 2, -1}, std::array{2, 5, 1},
+                 std::array{4, 5, 1}, std::array{5, 10, 4}}) {
+            QCOMPARE(speed.nextBoundary(frame, 1, 10), forward);
+            QCOMPARE(speed.nextBoundary(frame, -1, -10), reverse);
+        }
+        QCOMPARE(speed.nextBoundary(-5, 1, -4), -4);
+        QCOMPARE(speed.nextBoundary(0, -1, 0), 0);
+        const int lo = std::numeric_limits<int>::min(), hi = std::numeric_limits<int>::max();
+        const PlaybackSpeed extremes{8., {{lo, hi, 8.}}};
+        QCOMPARE(extremes.nextBoundary(0, 1, hi), hi);
+        QCOMPARE(extremes.nextBoundary(0, -1, lo), lo);
+        QCOMPARE(extremes.effectiveAt(hi), 64.);
+        QVERIFY(speed.retime(24000./1001, 60000./1001));
+        // [-3, -2] maps from [-7.5, -2.5) to project ticks -7 through -3.
+        const PlaybackSpeed converted{2., {{-7, -3, .5}, {-2, -1, 3.}, {5, 12, 2.}}};
+        QVERIFY(speed == converted);
+        speed = {2., {{1, 1, 3.}, {2, 3, .5}}};
+        QVERIFY(speed.retime(48, 24));
+        const PlaybackSpeed reduced{2., {{1, 1, .5}}};
+        QVERIFY(speed == reduced);
+        speed = {2., {{5, 10, 4.}, {1000000000, 1000000000, 2.}}};
+        const auto before = speed;
+        QVERIFY(!speed.retime(24, 48));
+        QVERIFY(speed == before);
+    }
+
     void projectMetadata() {
         const QString note = QStringLiteral("🐈").repeated(Scene::maxNoteLength / 2);
         const QJsonObject meta{{"note", note}, {"external", QJsonArray{1, 2}}};
@@ -129,7 +221,7 @@ private slots:
         Scene active;
         active.frame = 11;
         active.annotations.frames[11] = {PencilStroke{Qt::red, 4, {{3, 5}}}};
-        for (int version : {2, 4}) {
+        for (int version : {2, 5}) {
             const QJsonArray points = version == 2 ? QJsonArray{20, 40, 60} : QJsonArray{20, 40};
             const QJsonObject stroke{{"color", "#ff112233"}, {"width", 3}, {"points", points}};
             const QJsonObject frame{{"frame", -1}, {"strokes", QJsonArray{stroke}}};

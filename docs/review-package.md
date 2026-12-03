@@ -50,15 +50,16 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 
 ## 工程 `scene`
 
-`format`、`version`、`clips` 必填。容器版本与工程版本各自演进。普通工程用 v1，带手绘设置或笔迹的工程用 v2，带文字标注或笔迹宽度超出旧画笔范围的工程用 v3。写出 v2 和 v3 时必须包含完整的 `annotations`。所有字段名区分大小写，数值须为有限 JSON 数值。
+`format`、`version`、`clips` 必填。写入工程时，全局倍速非 1× 或有局部倍速区间即使用 v4，必填 `playback_speed`，可选 `annotations`。仅支持 v1–v3 的播放器会提示工程版本不兼容。常速且无局部区间的工程沿用原有版本，普通工程用 v1，带手绘设置或笔迹用 v2，带文字或超出旧画笔宽度范围的笔迹用 v3。v2 和 v3 必须包含完整的 `annotations`。以上四种工程均使用 v1 包容器。所有字段名区分大小写，数值须为有限 JSON 数值。
 
 | 字段 | 类型与缺省值 | 含义 |
 | --- | --- | --- |
-| `format`、`version` | 固定字符串 `"FrameViewer"`、整数 1 / 2 / 3 | 工程格式和版本 |
+| `format`、`version` | 固定字符串 `"FrameViewer"`、整数 1 / 2 / 3 / 4 | 工程格式和版本 |
 | `title` | 字符串，可省略 | 标签名，最多 160 个 UTF‑16 代码单元。省略时播放器从工程文件名等信息推导 |
 | `metadata` | 对象，可省略 | 全工程属性。可选的 `metadata.note` 是多行纯文本，最多 4096 个 UTF‑16 码元。旧工程默认为空，编辑备注时应保留其他属性。 |
 | `clips` | 数组，最多 4096 项 | 素材顺序决定 A、B 等索引及并排顺序 |
 | `fps` | 数值 24 | 工程帧率，含端点 0.001–1000。59.94 等小数直接写数值 |
+| `playback_speed` | 对象，默认 `{"global":1,"ranges":[]}` | 审阅时的全局倍速和局部倍速区间，适用于整个工程的所有素材 |
 | `frame` | 32 位有符号整数 0 | 保存时的工程播放头帧号 |
 | `timelineStart` | 整数 0 | 时间线起点，−100000000 至 0 |
 | `primary`、`reference` | 零基整数 0、1 | 主素材和参考素材的剪辑下标。读取时按实际剪辑数限制 |
@@ -66,6 +67,10 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 | `mix` | 数值 0.5 | 范围 0–1。擦除模式为分界位置，叠化模式为第二画面的不透明度 |
 | `loop`、`sound`、`overlapOnly` | 布尔 true、true、false | 循环、声音、只审阅公共时间段 |
 | `annotations` | 对象 | 下节的逐帧标注数据 |
+
+读取 v1–v3 工程时也兼容其中已有的 `playback_speed`。填写时须包含 `global` 和 `ranges`。每段用 `first` 和 `last` 指定起止工程帧号，两端均包含，可取负数。单帧区间使用相同的起止帧号。区间最多 4096 个，按起点升序排列，后一段的起点须大于前一段的终点。全局倍速 `global` 与每段的 `rate` 各自在 0.1 至 8 之间，含端点。
+
+例如在全局 1.5× 的工程中，将第 24 至 47 帧设为局部 0.5×，这段的实际速度为 0.75×，第 48 帧恢复 1.5×。倍速只调整播放期间每帧的停留时间，逐帧定位、批注和截图使用原有工程帧号。
 
 每项 `clips[]` 的字段如下。
 
@@ -99,7 +104,8 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 ```json
 {
   "scene": {
-    "format": "FrameViewer", "version": 3, "title": "手腕弧线", "fps": 60, "frame": 31,
+    "format": "FrameViewer", "version": 4, "title": "手腕弧线", "fps": 60, "frame": 31,
+    "playback_speed": {"global": 1.5, "ranges": [{"first": 24, "last": 47, "rate": 0.5}]},
     "clips": [{"path": "media/0/take.mp4", "in": 0, "out": -1, "offset": 0}],
     "annotations": {
       "color": "#ffff0000", "width": 3, "ghosting": true, "before": 2, "after": 2, "fade": true,
@@ -131,3 +137,5 @@ iPhone / iPad 可以按指定桌面 IP 在交换服务器上只读镜像原包�
 收到“查看审阅结果”的要求时，制作端 Agent 应连接**审阅端播放器**的 MCP。使用审阅机「关于 → MCP 连接」中的局域网或 VPN URL（默认端口 `45781`），以及同一页的播放器访问令牌。交换服务器的 URL 和令牌用于离线投递，状态 `delivered` 仅表示审阅包已进入收件列表。
 
 审阅者打开收到的工程后，调用 `list_tabs` 找到当前或指定工程的 `tab_id`，再用 `list_annotations` 获取已批注帧。对同一标签调用 `capture_viewport`，传入该帧号和 `grease_pencil: "separate"`，即可同时读取 PNG、文字原文和笔划坐标。省略该模式参数可获取带批注的画面。两种方式均可读取已画完、尚未保存的批注。
+
+同一标签的 `get_state` 返回当前完整的 `playback_speed` 和播放头上的实际倍速 `effective_playback_rate`。`capture_viewport` 的文本结果也包含这两个字段，实际倍速取截图所在帧的值，适用于所有 `grease_pencil` 模式。

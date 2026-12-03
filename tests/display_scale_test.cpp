@@ -54,6 +54,8 @@ void run() {
 
     auto *canvas = window.findChild<fv::VideoCanvas *>();
     check(canvas, "canvas missing");
+    auto *transport = window.findChild<QWidget *>("transport");
+    check(transport, "transport missing");
     auto *stack = qobject_cast<QStackedWidget *>(canvas->parentWidget());
     check(stack, "canvas stack missing");
     stack->setCurrentWidget(canvas);
@@ -80,6 +82,15 @@ void run() {
                        << "backing store" << window.backingStore()->size();
         }
         check(correct, "screen scale left logical widget geometry or backing store stale");
+        check(QTest::qWaitFor([&] {
+            QRegion occupied;
+            for (auto *child : transport->findChildren<QWidget *>(Qt::FindDirectChildrenOnly)) {
+                if (!transport->rect().contains(child->geometry()) || occupied.intersects(child->geometry()))
+                    return false;
+                occupied += child->geometry();
+            }
+            return true;
+        }, 2000), "display scale clipped or overlapped playback controls");
         const QSizeF reference = notes.referenceSize;
         const double fit = std::min(canvas->width() / reference.width(), canvas->height() / reference.height());
         const QPointF offset = (QPointF(canvas->width(), canvas->height()) -

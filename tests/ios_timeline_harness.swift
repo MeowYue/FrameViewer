@@ -69,8 +69,11 @@ private struct TimelineHarness {
             clips.append(["path": path, "in": i == 0 ? 12 : 5, "out": i == 0 ? 110 : 38,
                           "offset": i == 0 ? 0 : 24, "phaseSeconds": i == 0 ? 0.0 : 0.0125])
         }
-        let scene: [String: Any] = ["format": "FrameViewer", "version": 1, "fps": 24, "clips": clips,
-                                    "timelineStart": -2, "frame": -2, "loop": false, "sound": false]
+        var scene: [String: Any] = ["format": "FrameViewer", "version": 1, "fps": 24, "clips": clips,
+                                    "timelineStart": -2, "frame": -2, "loop": false, "sound": false,
+                                    "playback_speed": ["global": 1.25, "ranges": [
+                                        ["first": 2, "last": 9, "rate": 0.4],
+                                        ["first": 10, "last": 15, "rate": 2]]]]
         let manifest: [String: Any] = ["scene": scene, "assets": assets]
         try JSONSerialization.data(withJSONObject: manifest).write(to: root.appendingPathComponent("manifest.json"))
         let timeline = ReviewTimeline()
@@ -118,9 +121,29 @@ private struct TimelineHarness {
         }
         // A command-line Catalyst process has no foreground scene dispatching
         // vsync. Drive the same display callback against the real host clock.
+        func advance() { _ = timeline.perform(NSSelectorFromString("updateFrame")) }
+        try await until("Did not enter slow section") {
+            advance()
+            return (2...9).contains(timeline.frame) && abs(a.player.rate - 0.5) < 0.001
+        }
+        var changed = timeline.speed
+        changed.global = 2
+        timeline.apply(speed: changed)
+        try await until("Live global rate change did not multiply with local rate") {
+            advance()
+            return timeline.playing && (2...9).contains(timeline.frame) && abs(a.player.rate - 0.8) < 0.001
+        }
+        try await until("Did not enter adjacent fast section") {
+            advance()
+            return (10...15).contains(timeline.frame) && a.player.rate == 4
+        }
+        try await until("Did not restore global rate after inclusive end") {
+            advance()
+            return timeline.frame >= 16 && a.player.rate == 2
+        }
         try await until("Common clock did not release delayed clip") {
-            _ = timeline.perform(NSSelectorFromString("updateFrame"))
-            return timeline.frame >= 27 && b.player.rate != 0
+            advance()
+            return timeline.frame >= 27 && b.player.rate == 2
         }
         let elapsedA = a.player.currentTime().seconds - aStart
         let elapsedB = b.player.currentTime().seconds - bStart - 0.0125 + 1
@@ -138,6 +161,21 @@ private struct TimelineHarness {
             _ = outputs[1].copyPixelBuffer(forItemTime: b.player.currentTime(), itemTimeForDisplay: &pts)
             return near(pts.seconds, stamp(38, variable: true).seconds)
         }
-        print("Passed real AVPlayer 60 fps + variable 23.976/11.988 fps trim, stepped seeks, offset hold and shared clock.")
+        scene["loop"] = true
+        scene["frame"] = timeline.last - 1
+        scene["playback_speed"] = ["global": 2, "ranges": [["first": -2, "last": 0, "rate": 0.25]]]
+        try JSONSerialization.data(withJSONObject: ["scene": scene, "assets": assets])
+            .write(to: root.appendingPathComponent("manifest.json"))
+        await timeline.prepare(try ReviewPackage.load(from: root))
+        timeline.toggle()
+        try await until("Loop did not return to the negative project start") {
+            advance()
+            return timeline.frame == -2 && timeline.playing
+        }
+        try await until("Loop did not restore the first section's rate and delayed clip hold") {
+            advance()
+            return timeline.frame == 0 && timeline.movies[0].player.rate == 0.5 && timeline.movies[1].player.rate == 0
+        }
+        print("Passed mixed-rate AVPlayer trim, seek, offsets, adjacent speed sections, live global change and looping.")
     }
 }

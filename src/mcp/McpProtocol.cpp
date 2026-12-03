@@ -39,8 +39,8 @@ QJsonObject kitContent(const QString &uri) {
 }
 const QString instructions = QStringLiteral(
     "Use list_tabs to locate reviews and new_tab to create one per animation version. Supply tab_id to "
-    "edit or capture a background review without changing the visible tab. Use get_state for clip indices, "
-    "set_compare and set_transforms for layout, list_annotations for marked frames, and capture_viewport "
+    "edit or capture a background review without changing the visible tab. Use get_state for clip indices and "
+    "project playback speeds, set_compare and set_transforms for layout, list_annotations for marked frames, and capture_viewport "
     "for the image and Grease Pencil text and stroke data. File paths belong to the connected viewer. "
     "For store-and-forward delivery, call send_review on the source viewer with the exchange server IP, "
     "its bearer token and target IP. The server holds the package until the recipient confirms receipt. "
@@ -185,7 +185,10 @@ QJsonArray tools() {
         tool("close_tab", "Close a saved or empty tab. Save unsaved edits first. Returns the remaining tabs.", {},
              {"tab_id"}),
         tool("get_state",
-             "Read the project including its project_note, timeline, active comparison and each clip's index and Inspector transform."),
+             "Read project_note, timeline, active comparison and each clip's index and Inspector transform. "
+             "playback_speed.global is the project multiplier. playback_speed.ranges is a sorted array of "
+             "{first, last, rate} with inclusive, nonoverlapping project frames. effective_playback_rate is global "
+             "multiplied by the matching local rate, or global alone outside any range."),
         tool("add_media", "Append local video files to the open review in the given order.",
              {{"paths", QJsonObject{{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"items", path}}}},
              {"paths"}),
@@ -217,9 +220,9 @@ QJsonArray tools() {
         tool("seek_frame", "Pause the player and move the playhead to a project frame.", {{"frame", frame}}, {"frame"}),
         tool("capture_viewport",
              "Pause and read the current or specified project frame. The first content block is "
-             "JSON text with frame, image dimensions, and grease_pencil metadata. has_text and has_strokes describe "
-             "the exact "
-             "frame and has_ghosts describes visible neighboring frames. Layers are in paint order with their "
+             "JSON text with frame, image dimensions, playback_speed, effective_playback_rate at this frame and "
+             "grease_pencil metadata. Frame numbering is independent of speed. has_text and has_strokes describe "
+             "the exact frame and has_ghosts describes visible neighboring frames. Layers are in paint order with their "
              "source project frame and opacity. Layer texts include the original Unicode text, position, color, "
              "font_size and paint order. Each stroke has #AARRGGBB color, width and flat [x,y,...] points "
              "in reference_size coordinates. For each axis, PNG coordinate = reference coordinate * scale + offset "

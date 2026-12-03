@@ -64,6 +64,7 @@ void run() {
     put(asset, contents);
     fv::Scene original;
     original.title = "猫 / Take 2";
+    original.playbackSpeed = {1.25, {{-10, -5, 2.}, {2, 9, .5}}};
     original.metadata = {{"note", "按节奏检查\n尾帧 <节奏> 🐈"}, {"production", QJsonObject{{"take", 2}}}};
     fv::ClipSettings first;
     first.path = asset;
@@ -74,8 +75,10 @@ void run() {
     check(fv::saveReviewPackage(package, original, error), error);
     const auto bytes = get(package);
     const auto manifestSize = qFromLittleEndian<quint32>(bytes.constData() + 12);
-    check(QJsonDocument::fromJson(bytes.mid(16, manifestSize))["assets"].toArray().size() == 1,
-          "duplicate source copied");
+    const auto manifest = QJsonDocument::fromJson(bytes.mid(16, manifestSize)).object();
+    check(manifest["assets"].toArray().size() == 1, "duplicate source copied");
+    check(qFromLittleEndian<quint32>(bytes.constData() + 8) == 1 &&
+          manifest["scene"].toObject()["version"].toInt() == 4, "wrong package or playback-speed scene version");
     QFile::remove(asset);
     check(!fv::saveReviewPackage(package, original, error) && get(package) == bytes,
           "failed export damaged prior package");
@@ -85,7 +88,8 @@ void run() {
     check(fv::extractReviewPackage(package, project, digest, error), error);
     fv::Scene rebound;
     check(fv::loadScene(project, rebound, error), error);
-    check(rebound.title == original.title && rebound.metadata == original.metadata && rebound.clips.size() == 2 &&
+    check(rebound.title == original.title && rebound.metadata == original.metadata &&
+          rebound.playbackSpeed == original.playbackSpeed && rebound.clips.size() == 2 &&
           rebound.clips[0].path == rebound.clips[1].path && rebound.clips[1].in == 4 &&
           rebound.clips[0].offset == -15 && get(rebound.clips[0].path) == contents,
           "media or scene changed in transit");

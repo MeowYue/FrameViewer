@@ -17,6 +17,7 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -38,10 +39,57 @@
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <cmath>
 
 namespace fv {
 namespace {
+constexpr std::array speedPresets{.1, .25, .5, .75, 1., 1.25, 1.5, 2., 4., 8.};
+QString speedLabel(double rate) {
+    return QString::number(rate, 'g', QLocale::FloatingPointShortest) + "×";
+}
+void customSpeed(QWidget *parent, double rate, std::function<void(double)> apply) {
+    auto *dialog = new QInputDialog(parent);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("customPlaybackSpeedDialog");
+    dialog->setWindowTitle("自定义播放倍速");
+    dialog->setInputMode(QInputDialog::DoubleInput);
+    dialog->setLabelText("播放倍速（0.1–8×）");
+    dialog->setDoubleDecimals(6);
+    dialog->setDoubleRange(PlaybackSpeed::minRate, PlaybackSpeed::maxRate);
+    dialog->setDoubleStep(.05);
+    dialog->setDoubleValue(rate);
+    QObject::connect(dialog, &QInputDialog::doubleValueSelected, parent, std::move(apply));
+    dialog->open();
+}
+class TransportBar final : public QWidget {
+  public:
+    TransportBar() {
+        m_groups = new QBoxLayout(QBoxLayout::LeftToRight, this);
+        m_groups->setContentsMargins(13, 8, 13, 8);
+        m_groups->setSpacing(3);
+        frameControls = new QHBoxLayout;
+        frameControls->setSpacing(3);
+        frameControls->setAlignment(Qt::AlignLeft);
+        playbackControls = new QHBoxLayout;
+        playbackControls->setSpacing(3);
+        m_groups->addLayout(frameControls);
+        m_groups->addLayout(playbackControls, 1);
+    }
+    QHBoxLayout *frameControls, *playbackControls;
+  protected:
+    bool event(QEvent *event) override {
+        if (m_groups && (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest)) {
+            const int required = frameControls->minimumSize().width() + playbackControls->minimumSize().width()
+                               + m_groups->contentsMargins().left() + m_groups->contentsMargins().right()
+                               + m_groups->spacing();
+            m_groups->setDirection(width() < required ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        }
+        return QWidget::event(event);
+    }
+  private:
+    QBoxLayout *m_groups{};
+};
 // Keep every tool reachable when the inspector takes up part of a small display.
 class MonitorButton final : public QPushButton {
 public:
@@ -104,6 +152,78 @@ void line(QVBoxLayout *l) {
     l->addWidget(w);
 }
 } // namespace
+
+void ReviewWindow::syncPlaybackSpeedControls() {
+    const QSignalBlocker blocker(m_speed);
+    const double rate = m_scene.playbackSpeed.global;
+    const int customValueIndex = int(speedPresets.size());
+    if (m_speed->count() > customValueIndex + 1 && m_speed->itemData(customValueIndex).toDouble() != rate)
+        m_speed->removeItem(customValueIndex);
+    int index = m_speed->findData(rate);
+    if (index < 0) {
+        m_speed->insertItem(customValueIndex, speedLabel(rate), rate);
+        index = customValueIndex;
+    }
+    m_speed->setCurrentIndex(index);
+    m_speed->setToolTip(QString("全局播放倍速 %1 · 与时间轴的局部倍速相乘").arg(speedLabel(rate)));
+    m_timeline->setSpeedRanges(m_scene.playbackSpeed.ranges);
+}
+void ReviewWindow::showRangeSpeedMenu(int first, int last, QPoint globalPos) {
+    auto *menu = new QMenu(this);
+    menu->setObjectName("timelineSpeedMenu");
+    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+    menu->addSection(first == last ? QString("工程帧 %1").arg(first)
+                                   : QString("工程帧 %1 – %2").arg(first).arg(last));
+    auto firstIntersection = [first](auto &ranges) {
+        return std::lower_bound(ranges.begin(), ranges.end(), first,
+                                [](const SpeedRange &range, int frame) { return range.last < frame; });
+    };
+    const auto &ranges = m_scene.playbackSpeed.ranges;
+    const auto it = firstIntersection(ranges);
+    const bool intersects = it != ranges.end() && it->first <= last;
+    const bool editing = intersects && it->first == first && it->last == last;
+    if ((intersects && !editing) || (!editing && ranges.size() >= PlaybackSpeed::maxRanges)) {
+        menu->addAction(intersects ? "选区与已有倍速段重叠" : "局部倍速段已达上限")->setEnabled(false);
+        menu->popup(globalPos);
+        return;
+    }
+    const double currentRate = editing ? it->rate : 1.;
+    auto apply = [this, first, last, firstIntersection](double rate) {
+        auto speed = m_scene.playbackSpeed;
+        auto pos = firstIntersection(speed.ranges);
+        if (pos != speed.ranges.end() && pos->first <= last) {
+            if (pos->first != first || pos->last != last)
+                return;
+            if (rate == 1.)
+                speed.ranges.erase(pos);
+            else
+                pos->rate = rate;
+        } else if (rate != 1.) {
+            speed.ranges.insert(pos, SpeedRange{first, last, rate});
+        }
+        setPlaybackSpeed(speed);
+        m_timeline->clearSpeedSelection();
+    };
+    auto *presets = menu->addMenu("倍速");
+    presets->setObjectName("rangeSpeedPresets");
+    for (double rate : speedPresets) {
+        auto *action = presets->addAction(speedLabel(rate));
+        action->setObjectName("setRangeSpeed");
+        action->setData(rate);
+        action->setCheckable(true);
+        action->setChecked(rate == currentRate);
+        connect(action, &QAction::triggered, this, [apply, rate] { apply(rate); });
+    }
+    presets->addSeparator();
+    auto *custom = presets->addAction("自定义…");
+    connect(custom, &QAction::triggered, this, [this, currentRate, apply] { customSpeed(this, currentRate, apply); });
+    if (editing) {
+        auto *remove = menu->addAction("移除这段倍速");
+        remove->setObjectName("removeRangeSpeed");
+        connect(remove, &QAction::triggered, this, [apply] { apply(1.); });
+    }
+    menu->popup(globalPos);
+}
 
 void ReviewWindow::buildUi() {
     setAcceptDrops(true);
@@ -284,9 +404,9 @@ void ReviewWindow::buildUi() {
     work->addWidget(m_pairPanel);
     line(work);
 
-    auto *transport = new QWidget;
+    auto *transport = new TransportBar;
     transport->setObjectName("transport");
-    auto *tr = hbox(transport, 13, 8, 3);
+    auto *tr = transport->frameControls;
     tr->addWidget(label("工程帧", "muted"));
     m_frame = spin("projectFrame", -100000000, 100000000);
     m_frame->setAccessibleName("当前工程帧号");
@@ -301,6 +421,34 @@ void ReviewWindow::buildUi() {
     });
     m_range = label("/  0", "mono");
     tr->addWidget(m_range);
+    m_speed = new QComboBox;
+    m_speed->setObjectName("globalPlaybackSpeed");
+    m_speed->setAccessibleName("全局播放倍速");
+    m_speed->setToolTip("全局播放倍速 · 与时间轴的局部倍速相乘");
+    m_speed->setMinimumWidth(76);
+    m_speed->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_speed->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_speed->view()->setMinimumWidth(98);
+    for (double rate : speedPresets)
+        m_speed->addItem(speedLabel(rate), rate);
+    m_speed->addItem("自定义…");
+    m_speed->setCurrentIndex(m_speed->findData(1.));
+    tr->addWidget(m_speed);
+    auto setGlobal = [this](double rate) {
+        auto speed = m_scene.playbackSpeed;
+        speed.global = rate;
+        setPlaybackSpeed(speed);
+    };
+    connect(m_speed, &QComboBox::currentIndexChanged, this, [this, setGlobal](int i) {
+        if (!m_updating && m_speed->itemData(i).isValid())
+            setGlobal(m_speed->itemData(i).toDouble());
+    });
+    connect(m_speed, &QComboBox::activated, this, [this, setGlobal](int i) {
+        if (!m_speed->itemData(i).isValid()) {
+            syncPlaybackSpeedControls();
+            customSpeed(this, m_scene.playbackSpeed.global, setGlobal);
+        }
+    });
     tr->addSpacing(3);
     m_scope = new QPushButton("全段");
     m_scope->setObjectName("overlapScope");
@@ -309,6 +457,7 @@ void ReviewWindow::buildUi() {
     m_scope->setToolTip("切换播放范围：工程全段 / 当前画面的公共区间");
     tr->addWidget(m_scope);
     connect(m_scope, &QPushButton::clicked, this, &ReviewWindow::setOverlap);
+    tr = transport->playbackControls;
     tr->addStretch();
     m_reverse = button("", Glyph::Reverse, "倒放 (J)");
     tr->addWidget(m_reverse);
@@ -366,6 +515,7 @@ void ReviewWindow::buildUi() {
     work->addWidget(m_timeline);
     connect(m_timeline, &Timeline::scrubbed, this, &ReviewWindow::seek);
     connect(m_timeline, &Timeline::laneSelected, this, &ReviewWindow::select);
+    connect(m_timeline, &Timeline::speedMenuRequested, this, &ReviewWindow::showRangeSpeedMenu);
 
     auto *sidebar = new QWidget;
     sidebar->setObjectName("sidebar");
@@ -920,7 +1070,9 @@ void ReviewWindow::buildMenus() {
             "J / K / L 倒放、暂停、正放　 ← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
             "/ O 设素材入点或出点　 [ / ] 微调素材偏移\n"
             "时间线支持拖动定位、滚轮逐帧、⌘ / Ctrl + "
-            "滚轮缩放；双击显示全长。\n\n播放头旁的「全段」可切换为公共区间。监看倍率 100% 对应原始像素，Alt "
+            "滚轮缩放；双击显示全长。在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置局部倍速。"
+            "右键已有色条可修改或移除。工程帧号旁的全局倍速与局部倍速相乘。\n\n"
+            "播放头旁的「全段」可切换为公共区间。监看倍率 100% 对应原始像素，Alt "
             "/ Option + 拖动可平移。");
     });
 }

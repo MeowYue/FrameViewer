@@ -40,7 +40,6 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 namespace fv {
 namespace {
@@ -63,12 +62,6 @@ QString packageKey(const QString &path) {
 }
 QString fpsText(double rate) { return QString::number(rate, 'g', 9); }
 int boundedFrame(double value) { return int(std::clamp(value, -1000000000., 1000000000.)); }
-double snapTick(double tick, double magnitude = 0.) {
-    const double whole = std::round(tick);
-    const double tolerance = 4. * std::numeric_limits<double>::epsilon() *
-                             std::max({1., std::abs(tick), std::abs(magnitude)});
-    return std::abs(tick - whole) <= tolerance ? whole : tick;
-}
 } // namespace
 
 ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(parent), m_tabs(tabs) {
@@ -107,6 +100,7 @@ ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(p
         appendAnnotation(frame, reference, PencilText{brush.color, brush.fontSize, position, text});
     });
     syncPencilControls();
+    syncPlaybackSpeedControls();
     qApp->installEventFilter(this);
     m_clock.start();
     m_timer.setTimerType(Qt::PreciseTimer);
@@ -262,6 +256,8 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_sources.clear();
     ++m_reviewRevision;
     m_scene = std::move(scene);
+    m_timeline->clearSpeedSelection();
+    syncPlaybackSpeedControls();
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
     m_canvas->setAnnotations(m_scene.annotations);
@@ -430,6 +426,8 @@ void ReviewWindow::newProject() {
     m_sources.clear();
     ++m_reviewRevision;
     m_scene = {};
+    m_timeline->clearSpeedSelection();
+    syncPlaybackSpeedControls();
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
     m_canvas->setAnnotations(m_scene.annotations);
@@ -789,8 +787,16 @@ void ReviewWindow::setRate(double rate) {
             return;
         }
     }
+    auto speed = m_scene.playbackSpeed;
+    if (!speed.retime(m_scene.fps, rate)) {
+        reportRangeError();
+        return;
+    }
     setPlayback(0);
     m_scene.clips = std::move(clips);
+    m_scene.playbackSpeed = std::move(speed);
+    m_timeline->clearSpeedSelection();
+    syncPlaybackSpeedControls();
     m_scene.annotations.retime(m_scene.fps, rate);
     m_canvas->setAnnotationFrame(std::nullopt);
     m_annotationFrame.reset();

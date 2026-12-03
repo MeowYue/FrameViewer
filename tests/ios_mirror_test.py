@@ -156,13 +156,19 @@ def run(simulator, originals, work, derived, result, arrivals, portrait):
         assert hashlib.sha256(replied.read_bytes()).hexdigest() == receipt["sha256"]
         document, _ = manifest(replied)
         scene = document["scene"]
+        speed = scene["playback_speed"]
+        assert scene["version"] == 4
+        assert speed["global"] == 2
+        single, selection = speed["ranges"]
+        assert single == {"first": 0, "last": 0, "rate": 0.5}
+        assert 0 < selection["first"] < selection["last"] and selection["rate"] == 2.25
         assert scene["metadata"]["note"] == "Foot contact" and scene["fps"] == 24
         assert len(scene["clips"]) == len(originals) and scene["mode"] == int(len(originals) > 1)
         assert any(any(len(stroke["points"]) >= 4 for stroke in frame["strokes"])
                    and any(text["text"] == "Timing note" for text in frame.get("texts", []))
                    for frame in scene["annotations"]["frames"])
         check_originals(replied, originals)
-        print("PASS: iOS mirror, offline reopen, frame step, pen, editable text, return receipt and original media bytes")
+        print("PASS: iOS mirror, offline reopen, frame step, global / local speeds, pen, text and returned media bytes")
     finally:
         for bundle in (runner_bundle, app_bundle):
             subprocess.run(["xcrun", "simctl", "uninstall", simulator, bundle],

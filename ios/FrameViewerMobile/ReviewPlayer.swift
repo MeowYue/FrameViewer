@@ -101,6 +101,7 @@ struct ReviewPlayer: View {
     @State private var ghosts = true
     @State private var styleSheet = false
     @State private var infoSheet = false
+    @State private var speedEdit: ReviewSpeedEdit?
     @State private var error: String?
     @State private var scrubStart: Int?
     @AppStorage("review.inspectorExpanded") private var inspectorExpanded = true
@@ -190,6 +191,10 @@ struct ReviewPlayer: View {
                     .background(Palette.paper).navigationTitle("工程备注").navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("完成") { infoSheet = false } }
             }.presentationDetents([.medium, .large]).preferredColorScheme(.light)
+        }
+        .sheet(item: $speedEdit) { edit in
+            ReviewSpeedEditor(edit: edit, speed: review.scene.playbackSpeed,
+                              extent: timeline.first...timeline.last, save: saveSpeed)
         }
         .sheet(isPresented: $styleSheet) {
             NavigationStack {
@@ -307,6 +312,13 @@ struct ReviewPlayer: View {
             HStack(spacing: 7) {
                 Text("帧 \(timeline.frame)").font(.system(.title3, design: .monospaced).weight(.semibold))
                     .accessibilityIdentifier("review.frame")
+                ReviewSpeedMenu(global: review.scene.playbackSpeed.global, select: { value in
+                    var speed = review.scene.playbackSpeed
+                    speed.global = value
+                    do { try saveSpeed(speed) } catch { self.error = error.localizedDescription }
+                }, customize: { speedEdit = ReviewSpeedEdit(selection: nil, original: nil) },
+                   editLocal: { editSpeed(timeline.frame...timeline.frame) })
+                .disabled(timeline.loading)
                 Spacer()
                 if !inspectorExpanded && !typeSize.isAccessibilitySize {
                     transportControls.frame(width: 146)
@@ -321,6 +333,10 @@ struct ReviewPlayer: View {
             Slider(value: Binding(get: { Double(timeline.frame) }, set: { timeline.seek(Int($0.rounded())) }),
                    in: Double(timeline.first)...Double(max(timeline.first + 1, timeline.last)), step: 1)
                 .accessibilityLabel("工程时间线").disabled(timeline.loading || timeline.last <= timeline.first)
+            ReviewSpeedBand(first: timeline.first, last: timeline.last,
+                            ranges: review.scene.playbackSpeed.ranges, edit: editSpeed,
+                            editCurrent: { editSpeed(timeline.frame...timeline.frame) })
+                .equatable().disabled(timeline.loading)
             HStack {
                 Text(String(timeline.first))
                 Spacer()
@@ -413,6 +429,15 @@ struct ReviewPlayer: View {
                 .frame(maxWidth: .infinity, minHeight: 46)
                 .background(Palette.accent, in: RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(.plain).accessibilityIdentifier("review.send")
+    }
+
+    private func editSpeed(_ selection: ClosedRange<Int>) {
+        speedEdit = .local(selection, in: review.scene.playbackSpeed)
+    }
+    private func saveSpeed(_ speed: ReviewPlaybackSpeed) throws {
+        guard review.scene.playbackSpeed != speed else { return }
+        review = try review.saving(speed: speed)
+        timeline.apply(speed: speed)
     }
 
     private func save(_ document: PencilDocument) {

@@ -33,6 +33,10 @@ final class ReviewTimeline: NSObject, ObservableObject {
     private(set) var first = 0, last = 0
     private var playFirst = 0, playLast = 0
     private var loop = true
+    private(set) var speed = ReviewPlaybackSpeed()
+    private var sectionRate = 1.0
+    private var nextBoundary: Int?
+    private var nextClipStart: Int?
     private var anchorFrame = 0
     private var anchorHost: Double = 0
     private var display: CADisplayLink?
@@ -40,7 +44,6 @@ final class ReviewTimeline: NSObject, ObservableObject {
     private var targets: [Int: CMTime] = [:]
     private var seeking = Set<Int>()
     private var waitingToStart = false
-    private var delayed = Set<Int>()
     @Published var playbackError: String?
 
     private static func trimmedRange(_ track: AVAssetTrack, asset: AVAsset, clip: ReviewClip) async throws -> (Double, Double) {
@@ -85,6 +88,7 @@ final class ReviewTimeline: NSObject, ObservableObject {
         seeking.removeAll()
         movies.removeAll()
         let s = project.scene
+        speed = s.playbackSpeed
         fps = s.fps ?? 24
         loop = s.loop ?? true
         var loaded: [ReviewMovie] = []
@@ -216,41 +220,78 @@ final class ReviewTimeline: NSObject, ObservableObject {
         guard waitingToStart, targets.isEmpty else { return }
         waitingToStart = false
         guard movies.contains(where: { $0.player.currentItem?.status == .readyToPlay }) else { stop(); return }
-        anchorFrame = frame
-        anchorHost = CMClockGetTime(CMClockGetHostTimeClock()).seconds
-        for movie in movies where movie.player.currentItem?.status == .readyToPlay && frame <= movie.lastFrame(fps: fps) {
-            if frame < (movie.clip.offset ?? 0) { delayed.insert(movie.id) }
-            else { startMovie(movie, at: frame) }
-        }
+        anchor(at: frame, host: CMClockGetTime(CMClockGetHostTimeClock()).seconds)
+        synchronizePlayers(at: frame, previous: nil)
         let link = CADisplayLink(target: self, selector: #selector(updateFrame))
         link.add(to: .main, forMode: .common)
         display = link
     }
-    private func startMovie(_ movie: ReviewMovie, at tick: Int) {
-        let when = CMTime(seconds: anchorHost + Double(tick - anchorFrame) / fps, preferredTimescale: 1_000_000_000)
-        movie.player.setRate(1, time: sourceTime(movie, at: tick), atHostTime: when)
+
+    private func anchor(at tick: Int, host: Double) {
+        anchorFrame = tick
+        anchorHost = host
+        (sectionRate, nextBoundary) = speed.section(at: tick)
     }
+
+    private func hostTime(at tick: Int) -> Double {
+        anchorHost + Double(tick - anchorFrame) / (fps * sectionRate)
+    }
+
+    func apply(speed newSpeed: ReviewPlaybackSpeed) {
+        guard speed != newSpeed else { return }
+        if display != nil { updateFrame() }
+        guard playing, display != nil else { speed = newSpeed; return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        let fraction = min(1, max(0, (now - hostTime(at: frame)) * fps * sectionRate))
+        speed = newSpeed
+        anchor(at: frame, host: now)
+        anchorHost -= fraction / (fps * sectionRate)
+        synchronizePlayers(at: frame, previous: nil)
+    }
+
+    // An AVPlayer runs freely within a constant-rate section. Only a new section
+    // or a clip's first active frame needs a new source-time / host-time pair.
+    private func synchronizePlayers(at tick: Int, previous: Int?) {
+        if previous != nil, nextClipStart.map({ tick < $0 }) ?? true { return }
+        nextClipStart = nil
+        let when = CMTime(seconds: hostTime(at: tick), preferredTimescale: 1_000_000_000)
+        for movie in movies where movie.issue == nil {
+            let offset = movie.clip.offset ?? 0
+            if offset > tick {
+                nextClipStart = min(nextClipStart ?? offset, offset)
+                continue
+            }
+            guard previous.map({ $0 < offset }) ?? true, tick <= movie.lastFrame(fps: fps),
+                  movie.player.currentItem?.status == .readyToPlay else { continue }
+            movie.player.setRate(Float(sectionRate), time: sourceTime(movie, at: tick), atHostTime: when)
+        }
+    }
+
     @objc private func updateFrame() {
-        let elapsed = max(0, CMClockGetTime(CMClockGetHostTimeClock()).seconds - anchorHost)
-        let next = anchorFrame + Int(floor(elapsed * fps))
+        guard playing, !waitingToStart else { return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        var crossedBoundary = false
+        while let boundary = nextBoundary, boundary <= playLast {
+            let boundaryHost = hostTime(at: boundary)
+            guard now >= boundaryHost else { break }
+            // Use the exact boundary time even when a display callback arrives late.
+            anchor(at: boundary, host: boundaryHost)
+            crossedBoundary = true
+        }
+        let elapsed = max(0, now - anchorHost)
+        let next = anchorFrame + Int(min(Double(playLast + 1 - anchorFrame), floor(elapsed * fps * sectionRate)))
         if next > playLast {
             if loop { start(at: playFirst) } else { seek(playLast) }
-        } else if frame != next {
+        } else if frame != next || crossedBoundary {
+            let previous = frame
             frame = next
-            for id in delayed {
-                let movie = movies[id], offset = movie.clip.offset ?? 0
-                if next >= offset {
-                    delayed.remove(id)
-                    if next <= movie.lastFrame(fps: fps) { startMovie(movie, at: offset) }
-                }
-            }
+            synchronizePlayers(at: next, previous: crossedBoundary ? nil : previous)
         }
     }
     func stop() {
         display?.invalidate()
         display = nil
         waitingToStart = false
-        delayed.removeAll()
         if playing { for movie in movies { movie.player.pause() } }
         playing = false
     }

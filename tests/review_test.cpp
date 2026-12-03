@@ -1,9 +1,11 @@
 #include "app/Diagnostics.h"
 #include "app/ReviewWindow.h"
 #include "app/Theme.h"
+#include "app/Timeline.h"
 
 #include <QApplication>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -13,9 +15,11 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHelpEvent>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QMimeData>
 #include <QOpenGLWidget>
@@ -274,6 +278,48 @@ void checkPlaybackAfterTimerDelay(ReviewWindow &window, Monitor &monitor, int di
     require(elapsedMs >= 500. / rate, QString("Playback held a late frame for only %1 ms").arg(elapsedMs));
 }
 
+void checkPlaybackSpeedClock(const Scene &project, const QString &directory, int lastFrame) {
+    Scene scene = project;
+    scene.playbackSpeed = {.5, {{5, 12, 8.}, {13, 15, .1}, {16, 23, 8.}}};
+    const auto path = QDir(directory).filePath("playback-speed.frameview");
+    QString error;
+    ReviewWindow window;
+    require(saveScene(path, scene, error) && window.openProject(path, error), error);
+    window.resize(900, 600);
+    window.show();
+    awaitMedia(window, scene.clips.size());
+    waitFor([&] { return window.lastFrame() == lastFrame; }, "indexing the reopened timeline extent");
+    Monitor monitor(window);
+    auto *global = control<QComboBox>(window, "globalPlaybackSpeed");
+    const int initial = global->findData(.5);
+    const int fast = global->findData(8.);
+    require(initial >= 0 && fast >= 0 && window.scene().playbackSpeed == scene.playbackSpeed,
+            "Playback speed controls or speed regions failed to load");
+    for (int frame : {9, 13, 14, 15, 19})
+        monitor.seek(frame);
+
+    for (int direction : {1, -1}) {
+        global->setCurrentIndex(initial);
+        const int start = direction == 1 ? 9 : 19;
+        const int boundary = direction == 1 ? 13 : 15;
+        monitor.seek(start);
+        window.setPlayback(direction);
+        QThread::msleep(130); // More than four 4x frames, less than one 0.05x frame.
+        waitFor([&] { return window.presentedFrame() != start; }, "fast section advancement");
+        require(window.presentedFrame() == boundary, "Late fast playback skipped the first slow frame");
+        QThread::msleep(90);
+        QApplication::processEvents();
+        require(window.presentedFrame() == boundary, "Slow frame did not hold on screen");
+        global->setCurrentIndex(fast);
+        require(window.currentFrame() == boundary && window.isDirty()
+                    && std::abs(window.scene().playbackSpeed.effectiveAt(boundary) - .8) < 1.e-9,
+                "Changing the global speed altered the playhead or failed to multiply the local rate");
+        waitFor([&] { return window.presentedFrame() != boundary; }, "live playback speed change", 400);
+        require(window.presentedFrame() == boundary + direction, "Live speed change lost playback direction");
+        window.setPlayback(0);
+    }
+}
+
 void selectMode(ReviewWindow &window, CompareMode mode, const QString &label) {
     const auto buttons = window.findChildren<QPushButton *>();
     const auto it = std::find_if(buttons.begin(), buttons.end(), [&](auto *b) {
@@ -392,6 +438,129 @@ void checkViewportScrub(ReviewWindow &window) {
     QTest::qWait(75);
     require(window.currentFrame() == target && window.presentedFrame() == target,
             "Playback moved the playhead after the viewport drag");
+}
+
+void checkRangeSpeedUi(ReviewWindow &window) {
+    auto *timeline = control<Timeline>(window, "timeline");
+    auto *global = control<QComboBox>(window, "globalPlaybackSpeed");
+    auto *counter = control<QSpinBox>(window, "projectFrame");
+    const int playhead = window.currentFrame(), last = window.lastFrame();
+    require(last > 40 && window.scene().timelineStart == 0, "Unexpected speed test timeline");
+    // This fixture is zoomed to its full length, with frame centers at both ruler ends.
+    auto point = [&](int frame, bool lane) {
+        const int origin = counter->minimum();
+        return QPoint(qRound(35. + (frame - origin) * (timeline->width() - 51.) / (window.lastFrame() - origin)),
+                      lane ? timeline->height() - 10 : 12);
+    };
+    auto select = [&](int from, int to, bool lane) {
+        const auto modifier = lane ? Qt::NoModifier : Qt::ShiftModifier;
+        QTest::mousePress(timeline, Qt::LeftButton, modifier, point(from, lane));
+        QTest::mouseMove(timeline, point(to, lane));
+        QTest::mouseRelease(timeline, Qt::LeftButton, modifier, point(to, lane));
+    };
+    auto context = [&](int frame) {
+        const auto position = point(frame, true);
+        QContextMenuEvent event(QContextMenuEvent::Mouse, position, timeline->mapToGlobal(position));
+        QApplication::sendEvent(timeline, &event);
+        const auto menus = window.findChildren<QMenu *>("timelineSpeedMenu");
+        require(!menus.isEmpty() && menus.back()->isVisible(), "Timeline did not open its speed menu");
+        return menus.back();
+    };
+    auto setRate = [&](QMenu *menu, double rate) {
+        auto actions = menu->findChildren<QAction *>("setRangeSpeed");
+        const auto it = std::find_if(actions.cbegin(), actions.cend(),
+                                     [rate](QAction *action) { return action->data().toDouble() == rate; });
+        require(it != actions.cend(), "Missing speed action for selected project frames");
+        (*it)->trigger();
+        menu->close();
+    };
+    auto sampleColor = [&](int frame) {
+        const auto image = timeline->grab().toImage();
+        return image.pixelColor(qRound(point(frame, true).x() * image.devicePixelRatio()),
+                                qRound((timeline->height() - 18) * image.devicePixelRatio()));
+    };
+    const auto &speed = window.scene().playbackSpeed;
+    const int customRow = global->count() - 1;
+    global->setCurrentIndex(customRow);
+    global->activated(customRow);
+    auto *dialog = control<QInputDialog>(window, "customPlaybackSpeedDialog");
+    dialog->setDoubleValue(1.125);
+    dialog->accept();
+    require(speed.global == 1.125 && global->currentData().toDouble() == 1.125,
+            "Custom global playback rate did not reach both scene and selector");
+
+    select(20, 10, true);
+    setRate(context(13), .5);
+    require(speed.ranges == QVector<SpeedRange>{{10,20,.5}} && speed.effectiveAt(20) == .5625,
+            "Reverse speed-lane drag did not create the inclusive range");
+    const auto slowColor = sampleColor(12);
+    setRate(context(14), .25);
+    require(speed.ranges == QVector<SpeedRange>{{10,20,.25}} && sampleColor(12) != slowColor,
+            "Editing an existing range did not update its rate and intensity");
+    select(20, 30, false);
+    auto *conflict = context(24);
+    require(conflict->findChildren<QAction *>("setRangeSpeed").isEmpty() && speed.ranges.size() == 1,
+            "A selection sharing an endpoint allowed a second rate");
+    conflict->close();
+    select(21, 30, false);
+    setRate(context(24), 2.);
+    require(speed.ranges == QVector<SpeedRange>{{10,20,.25}, {21,30,2.}} &&
+            sampleColor(12) != sampleColor(23) && window.lastFrame() == last && window.currentFrame() == playhead,
+            "Adjacent speed ranges changed frame geometry, playhead, or color encoding");
+    QTest::mouseClick(timeline, Qt::LeftButton, Qt::NoModifier, point(16, false));
+    require(window.currentFrame() == 16, "Ruler scrubbing changed under the local speed strip");
+
+    auto *editing = context(12);
+    auto *remove = editing->findChild<QAction *>("removeRangeSpeed");
+    require(remove, "Existing range missing its removal action");
+    remove->trigger();
+    editing->close();
+    setRate(context(21), 1.);
+    auto *offsetMode = control<QComboBox>(window, "offsetMode");
+    auto *offset = control<QSpinBox>(window, "clipOffset");
+    const int oldMode = offsetMode->currentIndex();
+    offsetMode->setCurrentIndex(1);
+    const int oldOffset = offset->value();
+    offset->setValue(-10);
+    require(counter->minimum() == -10, "Expected negative timeline origin");
+    select(-4, -4, true);
+    setRate(context(-4), 1.5);
+    require(speed.ranges == QVector<SpeedRange>{{-4,-4,1.5}}, "Single negative-frame rate was lost");
+    setRate(context(-4), 1.);
+    offset->setValue(oldOffset);
+    offsetMode->setCurrentIndex(oldMode);
+    global->setCurrentIndex(global->findData(1.));
+    require(speed == PlaybackSpeed{}, "Resetting rates left a review speed override");
+    window.seek(playhead);
+
+    const auto fullSize = window.size();
+    auto *transport = control<QWidget>(window, "transport");
+    auto *inspector = control<QPushButton>(window, "toggleInspector");
+    auto *fps = control<QComboBox>(window, "fps");
+    auto checkLayout = [&](bool wrapped) {
+        waitFor([&] {
+            if ((fps->y() > global->geometry().bottom()) != wrapped)
+                return false;
+            QRegion occupied;
+            for (auto *child : transport->findChildren<QWidget *>(Qt::FindDirectChildrenOnly)) {
+                if (!transport->rect().contains(child->geometry()) || occupied.intersects(child->geometry()))
+                    return false;
+                occupied += child->geometry();
+            }
+            return true;
+        }, "fitting speed and playback controls into the transport", 2500);
+    };
+    window.resize(805, fullSize.height());
+    checkLayout(true);
+    global->setStyleSheet("font-size: 19px");
+    checkLayout(true);
+    inspector->click();
+    checkLayout(false);
+    inspector->click();
+    checkLayout(true);
+    global->setStyleSheet({});
+    window.resize(fullSize);
+    checkLayout(false);
 }
 
 void checkViewportTransform(ReviewWindow &window) {
@@ -862,6 +1031,7 @@ void review(ReviewWindow &window, const QString &mediaDirectory) {
     setProjectRate(window, 24);
     checkInspectorNumbers(window);
     checkViewportScrub(window);
+    checkRangeSpeedUi(window);
     require(window.source(0)->info().frameCount == 240 && window.source(1)->info().frameCount == 600,
             "Unexpected 24/60 fps sample frame counts");
     auto *start = control<QSpinBox>(window, "clipOffset");
@@ -879,6 +1049,7 @@ void review(ReviewWindow &window, const QString &mediaDirectory) {
     verifyTiles(window, monitor, 42, {42, 105});
     checkPlaybackAfterTimerDelay(window, monitor, 1);
     checkPlaybackAfterTimerDelay(window, monitor, -1);
+    checkPlaybackSpeedClock(window.scene(), temp.path(), window.lastFrame());
     benchmarkSeeks(window, monitor, 2);
     benchmarkPlayback(window, monitor, 2, 24, 1);
     benchmarkPlayback(window, monitor, 2, 60, 1);

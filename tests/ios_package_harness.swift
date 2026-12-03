@@ -46,7 +46,13 @@ struct PackageHarness {
                 frame.texts = [PencilText(index: 1, x: 20, y: 13, color: "#ffffffff",
                                           font_size: 24, text: "右手落下 🐈")]
             }
-            _ = try project.saving(marks)
+            var speed = project.scene.playbackSpeed
+            speed.global = 1.75
+            speed.ranges[0].rate = 0.375
+            speed.ranges.append(ReviewSpeedRange(first: 21, last: 21, rate: 2.5))
+            let marked = try project.saving(speed: speed).saving(marks)
+            speed.ranges[0] = ReviewSpeedRange(first: -3, last: 20, rate: 0.375)
+            _ = try marked.saving(speed: speed)
         case ("reopen-and-write", let archive?):
             try ReviewPackage.write(project: ReviewPackage.load(from: path), to: archive)
         case ("reject-open", let directory?):

@@ -9,11 +9,84 @@
 #include <QSaveFile>
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 
 namespace fv {
 bool isValidProjectRate(double fps) {
     return std::isfinite(fps) && fps >= 0.001 && fps <= 1000.;
+}
+
+double snapTick(double tick, double magnitude) {
+    const double whole = std::round(tick);
+    const double tolerance = 4. * std::numeric_limits<double>::epsilon() *
+                             std::max({1., std::abs(tick), std::abs(magnitude)});
+    return std::abs(tick - whole) <= tolerance ? whole : tick;
+}
+
+bool isValidPlaybackSpeed(double speed) {
+    return speed >= PlaybackSpeed::minRate && speed <= PlaybackSpeed::maxRate;
+}
+
+bool PlaybackSpeed::isValid() const {
+    if (!isValidPlaybackSpeed(global) || ranges.size() > maxRanges) return false;
+    for (qsizetype i = 0; i < ranges.size(); ++i) {
+        const auto &r = ranges[i];
+        if (!isValidPlaybackSpeed(r.rate) || r.first > r.last || (i > 0 && ranges[i - 1].last >= r.first))
+            return false;
+    }
+    return true;
+}
+
+static auto rangeAtOrAfter(const QVector<SpeedRange> &ranges, int frame) {
+    return std::lower_bound(ranges.cbegin(), ranges.cend(), frame,
+                            [](const SpeedRange &r, int f) { return r.last < f; });
+}
+
+double PlaybackSpeed::effectiveAt(int frame) const {
+    const auto it = rangeAtOrAfter(ranges, frame);
+    return it != ranges.cend() && it->first <= frame ? global * it->rate : global;
+}
+
+int PlaybackSpeed::nextBoundary(int frame, int direction, int limit) const {
+    const auto it = rangeAtOrAfter(ranges, frame);
+    if (direction > 0) {
+        if (it == ranges.cend()) return limit;
+        if (frame < it->first) return std::min(limit, it->first);
+        return it->last >= limit ? limit : it->last + 1;
+    }
+    if (direction < 0) {
+        if (it != ranges.cend() && it->first <= frame)
+            return it->first <= limit ? limit : it->first - 1;
+        return it == ranges.cbegin() ? limit : std::max(limit, std::prev(it)->last);
+    }
+    return frame;
+}
+
+QJsonObject PlaybackSpeed::toJson() const {
+    QJsonArray entries;
+    for (const auto &r : ranges)
+        entries.append(QJsonObject{{"first", r.first}, {"last", r.last}, {"rate", r.rate}});
+    return {{"global", global}, {"ranges", entries}};
+}
+
+bool PlaybackSpeed::retime(double oldFps, double newFps) {
+    if (!isValidProjectRate(oldFps) || !isValidProjectRate(newFps)) return false;
+    if (oldFps == newFps || ranges.isEmpty()) return true;
+    const double scale = newFps / oldFps;
+    QVector<SpeedRange> converted;
+    converted.reserve(ranges.size());
+    for (const auto &r : ranges) {
+        // Use the same half-open time boundary for adjacent ranges. A range
+        // shorter than a new tick disappears if it contains no new frame start.
+        const double first = std::ceil(snapTick(r.first * scale));
+        const double end = std::ceil(snapTick((double(r.last) + 1.) * scale));
+        if (first == end) continue;
+        if (first < -1000000000. || end - 1. > 1000000000.) return false;
+        converted.append({int(first), int(end - 1.), r.rate});
+    }
+    ranges = std::move(converted);
+    return true;
 }
 
 void Annotations::retime(double oldRate, double newRate) {
@@ -61,6 +134,24 @@ QJsonObject pencilMarksJson(const PencilMarks &marks) {
 }
 
 namespace {
+bool readPlaybackSpeed(const QJsonValue &value, PlaybackSpeed &speed) {
+    const auto obj = value.toObject();
+    const auto list = obj.value("ranges");
+    if (!list.isArray() || list.toArray().size() > PlaybackSpeed::maxRanges) return false;
+    speed.global = obj.value("global").toDouble(0.);
+    for (const auto &entry : list.toArray()) {
+        const auto range = entry.toObject();
+        const auto invalid = std::numeric_limits<qint64>::max();
+        const auto first = range.value("first").toInteger(invalid);
+        const auto last = range.value("last").toInteger(invalid);
+        if (first < std::numeric_limits<int>::min() || first > std::numeric_limits<int>::max() ||
+            last < std::numeric_limits<int>::min() || last > std::numeric_limits<int>::max())
+            return false;
+        speed.ranges.append({int(first), int(last), range.value("rate").toDouble(0.)});
+    }
+    return speed.isValid();
+}
+
 bool validMetadata(const QJsonObject &metadata, QString &error) {
     const auto note = metadata.value("note");
     if (note.isUndefined() || (note.isString() && note.toString().size() <= Scene::maxNoteLength))
@@ -183,6 +274,10 @@ QString sourceTag(int index) {
 
 bool saveScene(const QString &path, const Scene &scene, QString &error) {
     if (!validMetadata(scene.metadata, error)) return false;
+    if (!scene.playbackSpeed.isValid()) {
+        error = QStringLiteral("工程中的播放倍速或倍速区间无效。");
+        return false;
+    }
     const QDir directory = QFileInfo(path).absoluteDir();
     QJsonArray clips;
     for (const auto &clip : scene.clips) {
@@ -200,7 +295,8 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
     }
     const bool withAnnotations = !scene.annotations.frames.isEmpty() || !scene.annotations.referenceSize.isEmpty() ||
                                  scene.annotations.settings != PencilSettings{};
-    const bool needsVersion3 = std::any_of(scene.annotations.frames.cbegin(), scene.annotations.frames.cend(),
+    const bool withSpeed = scene.playbackSpeed != PlaybackSpeed{};
+    const bool needsVersion3 = !withSpeed && std::any_of(scene.annotations.frames.cbegin(), scene.annotations.frames.cend(),
         [](const PencilMarks &marks) {
             return std::any_of(marks.cbegin(), marks.cend(), [](const PencilMark &mark) {
                 const auto *stroke = std::get_if<PencilStroke>(&mark);
@@ -209,7 +305,7 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
             });
         });
     QJsonObject object{{"format", "FrameViewer"},
-                       {"version", needsVersion3 ? 3 : withAnnotations ? 2 : 1},
+                       {"version", withSpeed ? 4 : needsVersion3 ? 3 : withAnnotations ? 2 : 1},
                        {"clips", clips},
                        {"fps", scene.fps},
                        {"frame", scene.frame},
@@ -223,6 +319,7 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
                        {"overlapOnly", scene.overlapOnly}};
     if (!scene.title.isEmpty()) object.insert("title", scene.title);
     if (!scene.metadata.isEmpty()) object.insert("metadata", scene.metadata);
+    if (withSpeed) object.insert("playback_speed", scene.playbackSpeed.toJson());
     if (withAnnotations)
         object.insert("annotations", writeAnnotations(scene.annotations));
     QSaveFile file(path);
@@ -252,7 +349,7 @@ bool loadScene(const QString &path, Scene &scene, QString &error) {
 bool readSceneDocument(const QJsonObject &object, const QString &path, Scene &scene, QString &error) {
     const int version = object.value("version").toInt();
     if (object.value("format") != "FrameViewer" ||
-        (version < 1 || version > 3) || !object.value("clips").isArray()) {
+        (version < 1 || version > 4) || !object.value("clips").isArray()) {
         error = QStringLiteral("无法识别此工程文件或工程版本。");
         return false;
     }
@@ -264,7 +361,12 @@ bool readSceneDocument(const QJsonObject &object, const QString &path, Scene &sc
     }
     result.metadata = object.value("metadata").toObject();
     if (!validMetadata(result.metadata, error)) return false;
-    if ((version >= 2 || object.contains("annotations")) &&
+    if ((version == 4 || object.contains("playback_speed")) &&
+        !readPlaybackSpeed(object.value("playback_speed"), result.playbackSpeed)) {
+        error = QStringLiteral("播放倍速或倍速区间无效，请检查区间顺序、重叠与倍率。");
+        return false;
+    }
+    if ((version == 2 || version == 3 || object.contains("annotations")) &&
         !readAnnotations(object["annotations"].toObject(), result.annotations)) {
         error = QStringLiteral("工程中的手绘标记数据无效。");
         return false;

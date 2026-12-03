@@ -16,6 +16,9 @@ import time
 import zlib
 
 
+RAMP_SPEED = {"global": 2, "ranges": [{"first": 3, "last": 5, "rate": .25}, {"first": 37, "last": 37, "rate": 1.5}]}
+
+
 class Client:
     def __init__(self, port, token):
         self.port = port
@@ -110,7 +113,7 @@ def check_color(actual, expected):
     assert max(abs(a - b) for a, b in zip(actual, expected)) < 4, (actual, expected)
 
 
-def capture(client, frame, mode=None, max_width=256, *, swapped=False, tab_id=None):
+def capture(client, frame, mode=None, max_width=256, *, swapped=False, tab_id=None, speed=RAMP_SPEED):
     args = {"frame": frame, "max_width": max_width}
     if tab_id is not None:
         args["tab_id"] = tab_id
@@ -123,6 +126,9 @@ def capture(client, frame, mode=None, max_width=256, *, swapped=False, tab_id=No
     description = json.loads(meta["text"])
     assert tab_id is None or description["tab_id"] == tab_id
     assert description["frame"] == frame and image["type"] == "image"
+    assert description["playback_speed"] == speed
+    local = next((r["rate"] for r in speed["ranges"] if r["first"] <= frame <= r["last"]), 1)
+    assert description["effective_playback_rate"] == speed["global"] * local
     assert image["mimeType"] == "image/png"
     png = base64.b64decode(image["data"], validate=True)
     width, height, pixels = inspect_png(png)
@@ -406,8 +412,10 @@ def run(player, media, work, native=False):
         # Older, unannotated projects have no pencil reference coordinate system yet.
         legacy = work / "legacy.frameview"
         legacy.write_text(json.dumps(template), encoding="utf-8")
-        client.text("open_project", path=str(legacy))
-        empty, _, _ = capture(client, 0)
+        legacy_state = client.text("open_project", path=str(legacy))
+        default_speed = {"global": 1, "ranges": []}
+        assert legacy_state["playback_speed"] == default_speed and legacy_state["effective_playback_rate"] == 1
+        empty, _, _ = capture(client, 0, speed=default_speed)
         assert empty["reference_size"] is None and empty["reference_to_image"] is None
         assert empty["layers"] == [] and not empty["has_strokes"] and not empty["has_ghosts"]
 
@@ -421,12 +429,16 @@ def run(player, media, work, native=False):
         for i in range(6500):
             points.extend((i % 97 + 0.125, i // 97 + 0.375))
         marks.append({"frame": 45, "strokes": [{"color": "#ff123456", "width": 1.25, "points": points}]})
-        template.update(version=2, annotations={"color": "#ffff00ff", "width": 22, "ghosting": True,
+        template.update(version=2, playback_speed=RAMP_SPEED, annotations={"color": "#ffff00ff", "width": 22, "ghosting": True,
                         "fade": True, "before": 1, "after": 1, "referenceSize": [100, 100], "frames": marks})
         project = work / "带标记的对比.frameview"
         project.write_text(json.dumps(template, ensure_ascii=False), encoding="utf-8")
         state = client.text("open_project", path=str(project))
         assert len(state["clips"]) == 2 and Path(state["project"]).resolve() == project.resolve()
+        assert client.text("get_state")["playback_speed"] == RAMP_SPEED
+        for frame, effective in [(2, 2), (3, .5), (5, .5), (6, 2), (37, 3), (38, 2)]:
+            capture(client, frame, "omit")
+            assert client.text("get_state")["effective_playback_rate"] == effective
         check_pencil_modes(client, marks)
         check_transforms(client)
         state = client.text("set_compare", mode="wipe", primary=1, reference=0, mix=0.3)

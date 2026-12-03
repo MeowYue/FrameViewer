@@ -101,6 +101,7 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
     return {{"tab_id", tabs.idFor(&v)}, {"name", v.projectName()}, {"active", tabs.activeProject() == &v},
         {"project", v.m_path.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(v.m_path)},
         {"project_note", sc.note()},
+        {"playback_speed", sc.playbackSpeed.toJson()}, {"effective_playback_rate", sc.playbackSpeed.effectiveAt(sc.frame)},
         {"dirty", v.m_dirty}, {"fps", sc.fps}, {"frame", sc.frame},
         {"presented_frame", v.m_annotationFrame ? QJsonValue(*v.m_annotationFrame) : QJsonValue::Null},
         {"first_frame", v.m_first}, {"last_frame", v.m_last}, {"playing", v.m_direction},
@@ -309,7 +310,9 @@ QJsonObject ReviewControl::captureViewport(ReviewWindow &window, int frame, int 
     if (!image.save(&buffer, "PNG")) return failure("PNG encoding failed.");
     auto pencil = canvas.pencilMetadata(image.size(), pencilMode != "omit");
     pencil.insert("mode", pencilMode);
-    return success({{"tab_id", tabs.idFor(&window)}, {"frame", frame}, {"width", image.width()}, {"height", image.height()}, {"grease_pencil", pencil},
+    const auto &speed = window.scene().playbackSpeed;
+    return success({{"tab_id", tabs.idFor(&window)}, {"frame", frame}, {"width", image.width()}, {"height", image.height()},
+                    {"playback_speed", speed.toJson()}, {"effective_playback_rate", speed.effectiveAt(frame)}, {"grease_pencil", pencil},
                     {"mimeType", "image/png"}, {"data", QString::fromLatin1(png.toBase64())}});
 }
 

@@ -65,12 +65,51 @@ struct PencilDocument: Codable {
     }
 }
 
+struct ReviewSpeedRange: Codable, Equatable, Identifiable {
+    let first, last: Int
+    var rate: Double
+    var id: Int { first }
+}
+
+struct ReviewPlaybackSpeed: Codable, Equatable {
+    var global = 1.0
+    var ranges: [ReviewSpeedRange] = []
+    static let factors = 0.1...8.0
+    static let maxRanges = 4096
+
+    func validate() throws {
+        guard Self.factors.contains(global), ranges.count <= Self.maxRanges else { throw PackageError.invalid("播放倍速") }
+        var previous: Int?
+        for r in ranges {
+            guard Int32(exactly: r.first) != nil, Int32(exactly: r.last) != nil, r.first <= r.last,
+                  previous.map({ $0 < r.first }) ?? true, Self.factors.contains(r.rate) else {
+                throw PackageError.invalid("局部倍速区间")
+            }
+            previous = r.last
+        }
+    }
+
+    // Bounds are inclusive; the rate changes at the first tick after the last marked frame.
+    func section(at frame: Int) -> (rate: Double, next: Int?) {
+        var lo = 0, hi = ranges.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ranges[mid].last < frame { lo = mid + 1 } else { hi = mid }
+        }
+        guard lo < ranges.count else { return (global, nil) }
+        let r = ranges[lo]
+        return frame < r.first ? (global, r.first) : (global * r.rate, r.last + 1)
+    }
+}
+
 struct ReviewScene: Decodable {
     struct Metadata: Decodable { let note: String? }
     let format: String
     let version: Int
     let title: String?
     let metadata: Metadata?
+    let playback_speed: ReviewPlaybackSpeed?
+    var playbackSpeed: ReviewPlaybackSpeed { playback_speed ?? ReviewPlaybackSpeed() }
     let fps: Double?
     let frame, timelineStart, primary, reference, mode: Int?
     let mix: Double?
@@ -88,14 +127,68 @@ struct ReviewProject: Identifiable {
     var title: String { scene.title.flatMap { $0.isEmpty ? nil : $0 } ?? "审阅工程" }
     var note: String { scene.metadata?.note ?? "" }
 
-    // Change only the annotations subtree, so current and future desktop project fields survive a mobile edit.
+    private func version(speed: ReviewPlaybackSpeed, marks: PencilDocument?) -> Int {
+        if speed != ReviewPlaybackSpeed() { return 4 }
+        guard let marks else { return 1 }
+        let needsVersion3 = marks.frames.contains { frame in
+            !(frame.texts ?? []).isEmpty || frame.strokes.contains { !(0.25...256).contains($0.width) }
+        }
+        return needsVersion3 ? 3 : 2
+    }
+
     func saving(_ marks: PencilDocument) throws -> Self {
+        try updatingScene { raw in
+            raw["annotations"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(marks))
+            raw["version"] = version(speed: scene.playbackSpeed, marks: marks)
+        }
+    }
+
+    func saving(speed: ReviewPlaybackSpeed) throws -> Self {
+        try speed.validate()
+        return try updatingScene { raw in
+            var object = raw["playback_speed"] as? [String: Any] ?? [:]
+            // Keep future fields on the speed object and on retained ranges.
+            let old = object["ranges"] as? [[String: Any]] ?? []
+            var existing: [Int: [String: Any]] = [:]
+            for range in old {
+                if let first = range["first"] as? Int { existing[first] = range }
+            }
+            // The editor can move either endpoint of one range in one operation.
+            let starts = Set(speed.ranges.map(\.first))
+            let movedFrom = existing.keys.filter { !starts.contains($0) }
+            let movedTo = starts.filter { existing[$0] == nil }
+            if movedFrom.count == 1, movedTo.count == 1, let from = movedFrom.first, let to = movedTo.first {
+                existing[to] = existing[from]
+            }
+            object["global"] = speed.global
+            object["ranges"] = speed.ranges.map { range in
+                var item = existing[range.first] ?? [:]
+                item["first"] = range.first
+                item["last"] = range.last
+                item["rate"] = range.rate
+                return item
+            }
+            raw["playback_speed"] = object
+            raw["version"] = version(speed: speed, marks: scene.annotations)
+        }
+    }
+
+    private func editedBytes(_ edit: (inout [String: Any]) throws -> Void) throws -> Data {
         guard var root = try JSONSerialization.jsonObject(with: document) as? [String: Any],
               var raw = root["scene"] as? [String: Any] else { throw PackageError.invalid("工程清单") }
-        raw["annotations"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(marks))
-        raw["version"] = 3
+        try edit(&raw)
         root["scene"] = raw
-        let bytes = try JSONSerialization.data(withJSONObject: root)
+        return try JSONSerialization.data(withJSONObject: root)
+    }
+
+    fileprivate func exportBytes() throws -> Data {
+        guard scene.version == 4 || scene.playbackSpeed != ReviewPlaybackSpeed() else { return document }
+        let target = version(speed: scene.playbackSpeed, marks: scene.annotations)
+        return target == scene.version ? document : try editedBytes { $0["version"] = target }
+    }
+
+    private func updatingScene(_ edit: (inout [String: Any]) throws -> Void) throws -> Self {
+        let bytes = try editedBytes(edit)
         let updated = try ReviewPackage.parse(bytes, at: directory)
         try bytes.write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
         return updated
@@ -123,6 +216,20 @@ enum ReviewPackage {
     private struct Manifest: Decodable {
         let scene: ReviewScene
         let assets: [ReviewAsset]
+
+        private enum Keys: String, CodingKey { case scene, assets }
+        private enum SceneKey: String, CodingKey { case playback_speed, annotations }
+
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Keys.self)
+            scene = try root.decode(ReviewScene.self, forKey: .scene)
+            assets = try root.decode([ReviewAsset].self, forKey: .assets)
+            let fields = try root.nestedContainer(keyedBy: SceneKey.self, forKey: .scene)
+            if scene.playback_speed == nil && fields.contains(.playback_speed) {
+                throw PackageError.invalid("播放倍速")
+            }
+            if scene.annotations == nil && fields.contains(.annotations) { throw PackageError.invalid("标注设置") }
+        }
     }
     private static func member(_ index: Int, _ asset: ReviewAsset) -> String { "media/\(index)/\(asset.name)" }
     private static let windowsDeviceName = #"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:[ .]|$)"#
@@ -142,7 +249,9 @@ enum ReviewPackage {
         guard (1...maxManifest).contains(data.count) else { throw PackageError.invalid("清单长度") }
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
         let s = manifest.scene
-        guard s.format == "FrameViewer", (1...3).contains(s.version), (0.001...1000).contains(s.fps ?? 24),
+        try s.playback_speed?.validate()
+        guard s.format == "FrameViewer", (1...4).contains(s.version),
+              s.version != 4 || s.playback_speed != nil, (0.001...1000).contains(s.fps ?? 24),
               manifest.assets.count <= 4096, s.clips.count <= 4096,
               (s.metadata?.note?.utf16.count ?? 0) <= 4096 else { throw PackageError.invalid("工程属性") }
         var size: Int64 = 0
@@ -164,7 +273,7 @@ enum ReviewPackage {
                   abs(clip.transform?.x ?? 0) <= 10000, abs(clip.transform?.y ?? 0) <= 10000
             else { throw PackageError.invalid("剪辑设置") }
         }
-        if s.version >= 2 && s.annotations == nil { throw PackageError.invalid("标注设置") }
+        if (2...3).contains(s.version) && s.annotations == nil { throw PackageError.invalid("标注设置") }
         if let p = s.annotations {
             guard (0...1000).contains(p.before), (0...1000).contains(p.after),
                   (0.25...256).contains(p.width), (1...1024).contains(p.font_size ?? 24) else {
@@ -292,9 +401,11 @@ enum ReviewPackage {
         }
         try output.write(contentsOf: magic)
         try writeWord(1)
-        try writeWord(UInt32(project.document.count))
-        try output.write(contentsOf: project.document)
-        try output.write(contentsOf: Data(SHA256.hash(data: project.document)))
+        let bytes = try project.exportBytes()
+        guard bytes.count <= maxManifest else { throw PackageError.invalid("清单长度") }
+        try writeWord(UInt32(bytes.count))
+        try output.write(contentsOf: bytes)
+        try output.write(contentsOf: Data(SHA256.hash(data: bytes)))
         for (index, asset) in project.assets.enumerated() {
             try Task.checkCancellation()
             let file = try FileHandle(forReadingFrom: project.directory.appendingPathComponent(member(index, asset)))

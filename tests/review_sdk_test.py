@@ -61,11 +61,19 @@ def run(player, work):
     packed_empty = pack_review(empty, work / "empty.frameviewpkg")
     assert hashlib.sha256(packed_empty.read_bytes()).hexdigest() == (
         "e486e55ae9e73550fa6cc46b67ac01cd88c20899dcdd5f8063ab567a47262f88")
+    plain = {"format": "FrameViewer", "version": 4, "clips": [], "playback_speed": {"global": 2, "ranges": []}}
+    empty.write_text(json.dumps(plain), encoding="utf-8")
+    assert manifest(pack_review(empty, packed_empty))[0]["scene"] == plain
+    plain["playback_speed"]["global"] = 1
+    empty.write_text(json.dumps(plain), encoding="utf-8")
+    assert manifest(pack_review(empty, packed_empty))[0]["scene"]["version"] == 1
 
     scene = copy.deepcopy(data["scene"])
     scene["version"] = 3
     scene["clips"][0].update(path=video.name, crop=[2, 0, 1, 2], transform={"x": -.2, "scale": .75})
     scene["clips"][1]["path"] = video.name
+    scene["playback_speed"] = {"global": 1.25, "ranges": [
+        {"first": -4, "last": -1, "rate": 2}, {"first": 0, "last": 0, "rate": .5}]}
     scene["annotations"] = {
         "color": "#ffffffff", "width": 3, "before": 2, "after": 1, "fade": True, "ghosting": True,
         "referenceSize": [800, 600], "frames": [{"frame": 0,
@@ -75,9 +83,21 @@ def run(player, work):
     document.write_text(json.dumps(scene, ensure_ascii=False), encoding="utf-8")
     packed = pack_review(document, work / "editorial.frameviewpkg")
     expected = copy.deepcopy(scene)
+    expected["version"] = 4
     for clip in expected["clips"]:
         clip["path"] = "media/0/" + video.name
     assert manifest(packed)[0]["scene"] == expected
+    saved_digest = hashlib.sha256(packed.read_bytes()).digest()
+    bad = copy.deepcopy(scene)
+    bad["playback_speed"]["ranges"][1]["first"] = -1   # First range includes this frame.
+    document.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+    try:
+        pack_review(document, packed)
+    except ValueError as error:
+        assert "overlap" in str(error)
+    else:
+        raise AssertionError("Python packer accepted overlapping playback speed ranges")
+    assert hashlib.sha256(packed.read_bytes()).digest() == saved_digest
 
     ready = work / "ready.json"
     token = secrets.token_urlsafe(32)
@@ -106,6 +126,7 @@ def run(player, work):
         assert json.loads(local.read_bytes()) == expected
         state = client.text("open_project", path=str(local))
         assert state["fps"] == 59.94 and len(state["clips"]) == 2
+        assert state["playback_speed"] == scene["playback_speed"] and state["effective_playback_rate"] == .625
         assert state["clips"][0]["transform"]["scale_percent"] == 75
         assert Path(state["clips"][0]["path"]).read_bytes() == video.read_bytes()
         notes = client.text("list_annotations")

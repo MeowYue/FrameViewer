@@ -116,6 +116,32 @@ final class MirrorReviewTests: XCTestCase {
         let ready = NSPredicate(format: "enabled == YES")
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ready, object: next)], timeout: 30), .completed)
         let original = currentFrame.label
+        let speed = app.buttons["review.globalSpeed"]
+        speed.tap()
+        app.buttons["2×"].tap()
+        speed.tap()
+        app.buttons["设置局部倍速…"].tap()
+        app.buttons["review.saveSpeed"].tap()
+        let band = app.buttons["review.speedBand"]
+        let rangeStart = band.coordinate(withNormalizedOffset: CGVector(dx: 0.36, dy: 0.5))
+        let rangeEnd = band.coordinate(withNormalizedOffset: CGVector(dx: 0.70, dy: 0.5))
+        rangeStart.press(forDuration: 0.1, thenDragTo: rangeEnd)
+        let firstField = app.textFields["review.speedFirst"]
+        let lastField = app.textFields["review.speedLast"]
+        let selectedFirst = try XCTUnwrap(firstField.value as? String)
+        let selectedLast = try XCTUnwrap(lastField.value as? String)
+        XCTAssertGreaterThan(try XCTUnwrap(Int(selectedLast)), try XCTUnwrap(Int(selectedFirst)))
+        func replaceNumber(_ field: XCUIElement, with value: String) {
+            field.tap()
+            field.typeKey("a", modifierFlags: .command)
+            field.typeText(value)
+            XCTAssertEqual(field.value as? String, value)
+        }
+        replaceNumber(firstField, with: "0")
+        XCTAssertFalse(app.buttons["review.saveSpeed"].isEnabled, "Overlapping the first speed region must be rejected.")
+        replaceNumber(firstField, with: selectedFirst)
+        replaceNumber(app.textFields["review.speedFactor"], with: "2.25")
+        app.buttons["review.saveSpeed"].tap()
         next.tap()
         let stepped = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", original), object: currentFrame)
         XCTAssertEqual(XCTWaiter.wait(for: [stepped], timeout: 6), .completed)

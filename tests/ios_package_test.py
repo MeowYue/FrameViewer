@@ -68,6 +68,8 @@ def run(work):
     scene = {
         "format": "FrameViewer", "version": 3, "fps": 59.94, "frame": 7, "title": "动作审阅",
         "metadata": {"note": "先看重心变化。\n镜头乙 🐈", "shot": "B-03"}, "futureOption": {"preserve": True},
+        "playback_speed": {"global": 1.5, "ranges": [{"first": -1, "last": 20, "rate": 0.5,
+                                                     "label": "extended field"}], "custom": "preserved"},
         "clips": [{"path": first.name, "crop": [0, 4, 0, 8], "transform": {"x": -.3, "scale": .75}},
                   {"path": second.name, "in": 2, "out": 48, "offset": 1}],
         "annotations": {"color": "#ff123456", "width": 3, "font_size": 17, "ghosting": True,
@@ -83,6 +85,7 @@ def run(work):
     package = pack_review(project, work / "原包.frameviewpkg")
     original_pkg = package.read_bytes()
     expected_scene = copy.deepcopy(scene)
+    expected_scene["version"] = 4
     expected_assets = []
     for index, clip in enumerate(expected_scene["clips"]):
         name = clip["path"]
@@ -101,6 +104,10 @@ def run(work):
     # Open the on-disk cache in a fresh process, including the saved annotations.
     invoke("reopen-and-write", cache, reply)
     edited = copy.deepcopy(original_manifest)
+    speed = edited["scene"]["playback_speed"]
+    speed["global"] = 1.75
+    speed["ranges"][0].update(first=-3, rate=0.375)
+    speed["ranges"].append({"first": 21, "last": 21, "rate": 2.5})
     marks = edited["scene"]["annotations"]["frames"]
     marks[0]["strokes"][0]["width"] = 5.5
     marks[0]["texts"][0]["text"] = "提前一帧\n↗"
@@ -109,6 +116,27 @@ def run(work):
                              "font_size": 24, "text": "右手落下 🐈"}]})
     verify_package(reply, edited, originals)
     assert json.loads((cache / "manifest.json").read_bytes()) == edited
+    # Returning untouched content upgrades speed-bearing drafts even without any annotation edit.
+    draft = work / "draft"
+    draft.mkdir()
+    for i, (version, speed, marks, expected) in enumerate([
+        (1, {"global": 2, "ranges": []}, None, 4),
+        (4, {"global": 0.75, "ranges": []}, None, 4),
+        (4, {"global": 1, "ranges": []}, None, 1),
+        (4, {"global": 1, "ranges": []}, dict(scene["annotations"], frames=[]), 2),
+        (4, {"global": 1, "ranges": []}, scene["annotations"], 3),
+    ]):
+        test_scene = {"format": "FrameViewer", "version": version, "clips": [], "playback_speed": speed}
+        if marks is not None:
+            test_scene["annotations"] = marks
+        (draft / "manifest.json").write_text(json.dumps({"scene": test_scene, "assets": []}))
+        repacked = work / f"converted-{i}.frameviewpkg"
+        invoke("reopen-and-write", draft, repacked)
+        test_scene["version"] = expected
+        verify_package(repacked, {"scene": test_scene, "assets": []}, {})
+    malformed_v4 = {"format": "FrameViewer", "version": 4, "clips": []}
+    (draft / "manifest.json").write_text(json.dumps({"scene": malformed_v4, "assets": []}))
+    invoke("reject-load", draft)
     assert package.read_bytes() == original_pkg and project.read_bytes() == original_doc
     assert all((work / name).read_bytes() == data for name, data in originals.items())
 
@@ -135,6 +163,15 @@ def run(work):
         invalid["scene"]["clips"][0]["path"] = "media/0/" + name
         variants["unsafe " + name] = archive_with_manifest(original_pkg, invalid, start)
     mismatched = copy.deepcopy(original_manifest)
+    old = original_manifest["scene"]["playback_speed"]["ranges"][0]
+    for i, bad in enumerate([None, {"global": 2}, {"global": False, "ranges": []},
+                             {"global": 8.01, "ranges": []}, {"global": 1, "ranges": [old, old]},
+                             {"global": 1, "ranges": [dict(old, last=-2)]},
+                             {"global": 1, "ranges": [dict(old, last=2**31)]},
+                             {"global": 1, "ranges": [dict(old, rate=-1)]}]):
+        invalid = copy.deepcopy(original_manifest)
+        invalid["scene"]["playback_speed"] = bad
+        variants[f"invalid speed {i}"] = archive_with_manifest(original_pkg, invalid, start)
     mismatched["assets"][0]["name"] = "café.mov"
     mismatched["scene"]["clips"][0]["path"] = "media/0/cafe\u0301.mov"
     variants["non-NFC clip reference"] = archive_with_manifest(original_pkg, mismatched, start)

@@ -1,22 +1,40 @@
 #include "Timeline.h"
 #include "Scene.h"
 #include "ThemeColors.h"
-#include <QMouseEvent>
+#include <QContextMenuEvent>
 #include <QFontDatabase>
+#include <QHelpEvent>
+#include <QMouseEvent>
+#include <QPaintEvent>
 #include <QPainter>
+#include <QToolTip>
 #include <QWheelEvent>
+#include <algorithm>
 #include <cmath>
 
 namespace fv {
 namespace {
-constexpr int margin = 35, right = 16, ruler = 25, row = 14;
+constexpr int margin = 35, right = 16, ruler = 25, row = 14, speedHeight = 16;
+QColor speedColor(double rate) {
+    if (rate == 1.)
+        return theme::line;
+    const QColor base = rate < 1. ? theme::tracks[1].wash : theme::tracks[2].wash;
+    const QColor end = rate < 1. ? theme::tracks[1].ink : theme::accent;
+    const double strength = .16 + .84 * std::min(1., std::abs(std::log2(rate)) / 3.);
+    return QColor::fromRgbF(base.redF() + (end.redF() - base.redF()) * strength,
+                            base.greenF() + (end.greenF() - base.greenF()) * strength,
+                            base.blueF() + (end.blueF() - base.blueF()) * strength);
+}
 }
 Timeline::Timeline(QWidget *parent) : QWidget(parent) {
     setObjectName("timeline");
     setMinimumHeight(62);
     setCursor(Qt::CrossCursor);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    setToolTip(QStringLiteral("拖动定位 · 滚轮逐帧 · ⌘ / Ctrl + 滚轮缩放 · 双击恢复全长"));
+    setAccessibleName("工程时间轴");
+    setToolTip(QStringLiteral("拖动定位 · 滚轮逐帧 · ⌘ / Ctrl + 滚轮缩放 · 双击恢复全长\n"
+                              "在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置局部倍速"));
+    setAccessibleDescription(toolTip());
 }
 QVector<int> Timeline::displayedLanes() const {
     QVector<int> indices;
@@ -29,19 +47,21 @@ QVector<int> Timeline::displayedLanes() const {
 void Timeline::setExtent(int first, int last, QVector<Lane> lanes, int selected) {
     if (first != m_first || last != m_last) {
         m_left = first;
-        m_span = qMax(1, last - first);
+        m_span = qMax(1., double(last) - first);
+        clearSpeedSelection();
     }
+    if (lanes.isEmpty())
+        clearSpeedSelection();
     m_first = first;
     m_last = last;
     m_lanes = std::move(lanes);
     m_selected = selected;
-    setFixedHeight(ruler + qMax(2, int(displayedLanes().size())) * row + 11);
+    setFixedHeight(speedLaneTop() + (m_lanes.isEmpty() ? 9 : speedHeight + 4));
     update();
 }
 int Timeline::frameForX(double x) const {
-    return qBound(m_first,
-                  int(std::lround(m_left + (x - margin) * m_span / qMax(1, width() - margin - right))),
-                  m_last);
+    const double frame = m_left + (x - margin) * m_span / qMax(1, width() - margin - right);
+    return qRound(qBound(double(m_first), frame, double(m_last)));
 }
 double Timeline::xForFrame(double f) const {
     return margin + (f - m_left) / m_span * qMax(1, width() - margin - right);
@@ -49,14 +69,66 @@ double Timeline::xForFrame(double f) const {
 void Timeline::setFrame(int frame) {
     if (m_frame == frame)
         return;
+    const double previousLeft = m_left;
+    const int previousFrame = m_frame;
     m_frame = frame;
     if (frame < m_left)
         m_left = frame;
     if (frame > m_left + m_span)
         m_left = frame - m_span;
+    if (m_left != previousLeft) {
+        update();
+    } else {
+        for (int position : {previousFrame, frame})
+            update(QRect(qRound(xForFrame(position)) - 5, 13, 11, height() - 13));
+    }
+}
+int Timeline::speedLaneTop() const {
+    return ruler + qBound(2, int(m_lanes.size()), 4) * row + 2;
+}
+QRectF Timeline::speedRect(int first, int last) const {
+    const double edge = width() - right;
+    const double start = qMax(double(margin), xForFrame(first - .5));
+    const double end = qMin(edge, xForFrame(last + .5));
+    if (end < start || edge <= margin)
+        return {};
+    const double x = qMin(start, edge - 1.);
+    return {x, double(speedLaneTop()), qMin(edge - x, qMax(1., end - x)), speedHeight};
+}
+const SpeedRange *Timeline::speedAt(QPoint pos) const {
+    const int frame = frameForX(pos.x());
+    const auto it = std::lower_bound(m_speeds.cbegin(), m_speeds.cend(), frame,
+                                     [](const SpeedRange &range, int f) { return range.last < f; });
+    if (it != m_speeds.cend() && it->first <= frame)
+        return &*it;
+    // A one-frame mark can be narrower than one logical pixel at full zoom.
+    if (pos.y() >= speedLaneTop()) {
+        if (it != m_speeds.cend() && speedRect(it->first, it->last).adjusted(-1, 0, 1, 0).contains(pos))
+            return &*it;
+        if (it != m_speeds.cbegin()) {
+            const auto &prev = *std::prev(it);
+            if (speedRect(prev.first, prev.last).adjusted(-1, 0, 1, 0).contains(pos))
+                return &prev;
+        }
+    }
+    return nullptr;
+}
+void Timeline::setSpeedRanges(const QVector<SpeedRange> &ranges) {
+    if (ranges == m_speeds)
+        return;
+    m_speeds = ranges;
     update();
 }
-void Timeline::paintEvent(QPaintEvent *) {
+void Timeline::clearSpeedSelection() {
+    m_selection.reset();
+    m_selecting = false;
+    update();
+}
+void Timeline::extendSelection(int frame) {
+    m_selection = Lane{qMin(frame, m_selectionAnchor), qMax(frame, m_selectionAnchor)};
+    update();
+}
+void Timeline::paintEvent(QPaintEvent *event) {
     QPainter p(this);
     p.fillRect(rect(), theme::paper);
     QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -117,6 +189,36 @@ void Timeline::paintEvent(QPaintEvent *) {
         }
     }
     if (!m_lanes.isEmpty()) {
+        const int top = speedLaneTop();
+        p.setPen(theme::muted);
+        p.drawText(QRect(0, top, margin, speedHeight), Qt::AlignCenter, "倍速");
+        p.fillRect(margin, top, width() - right - margin, speedHeight, theme::card);
+        const int from = frameForX(event->rect().left() - 2);
+        const int to = frameForX(event->rect().right() + 2);
+        auto it = std::lower_bound(m_speeds.cbegin(), m_speeds.cend(), from,
+                                   [](const SpeedRange &range, int f) { return range.last < f; });
+        for (; it != m_speeds.cend() && it->first <= to; ++it) {
+            const auto bar = speedRect(it->first, it->last);
+            const auto color = speedColor(it->rate);
+            p.fillRect(bar, color);
+            const auto label = QString::number(it->rate, 'g', 8) + "×";
+            if (bar.width() >= p.fontMetrics().horizontalAdvance(label) + 4) {
+                p.setPen(qGray(color.rgb()) < 133 ? theme::white : theme::ink);
+                p.drawText(bar, Qt::AlignCenter, label);
+            }
+        }
+        if (m_selection) {
+            auto bar = speedRect(m_selection->first, m_selection->last);
+            if (!bar.isEmpty()) {
+                const QRectF selection(bar.left(), ruler - 2, bar.width(), bar.bottom() - ruler + 2);
+                auto tint = theme::accent;
+                tint.setAlpha(27);
+                p.fillRect(selection, tint);
+                p.setPen(theme::accent);
+                p.setBrush(Qt::NoBrush);
+                p.drawRect(selection.adjusted(0, 0, -0.5, -0.5));
+            }
+        }
         int x = qRound(xForFrame(m_frame));
         p.setPen(theme::accent);
         p.drawLine(x, 17, x, height() - 4);
@@ -129,6 +231,14 @@ void Timeline::paintEvent(QPaintEvent *) {
 void Timeline::mousePressEvent(QMouseEvent *e) {
     if (e->button() != Qt::LeftButton || m_lanes.isEmpty())
         return;
+    if (e->position().x() >= margin &&
+        ((e->modifiers() & Qt::ShiftModifier) || e->position().y() >= speedLaneTop())) {
+        m_selecting = true;
+        m_selectionAnchor = frameForX(e->position().x());
+        extendSelection(m_selectionAnchor);
+        return;
+    }
+    clearSpeedSelection();
     if (e->position().x() < margin && e->position().y() >= ruler) {
         int idx = int(e->position().y() - ruler) / row;
         auto ids = displayedLanes();
@@ -138,12 +248,51 @@ void Timeline::mousePressEvent(QMouseEvent *e) {
         emit scrubbed(frameForX(e->position().x()));
 }
 void Timeline::mouseMoveEvent(QMouseEvent *e) {
-    if (e->buttons() & Qt::LeftButton)
-        emit scrubbed(frameForX(e->position().x()));
+    if ((e->buttons() & Qt::LeftButton) && !m_lanes.isEmpty()) {
+        const int frame = frameForX(e->position().x());
+        if (m_selecting)
+            extendSelection(frame);
+        else
+            emit scrubbed(frame);
+    }
+}
+void Timeline::mouseReleaseEvent(QMouseEvent *e) {
+    if (e->button() == Qt::LeftButton && m_selecting) {
+        extendSelection(frameForX(e->position().x()));
+        m_selecting = false;
+    }
+}
+void Timeline::contextMenuEvent(QContextMenuEvent *e) {
+    if (m_lanes.isEmpty() || e->pos().x() < margin)
+        return;
+    const int frame = frameForX(e->pos().x());
+    const bool inSelection = m_selection && frame >= m_selection->first && frame <= m_selection->last;
+    if (!inSelection || m_selection->first == m_selection->last) {
+        if (const auto *range = speedAt(e->pos()))
+            m_selection = Lane{range->first, range->last};
+        else
+            m_selection = Lane{frame, frame};
+        update();
+    }
+    e->accept();
+    emit speedMenuRequested(m_selection->first, m_selection->last, e->globalPos());
+}
+bool Timeline::event(QEvent *e) {
+    if (e->type() == QEvent::ToolTip) {
+        auto *help = static_cast<QHelpEvent *>(e);
+        if (help->pos().y() >= speedLaneTop() && help->pos().x() >= margin) {
+            if (const auto *range = speedAt(help->pos())) {
+                QToolTip::showText(help->globalPos(), QString("工程帧 %1 – %2 · %3×\n右键修改或移除倍速")
+                                   .arg(range->first).arg(range->last).arg(QString::number(range->rate, 'g', 12)), this);
+                return true;
+            }
+        }
+    }
+    return QWidget::event(e);
 }
 void Timeline::mouseDoubleClickEvent(QMouseEvent *) {
     m_left = m_first;
-    m_span = qMax(1, m_last - m_first);
+    m_span = qMax(1., double(m_last) - m_first);
     update();
 }
 void Timeline::wheelEvent(QWheelEvent *e) {
@@ -155,7 +304,7 @@ void Timeline::wheelEvent(QWheelEvent *e) {
     if (e->modifiers() & (Qt::ControlModifier | Qt::MetaModifier)) {
         auto anchor = frameForX(e->position().x());
         double ratio = qBound(0., (e->position().x() - margin) / qMax(1, width() - margin - right), 1.);
-        m_span = qBound(1., m_span * (delta > 0 ? .8 : 1.25), double(qMax(1, m_last - m_first)));
+        m_span = qBound(1., m_span * (delta > 0 ? .8 : 1.25), qMax(1., double(m_last) - m_first));
         m_left = qBound(double(m_first), anchor - m_span * ratio, qMax(double(m_first), m_last - m_span));
         update();
     } else

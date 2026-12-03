@@ -1,6 +1,8 @@
 #pragma once
+#include "Scene.h"
 #include <QVector>
 #include <QWidget>
+#include <optional>
 
 namespace fv {
 struct Lane {
@@ -13,6 +15,8 @@ class Timeline final : public QWidget {
     explicit Timeline(QWidget *parent = nullptr);
     void setExtent(int first, int last, QVector<Lane> lanes, int selected);
     void setFrame(int frame);
+    void setSpeedRanges(const QVector<SpeedRange> &ranges);
+    void clearSpeedSelection();
     void setPlaybackRange(bool highlight, int first, int last) {
         m_highlight = highlight;
         m_playFirst = first;
@@ -22,11 +26,15 @@ class Timeline final : public QWidget {
   signals:
     void scrubbed(int value);
     void laneSelected(int index);
+    void speedMenuRequested(int first, int last, QPoint globalPos);
 
   protected:
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
+    void mouseReleaseEvent(QMouseEvent *) override;
+    void contextMenuEvent(QContextMenuEvent *) override;
+    bool event(QEvent *) override;
     void wheelEvent(QWheelEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;
 
@@ -34,10 +42,18 @@ class Timeline final : public QWidget {
     int m_first = 0, m_last = 0, m_frame = 0, m_selected = 0;
     double m_left = 0, m_span = 1;
     QVector<Lane> m_lanes;
+    QVector<SpeedRange> m_speeds;
+    std::optional<Lane> m_selection;
+    int m_selectionAnchor = 0;
+    bool m_selecting = false;
     bool m_highlight = false;
     int m_playFirst = 0, m_playLast = 0;
     QVector<int> displayedLanes() const;
     int frameForX(double x) const;
     double xForFrame(double f) const;
+    int speedLaneTop() const;
+    QRectF speedRect(int first, int last) const;
+    const SpeedRange *speedAt(QPoint pos) const;
+    void extendSelection(int frame);
 };
 } // namespace fv

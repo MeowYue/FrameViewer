@@ -16,6 +16,25 @@
 namespace fv {
 Q_LOGGING_CATEGORY(audioLog, "frameviewer.audio")
 
+void ReviewWindow::setPlaybackSpeed(const PlaybackSpeed &speed) {
+    const auto &previous = m_scene.playbackSpeed;
+    if (speed == previous || !speed.isValid())
+        return;
+    const double oldRate = previous.effectiveAt(m_scene.frame);
+    const double newRate = speed.effectiveAt(m_scene.frame);
+    if (m_direction && oldRate != newRate) {
+        // Preserve the fraction of this frame still to be shown.
+        const double now = m_clock.nsecsElapsed() / 1.e6;
+        const double remaining = std::clamp((m_next - now) * m_scene.fps * oldRate / 1000., 0., 1.);
+        m_next = now + remaining * 1000. / (m_scene.fps * newRate);
+    }
+    m_scene.playbackSpeed = speed;
+    markDirty();
+    syncPlaybackSpeedControls();
+    if (m_direction == 1 && oldRate != newRate)
+        syncAudio(true);
+}
+
 bool ReviewWindow::updateMetadata() {
     bool changed = false;
     for (int i = 0; i < int(m_sources.size()); i++) {
@@ -150,7 +169,6 @@ void ReviewWindow::schedule() {
 void ReviewWindow::pump() {
     updateMetadata();
     const double now = double(m_clock.nsecsElapsed()) / 1.e6;
-    const double frameInterval = 1000. / m_scene.fps;
     if (m_direction && !m_renderDirty && now >= m_next && !m_canvas->awaitingVideoPresentation()) {
         int next = m_scene.frame + m_direction;
         auto [first, last] = playbackRange();
@@ -165,19 +183,41 @@ void ReviewWindow::pump() {
             }
             next = m_direction > 0 ? first : last;
             m_audioNeedsSeek = true;
+            m_next = now;
+        } else {
+            const auto &speed = m_scene.playbackSpeed;
+            const double factor = speed.effectiveAt(m_scene.frame);
+            if (factor > 1.) {
+                // A fast review can run faster than the monitor. Skip only within
+                // the current speed interval and always land on a crossed boundary.
+                const double interval = 1000. / (m_scene.fps * factor);
+                const int boundary = speed.nextBoundary(m_scene.frame, m_direction, m_direction > 0 ? last : first);
+                const int extra = int(std::min(std::floor((now - m_next) / interval),
+                                               double(std::abs(boundary - next))));
+                next += extra * m_direction;
+                m_next += extra * interval;
+            }
         }
         setPosition(next);
-        m_next += frameInterval;
+        m_next += 1000. / (m_scene.fps * m_scene.playbackSpeed.effectiveAt(next));
     }
     if (m_renderDirty) {
         if (present()) {
             const double committedAt = double(m_clock.nsecsElapsed()) / 1.e6;
-            // A short catch-up interval can submit adjacent frames in the same refresh.
-            // Restart the cadence after a late commit so that frame gets time on screen.
-            if (m_direction && m_next - committedAt < frameInterval / 2)
-                m_next = committedAt + frameInterval;
-        } else if (m_player && m_player->playbackState() == QMediaPlayer::PlayingState)
-            m_player->pause();
+            // Give slow and normal-speed frames time on screen after a late commit.
+            // Fast playback can follow the clock again as soon as decoding catches up.
+            if (m_direction) {
+                const double factor = m_scene.playbackSpeed.effectiveAt(m_scene.frame);
+                const double interval = 1000. / (m_scene.fps * factor);
+                if ((factor <= 1. || m_waitingForPlaybackFrame) && m_next - committedAt < interval / 2)
+                    m_next = committedAt + interval;
+            }
+            m_waitingForPlaybackFrame = false;
+        } else {
+            m_waitingForPlaybackFrame = m_direction != 0;
+            if (m_player && m_player->playbackState() == QMediaPlayer::PlayingState)
+                m_player->pause();
+        }
     }
     if (m_direction && !m_renderDirty)
         syncAudio(false);
@@ -235,7 +275,8 @@ bool ReviewWindow::updatePlayback(int direction) {
         if (direction < 0 && (m_scene.frame <= first || m_scene.frame > last))
             setPosition(last);
     }
-    m_next = m_clock.nsecsElapsed() / 1.e6 + 1000. / m_scene.fps;
+    m_waitingForPlaybackFrame = false;
+    m_next = m_clock.nsecsElapsed() / 1.e6 + 1000. / (m_scene.fps * m_scene.playbackSpeed.effectiveAt(m_scene.frame));
     m_play->setIcon(icon(direction ? Glyph::Pause : Glyph::Play, theme::white));
     m_reverse->setIcon(icon(Glyph::Reverse, direction < 0 ? theme::accent : theme::ink));
     m_renderDirty = true;
@@ -267,6 +308,13 @@ void ReviewWindow::syncAudio(bool force) {
     if (m_audioPath != clip.path) {
         m_player->setSource(QUrl::fromLocalFile(clip.path));
         m_audioPath = clip.path;
+        m_requestedAudioRate = 0.;
+        force = true;
+    }
+    const double rate = m_scene.playbackSpeed.effectiveAt(m_scene.frame);
+    if (rate != m_requestedAudioRate) {
+        m_requestedAudioRate = rate;
+        m_player->setPlaybackRate(rate);
         force = true;
     }
     auto state = m_player->mediaStatus();
