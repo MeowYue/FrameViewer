@@ -17,9 +17,14 @@ void awaitFrame(fv::ReviewWindow &w, int frame) {
     check(QTest::qWaitFor([&] { return w.presentedFrame() == frame; }, 15000), "Target frame did not appear");
 }
 QImage picture(fv::ReviewWindow &w) {
-    const auto image = w.findChild<fv::VideoCanvas *>()->grab().toImage();
+    const auto image = w.findChild<fv::VideoCanvas *>()->captureFrame(false);
     // Exclude the source filename / ordinal label from the pixel comparison.
     return image.copy(image.width() / 4, image.height() / 4, image.width() / 2, image.height() / 2);
+}
+void useMatchingCanvas(fv::ReviewWindow &window) {
+    // Native styles may wrap the transport at different widths as the total
+    // duration changes. Give both captures the same viewport and sampling grid.
+    window.findChild<fv::VideoCanvas *>()->setFixedSize(640, 360);
 }
 }
 
@@ -47,6 +52,7 @@ int main(int argc, char **argv) {
         constexpr int offset = 3 * 24;
         {
             fv::ReviewWindow reference;
+            useMatchingCanvas(reference);
             reference.resize(1000, 700);
             reference.show();
             reference.addMedia({shortClip});
@@ -60,6 +66,7 @@ int main(int argc, char **argv) {
         }
 
         fv::ReviewWindow review;
+        useMatchingCanvas(review);
         review.resize(1000, 700);
         review.show();
         QElapsedTimer elapsed;
@@ -84,7 +91,14 @@ int main(int argc, char **argv) {
         awaitFrame(review, target);
         const auto seekMs = elapsed.elapsed();
         check(!source->info().indexComplete, "Far seek waited for full-file indexing");
-        check(picture(review) == expected, "Far seek presented a different timestamp or a stale picture");
+        const auto image = picture(review);
+        if (image != expected) {
+            const auto decoded = source->peekImageAtTime(target / 24.);
+            std::fprintf(stderr, "Far seek canvas %dx%d, reference %dx%d, decoded PTS %lld\n",
+                         image.width(), image.height(), expected.width(), expected.height(),
+                         decoded ? static_cast<long long>(decoded->pts) : -1LL);
+        }
+        check(image == expected, "Far seek presented a different timestamp or a stale picture");
         // The old opening island already fills this file's budget. A cold seek must
         // reclaim it for both sides of the *same* clip, even during indexing.
         constexpr double seconds = target / 24.;
