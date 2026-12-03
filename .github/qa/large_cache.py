@@ -94,7 +94,7 @@ for path in (ready, trace):
 key = r"Software\FrameViewer\FrameViewer\cache"
 limits = dict(applicationMiB=6144, projectMiB=5120, fileMiB=4096, beforePercent=33)
 token = secrets.token_urlsafe(32)
-env = dict(os.environ, QT_QPA_PLATFORM="offscreen", FRAMEVIEWER_SOFTWARE_RENDER="1",
+env = dict(os.environ, QT_QPA_PLATFORM="windows", FRAMEVIEWER_SOFTWARE_RENDER="1",
            FRAMEVIEWER_MCP_BIND="127.0.0.1", FRAMEVIEWER_MCP_PORT="0", FRAMEVIEWER_MCP_TOKEN=token,
            FRAMEVIEWER_MCP_READY_FILE=str(ready), FRAMEVIEWER_PROFILE_DIR=str(work / "profile"),
            FRAMEVIEWER_INBOX_DIR=str(work / "inbox"), FRAMEVIEWER_LOG_DIR=str(work / "logs"),
