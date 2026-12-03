@@ -115,9 +115,10 @@ QStringList mediaReport(const ReviewWindow &window, const QString &projectPath, 
         const auto info = source ? source->info() : VideoInfo{};
         const auto metadata = source ? source->mediaDetails() : QJsonObject{};
         const QString status = info.fileMissing ? "文件缺失" : !info.error.isEmpty() ? "读取失败" :
-                               info.ready ? "就绪" : metadata.isEmpty() ? "正在读取" : "正在建立帧索引";
+                               info.indexComplete ? "就绪" : info.ready ? "可播放，后台索引中" :
+                               metadata.isEmpty() ? "正在读取" : "正在建立帧索引";
         const QString out = clip.out >= 0 ? QString::number(clip.out) :
-                            info.ready ? QString::number(info.frameCount - 1) + "（自动）" : "跟随素材末帧";
+                            info.indexComplete ? QString::number(info.frameCount - 1) + "（自动）" : "跟随素材末帧";
         lines << "" << "素材 " + sourceTag(i) + " · " + QFileInfo(clip.path).fileName() << "读取状态  " + status;
         if (!info.error.isEmpty()) lines << "错误详情  " + info.error;
         lines << "源帧入点  " + QString::number(clip.in) + "    源帧出点  " + out
@@ -140,8 +141,9 @@ QStringList mediaReport(const ReviewWindow &window, const QString &projectPath, 
         if (!brands.isEmpty()) lines << "兼容品牌  " + brands.join(", ");
         lines << "文件大小  " + field(metadata, "fileSizeBytes", " B")
               << "容器时长  " + duration(metadata) << "文件总码率  " + rate;
-        if (info.ready) lines << "索引帧数  " + QString::number(info.frameCount) +
+        if (info.indexComplete) lines << "索引帧数  " + QString::number(info.frameCount) +
                                  "    视频索引时长  " + QString::number(info.durationSeconds, 'g', 12) + " s";
+        else if (info.ready) lines << QString("已确认源帧数  %1    暂估总帧数  %2").arg(info.indexedFrames).arg(info.frameCount);
         const auto tracks = metadata["streams"].toArray();
         lines << "媒体流数量  " + QString::number(tracks.size());
         qsizetype audioTracks = 0;

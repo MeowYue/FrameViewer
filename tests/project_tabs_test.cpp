@@ -6,7 +6,7 @@
 
 #include <QAbstractButton>
 #include <QApplication>
-#include <QComboBox>
+#include <QSpinBox>
 #include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QFile>
@@ -367,13 +367,32 @@ void run(const QString &video) {
     check(hiddenCanvas && hiddenCanvas->size() == secondCanvas->size(), "background canvas has stale size");
     check(host.activeProject() == second && secondCanvas->hasFocus(), "background import stole focus");
 
-    constexpr qint64 limit = 4ll << 30;
-    auto *cache = second->findChild<QComboBox *>("cacheBudget");
-    cache->setCurrentIndex(cache->findData(limit));
-    check(host.cacheAllowance(second) == limit * 3 / 4 && host.cacheAllowance(first) == limit / 8 &&
-              host.cacheAllowance(background) == limit / 8 &&
-              background->findChild<QComboBox *>("cacheBudget")->currentData().toLongLong() == limit,
-          "open projects did not share the selected cache limit");
+    auto cacheSettings = [](fv::ReviewWindow *page, bool apply) {
+        auto *button = page->findChild<QPushButton *>("cacheSettings");
+        check(button, "missing cache settings button");
+        button->click();
+        auto *dialog = page->findChild<QDialog *>("cacheSettingsDialog");
+        check(dialog, "cache settings did not open");
+        auto *app = dialog->findChild<QSpinBox *>("applicationCacheMiB");
+        auto *project = dialog->findChild<QSpinBox *>("projectCacheMiB");
+        auto *file = dialog->findChild<QSpinBox *>("fileCacheMiB");
+        auto *ratio = dialog->findChild<QSpinBox *>("cacheBeforePercent");
+        check(app && project && file && ratio, "missing cache limits");
+        if (apply) {
+            app->setValue(4096);
+            project->setValue(800);
+            file->setValue(400);
+            ratio->setValue(40);
+            dialog->accept();
+        } else {
+            check(app->value() == 4096 && project->value() == 800 && file->value() == 400 && ratio->value() == 40,
+                  "cache settings differed between tabs");
+            dialog->reject();
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    cacheSettings(second, true);
+    cacheSettings(background, false);
 
     tabs.moveTab(2, 0);
     check(host.projects().front() == background && host.findProject(backgroundId) == background,
@@ -382,8 +401,7 @@ void run(const QString &video) {
           "noninteractive close lost unsaved changes or stole focus");
     check(host.closeTab(backgroundId, true, error), "explicitly discarded tab remained");
     check(host.activateTab(firstId) && first->currentFrame() == stoppedAt, "playhead was lost on activation");
-    check(host.cacheAllowance(first) == limit * 3 / 4 && host.cacheAllowance(second) == limit / 4,
-          "activation and closure did not reassign cache");
+    cacheSettings(first, false);
 
     // A cancelled window close keeps every document. No edits are discarded while
     // checking subsequent tabs in the native close flow.
@@ -399,8 +417,9 @@ void run(const QString &video) {
     check(QTest::qWaitForWindowActive(&host), "host did not reactivate after dirty prompt");
     QTest::keyClick(secondCanvas, Qt::Key_W, Qt::ControlModifier);
     check(host.activeProject() == first && host.projects().size() == 1, "close tab shortcut failed");
-    check(host.cacheAllowance(first) == limit && QSettings().value("cacheGiB").toInt() == 4,
-          "closing other tabs lost the full cache or modified preferences");
+    check(QSettings().value("cache/applicationMiB").toInt() == 4096 &&
+              QSettings().value("cache/fileMiB").toInt() == 400 && QSettings().value("cache/beforePercent").toInt() == 40,
+          "cache settings did not persist after closing tabs");
 
     host.openPaths({path});
     check(host.projects().size() == 2 && host.activeProject()->projectPath() == path && first->isDirty(),

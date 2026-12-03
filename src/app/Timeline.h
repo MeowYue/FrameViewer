@@ -8,6 +8,7 @@ namespace fv {
 struct Lane {
     int first;
     int last;
+    bool operator==(const Lane &) const = default;
 };
 class Timeline final : public QWidget {
     Q_OBJECT
@@ -15,6 +16,8 @@ class Timeline final : public QWidget {
     explicit Timeline(QWidget *parent = nullptr);
     void setExtent(int first, int last, QVector<Lane> lanes, int selected);
     void setFrame(int frame);
+    void setReadyRanges(QVector<QVector<Lane>> ranges);
+    void resetView();
     void setSpeedRanges(const QVector<SpeedRange> &ranges);
     void clearSpeedSelection();
     void setPlaybackRange(bool highlight, int first, int last) {
@@ -42,6 +45,7 @@ class Timeline final : public QWidget {
     int m_first = 0, m_last = 0, m_frame = 0, m_selected = 0;
     double m_left = 0, m_span = 1;
     QVector<Lane> m_lanes;
+    QVector<QVector<Lane>> m_ready;
     QVector<SpeedRange> m_speeds;
     std::optional<Lane> m_selection;
     int m_selectionAnchor = 0;
@@ -52,6 +56,7 @@ class Timeline final : public QWidget {
     int frameForX(double x) const;
     double xForFrame(double f) const;
     int speedLaneTop() const;
+    QRectF rangeRect(int first, int last, int y, int height) const;
     QRectF speedRect(int first, int last) const;
     const SpeedRange *speedAt(QPoint pos) const;
     void extendSelection(int frame);

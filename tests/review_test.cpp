@@ -31,6 +31,7 @@
 #include <QTest>
 #include <QThread>
 #include <QToolTip>
+#include <QWheelEvent>
 #include <QWindow>
 
 #include <algorithm>
@@ -438,6 +439,74 @@ void checkViewportScrub(ReviewWindow &window) {
     QTest::qWait(75);
     require(window.currentFrame() == target && window.presentedFrame() == target,
             "Playback moved the playhead after the viewport drag");
+}
+
+void checkProjectTime(ReviewWindow &window) {
+    auto *units = control<QPushButton>(window, "projectTimeUnit");
+    auto *frame = control<QSpinBox>(window, "projectFrame");
+    auto *input = frame->findChild<QLineEdit *>();
+    auto *global = control<QComboBox>(window, "globalPlaybackSpeed");
+    const int playhead = window.currentFrame();
+    window.seek(120);
+    units->click();
+    require(frame->text() == "00:00:05.000" && frame->value() == 120, "Time mode did not preserve the frame");
+    require(control<QLabel>(window, "projectRange")->text() == "/  00:00:09.958", "End label did not switch units");
+    global->setCurrentIndex(global->findData(2.));
+    require(frame->text() == "00:00:05.000", "Global speed altered project time");
+    global->setCurrentIndex(global->findData(1.));
+    setProjectRate(window, 30000. / 1001.);
+    window.seek(30);
+    require(frame->text() == "00:00:01.001", "Fractional frame rate did not yield project time");
+    input->setFocus();
+    input->selectAll();
+    QTest::keyClicks(input, "00:00:0");
+    auto *scope = control<QPushButton>(window, "overlapScope");
+    scope->click();
+    scope->click();
+    require(input->text() == "00:00:0", "A timeline refresh replaced an unfinished timestamp");
+    QTest::keyClicks(input, "2.002");
+    QTest::keyClick(input, Qt::Key_Return);
+    require(window.currentFrame() == 60, "Entering a timestamp did not seek to its nearest frame");
+    frame->stepUp();
+    require(window.currentFrame() == 61 && frame->text() == "00:00:02.035",
+            "The time editor no longer steps by a single frame");
+    units->click();
+    require(frame->text() == "61", "Switching back to frames changed the playhead");
+    setProjectRate(window, 24.);
+    window.seek(playhead);
+}
+
+void checkReadyTrack() {
+    Timeline timeline;
+    timeline.resize(551, 90);
+    timeline.setExtent(0, 100, {{0,100}, {0,100}}, 0);
+    timeline.setReadyRanges({{{0,4}, {8,12}}, {{5,7}}});
+    auto at = [](const QImage &image, int frame, int lane) {
+        return image.pixelColor(qRound((35 + 5 * frame) * image.devicePixelRatio()),
+                                qRound((33 + lane * 14) * image.devicePixelRatio()));
+    };
+    auto image = timeline.grab().toImage();
+    const QColor ready = at(image, 2, 0);
+    require(at(image, 6, 0) != ready && at(image, 10, 0) == ready
+            && at(image, 6, 1) == ready && at(image, 10, 1) != ready,
+            "Ready strips did not distinguish disjoint ranges and tracks");
+    timeline.setReadyRanges({{{8,12}}, {}});
+    image = timeline.grab().toImage();
+    require(at(image, 2, 0) != ready && at(image, 10, 0) == ready && at(image, 6, 1) != ready,
+            "Evicted ranges remained visible on the timeline");
+    QWheelEvent wheel(QPointF(285, 12), QPointF(285, 12), {}, QPoint(0,120),
+                      Qt::NoButton, Qt::ControlModifier, Qt::ScrollUpdate, false);
+    QApplication::sendEvent(&timeline, &wheel);
+    int scrub = -1;
+    QObject::connect(&timeline, &Timeline::scrubbed, &timeline, [&](int value) { scrub = value; });
+    QTest::mouseClick(&timeline, Qt::LeftButton, {}, {285, 12});
+    const int center = scrub;
+    timeline.setExtent(0, 200, {{0,200}, {0,200}}, 0);
+    QTest::mouseClick(&timeline, Qt::LeftButton, {}, {285, 12});
+    require(center == 50 && scrub == center, "Growing media extent reset the user's zoom");
+    timeline.resetView();
+    QTest::mouseClick(&timeline, Qt::LeftButton, {}, {285, 12});
+    require(scrub == 100, "New project did not reset the timeline zoom");
 }
 
 void checkRangeSpeedUi(ReviewWindow &window) {
@@ -904,6 +973,11 @@ void checkRelativeOffset(ReviewWindow &window, const QString &projectPath) {
     require(position->value() == 6 && window.scene().clips[0].offset == -4 &&
             window.scene().timelineStart == -10, "Moving the earliest clip shifted its timeline origin");
     window.seek(-9);
+    auto *units = control<QPushButton>(window, "projectTimeUnit");
+    units->click();
+    const auto time = control<QSpinBox>(window, "projectFrame")->text();
+    require(time.startsWith("-00:00:") && !time.endsWith(".000"), "Negative frames lost their signed project time");
+    units->click();
     waitFor([&] { return window.presentedFrame() == -9; }, "presenting a held frame on a negative timeline");
     const auto before = window.scene().clips[0];
     auto *list = control<QListWidget>(window, "sources");
@@ -1029,6 +1103,7 @@ void review(ReviewWindow &window, const QString &mediaDirectory) {
     Monitor monitor(window);
     selectMode(window, CompareMode::Tiles, "并排");
     setProjectRate(window, 24);
+    checkProjectTime(window);
     checkInspectorNumbers(window);
     checkViewportScrub(window);
     checkRangeSpeedUi(window);
@@ -1174,6 +1249,7 @@ int main(int argc, char **argv) {
         }
         checkCustomRates();
         checkTransformedPixels();
+        checkReadyTrack();
         review(window, args.at(1));
         QFile currentLog(settingsDir.filePath("FrameViewer.log"));
         require(currentLog.open(QIODevice::ReadOnly), "Missing current diagnostic log");

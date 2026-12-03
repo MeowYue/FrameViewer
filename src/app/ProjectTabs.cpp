@@ -21,7 +21,6 @@
 
 #include <QCloseEvent>
 #include <QComboBox>
-#include <QSignalBlocker>
 #include <QFileInfo>
 #include <QMenu>
 #include <QMenuBar>
@@ -88,7 +87,8 @@ private:
 };
 }
 
-ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent) {
+ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent),
+    m_cachePool(std::make_shared<FrameCachePool>(ReviewWindow::savedCacheLimits())) {
     setWindowIcon(brandIcon());
     m_inbox = new ReviewInbox(this, qEnvironmentVariable("FRAMEVIEWER_INBOX_DIR"));
     auto *central = new QWidget(this);
@@ -270,13 +270,17 @@ void ProjectTabs::activateCurrent() {
         return;
     if (m_active) {
         m_active->setPlayback(0);
+        m_active->schedule();
         for (auto *menu : m_active->m_projectMenus)
             menuBar()->removeAction(menu->menuAction());
     }
     m_active = page;
-    rebalanceCaches();
+    m_cachePool->setActiveProject(page ? page->cacheProjectId() : 0);
     if (page) {
         m_pages->setCurrentWidget(page);
+        page->syncTimeDisplay();
+        page->m_statTime = -1000;
+        page->schedule();
         QTimer::singleShot(0, this, [this] {
             const auto rect = m_bar->tabRect(m_bar->currentIndex());
             m_scroll->ensureVisible(rect.center().x(), 0, rect.width()/2 + 5, 0);
@@ -285,38 +289,6 @@ void ProjectTabs::activateCurrent() {
             menuBar()->addMenu(menu);
         refreshTitle(page);
     }
-}
-
-qint64 ProjectTabs::cacheAllowance(const ReviewWindow *page) const {
-    // Also handle the first import into an empty page, before its sources are constructed.
-    int others = 0;
-    for (auto *candidate : projects())
-        if (candidate != page && !candidate->m_sources.empty())
-            ++others;
-    const qint64 total = page->m_budget;
-    if (!others)
-        return total;
-    auto *active = activeProject();
-    if (page == active)
-        return total - total / 4;
-    if (!active || active->m_sources.empty())
-        return total / (others + 1);
-    return total / 4 / others;
-}
-
-void ProjectTabs::rebalanceCaches() {
-    for (auto *page : projects())
-        if (!page->m_sources.empty())
-            page->applyCacheAllowance(cacheAllowance(page));
-}
-
-void ProjectTabs::setCacheLimit(qint64 bytes) {
-    for (auto *page : projects()) {
-        page->m_budget = bytes;
-        const QSignalBlocker blocker(page->m_budgetBox);
-        page->m_budgetBox->setCurrentIndex(page->m_budgetBox->findData(bytes));
-    }
-    rebalanceCaches();
 }
 
 void ProjectTabs::refreshTitle(ReviewWindow *page) {
@@ -411,7 +383,6 @@ void ProjectTabs::removeProject(ReviewWindow *page) {
     m_bar->removeTab(index);
     m_pages->removeWidget(page);
     m_ids.remove(page);
-    rebalanceCaches();
     page->m_timer.stop();
     page->deleteLater();
     if (!m_bar->count())

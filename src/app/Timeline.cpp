@@ -15,6 +15,11 @@
 namespace fv {
 namespace {
 constexpr int margin = 35, right = 16, ruler = 25, row = 14, speedHeight = 16;
+constexpr QColor cachedColor{53, 125, 102};
+auto firstReadyAtOrAfter(const QVector<Lane> &ranges, int frame) {
+    return std::lower_bound(ranges.cbegin(), ranges.cend(), frame,
+                            [](const Lane &range, int at) { return range.last < at; });
+}
 QColor speedColor(double rate) {
     if (rate == 1.)
         return theme::line;
@@ -33,6 +38,7 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setAccessibleName("工程时间轴");
     setToolTip(QStringLiteral("拖动定位 · 滚轮逐帧 · ⌘ / Ctrl + 滚轮缩放 · 双击恢复全长\n"
+                              "素材轨底部的绿色短线表示帧已缓存，可立即查看\n"
                               "在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置局部倍速"));
     setAccessibleDescription(toolTip());
 }
@@ -46,18 +52,41 @@ QVector<int> Timeline::displayedLanes() const {
 }
 void Timeline::setExtent(int first, int last, QVector<Lane> lanes, int selected) {
     if (first != m_first || last != m_last) {
-        m_left = first;
-        m_span = qMax(1., double(last) - first);
-        clearSpeedSelection();
+        const double extent = qMax(1., double(last) - first);
+        const bool fitted = m_left <= m_first && m_left + m_span >= m_last;
+        m_span = fitted ? extent : qMin(m_span, extent);
+        m_left = fitted ? first : std::clamp(m_left, double(first), qMax(double(first), last - m_span));
+        if (m_selection) {
+            m_selection->first = qMax(first, m_selection->first);
+            m_selection->last = qMin(last, m_selection->last);
+            if (m_selection->first > m_selection->last)
+                clearSpeedSelection();
+            else
+                m_selectionAnchor = std::clamp(m_selectionAnchor, first, last);
+        }
     }
-    if (lanes.isEmpty())
+    if (lanes.isEmpty()) {
         clearSpeedSelection();
+        m_ready.clear();
+    }
     m_first = first;
     m_last = last;
     m_lanes = std::move(lanes);
     m_selected = selected;
     setFixedHeight(speedLaneTop() + (m_lanes.isEmpty() ? 9 : speedHeight + 4));
     update();
+}
+void Timeline::resetView() {
+    m_left = m_first;
+    m_span = qMax(1., double(m_last) - m_first);
+    m_ready.clear();
+    clearSpeedSelection();
+}
+void Timeline::setReadyRanges(QVector<QVector<Lane>> ranges) {
+    if (ranges == m_ready)
+        return;
+    m_ready = std::move(ranges);
+    update(QRect(margin, ruler, width() - margin - right, speedLaneTop() - ruler));
 }
 int Timeline::frameForX(double x) const {
     const double frame = m_left + (x - margin) * m_span / qMax(1, width() - margin - right);
@@ -86,14 +115,17 @@ void Timeline::setFrame(int frame) {
 int Timeline::speedLaneTop() const {
     return ruler + qBound(2, int(m_lanes.size()), 4) * row + 2;
 }
-QRectF Timeline::speedRect(int first, int last) const {
+QRectF Timeline::rangeRect(int first, int last, int y, int height) const {
     const double edge = width() - right;
     const double start = qMax(double(margin), xForFrame(first - .5));
     const double end = qMin(edge, xForFrame(last + .5));
     if (end < start || edge <= margin)
         return {};
     const double x = qMin(start, edge - 1.);
-    return {x, double(speedLaneTop()), qMin(edge - x, qMax(1., end - x)), speedHeight};
+    return {x, double(y), qMin(edge - x, qMax(1., end - x)), double(height)};
+}
+QRectF Timeline::speedRect(int first, int last) const {
+    return rangeRect(first, last, speedLaneTop(), speedHeight);
 }
 const SpeedRange *Timeline::speedAt(QPoint pos) const {
     const int frame = frameForX(pos.x());
@@ -159,6 +191,8 @@ void Timeline::paintEvent(QPaintEvent *event) {
         }
     }
     p.restore();
+    const int dirtyFirst = frameForX(event->rect().left() - 2);
+    const int dirtyLast = frameForX(event->rect().right() + 2);
     const auto ids = displayedLanes();
     for (int i = 0; i < ids.size(); i++) {
         auto id = ids[i];
@@ -173,6 +207,11 @@ void Timeline::paintEvent(QPaintEvent *event) {
         if (range.last >= range.first && range.last >= m_left && range.first <= m_left + m_span) {
             p.fillRect(x, y, qMax(2, end - x + 1), 9, track.wash);
             p.fillRect(x, y, qMax(2, end - x + 1), id == m_selected ? 3 : 1, track.ink);
+        }
+        if (id < m_ready.size()) {
+            const auto &ready = m_ready[id];
+            for (auto it = firstReadyAtOrAfter(ready, dirtyFirst); it != ready.cend() && it->first <= dirtyLast; ++it)
+                p.fillRect(rangeRect(it->first, it->last, y + 7, 3), cachedColor);
         }
     }
     if (m_highlight && !m_lanes.isEmpty()) {
@@ -193,11 +232,9 @@ void Timeline::paintEvent(QPaintEvent *event) {
         p.setPen(theme::muted);
         p.drawText(QRect(0, top, margin, speedHeight), Qt::AlignCenter, "倍速");
         p.fillRect(margin, top, width() - right - margin, speedHeight, theme::card);
-        const int from = frameForX(event->rect().left() - 2);
-        const int to = frameForX(event->rect().right() + 2);
-        auto it = std::lower_bound(m_speeds.cbegin(), m_speeds.cend(), from,
+        auto it = std::lower_bound(m_speeds.cbegin(), m_speeds.cend(), dirtyFirst,
                                    [](const SpeedRange &range, int f) { return range.last < f; });
-        for (; it != m_speeds.cend() && it->first <= to; ++it) {
+        for (; it != m_speeds.cend() && it->first <= dirtyLast; ++it) {
             const auto bar = speedRect(it->first, it->last);
             const auto color = speedColor(it->rate);
             p.fillRect(bar, color);
@@ -280,6 +317,29 @@ void Timeline::contextMenuEvent(QContextMenuEvent *e) {
 bool Timeline::event(QEvent *e) {
     if (e->type() == QEvent::ToolTip) {
         auto *help = static_cast<QHelpEvent *>(e);
+        const auto pos = help->pos();
+        if (pos.y() >= ruler && pos.y() < speedLaneTop() && pos.x() >= margin && pos.x() <= width() - right) {
+            const auto ids = displayedLanes();
+            const int rowIndex = (pos.y() - ruler) / row;
+            if (rowIndex < ids.size()) {
+                const int id = ids.at(rowIndex);
+                const int frame = frameForX(pos.x());
+                if (id < m_ready.size()) {
+                    const auto &ranges = m_ready[id];
+                    const auto it = firstReadyAtOrAfter(ranges, frame);
+                    if (it != ranges.cend() && it->first <= frame) {
+                        QToolTip::showText(help->globalPos(), QString("素材 %1 · 工程帧 %2 – %3 已缓存")
+                                           .arg(sourceTag(id)).arg(it->first).arg(it->last), this);
+                        return true;
+                    }
+                }
+                if (frame >= m_lanes[id].first && frame <= m_lanes[id].last) {
+                    QToolTip::showText(help->globalPos(), QString("素材 %1 · 工程帧 %2 尚未缓存")
+                                       .arg(sourceTag(id)).arg(frame), this);
+                    return true;
+                }
+            }
+        }
         if (help->pos().y() >= speedLaneTop() && help->pos().x() >= margin) {
             if (const auto *range = speedAt(help->pos())) {
                 QToolTip::showText(help->globalPos(), QString("工程帧 %1 – %2 · %3×\n右键修改或移除倍速")

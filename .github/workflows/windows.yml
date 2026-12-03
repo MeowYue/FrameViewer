@@ -91,7 +91,7 @@ jobs:
         run: |
           $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot Fonts
           $plan = ctest --test-dir build-win -C Release --show-only=json-v1 | Out-String | ConvertFrom-Json
-          foreach ($name in 'review', 'tooltip', 'about', 'decoder_reference', 'mixed_timing', 'pencil', 'pencil_scene', 'project_tabs', 'review_package', 'review_sdk', 'exchange_service', 'exchange_receiver', 'exchange_delivery', 'mcp_protocol', 'display_scale', 'mixed_timing_native') {
+          foreach ($name in 'review', 'tooltip', 'about', 'decoder_reference', 'mixed_timing', 'pencil', 'pencil_scene', 'project_tabs', 'review_package', 'review_sdk', 'exchange_service', 'exchange_receiver', 'exchange_delivery', 'mcp_protocol', 'display_scale', 'mixed_timing_native', 'frame_cache', 'progressive_review') {
             if ($name -notin $plan.tests.name) { throw "Missing CTest test: $name" }
           }
           ctest --test-dir build-win -C Release --output-on-failure --timeout 300

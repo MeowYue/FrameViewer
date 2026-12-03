@@ -1,4 +1,7 @@
 #include "VideoSource.h"
+#include "FrameCache.h"
+#include "FrameCacheBuffer.h"
+#include "TimedFrameCache.h"
 
 #include <QFileInfo>
 #include <QJsonArray>
@@ -21,6 +24,8 @@ extern "C" {
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <chrono>
+#include <optional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -339,8 +344,9 @@ public:
         return true;
     }
 
-    std::shared_ptr<const VideoFrame> displayFrame(int ordinal)
+    std::shared_ptr<const VideoFrame> displayFrame(int ordinal, AVFrame *picture = nullptr)
     {
+        AVFrame *frame = picture ? picture : this->frame;
         auto image = std::make_shared<VideoFrame>();
         image->ordinal = ordinal;
         image->pts = frame->best_effort_timestamp;
@@ -365,17 +371,7 @@ public:
         case AV_PIX_FMT_RGBA: image->layout = PixelLayout::Rgba; planes = 1; break;
         }
         if (planes && std::all_of(frame->linesize, frame->linesize + planes, [](int s) { return s > 0; })) {
-            AVFrame *held = av_frame_clone(frame);
-            if (!held)
-                throw std::bad_alloc();
-            image->storage = std::shared_ptr<AVFrame>(held, [](AVFrame *p) { av_frame_free(&p); });
-            for (int i = 0; i < planes; ++i) {
-                image->data[i] = held->data[i];
-                image->stride[i] = held->linesize[i];
-            }
-            for (const auto *buffer : held->buf)
-                if (buffer)
-                    image->bytes += qint64(buffer->size);
+            copyFrameCachePlanes(*frame, planes, *image);
             return image;
         }
 
@@ -391,9 +387,9 @@ public:
         // swscale SIMD writers may access aligned padding at the end of a row.
         image->layout = PixelLayout::Rgba;
         image->stride[0] = (w * 4 + 63) & ~63;
-        image->bytes = qint64(image->stride[0]) * h + 64;
-        auto buffer = std::make_shared<std::vector<uint8_t>>(size_t(image->bytes));
-        uint8_t *out[4] = {buffer->data()};
+        image->bytes = qint64(frameCacheBufferSize(size_t(image->stride[0]) * h + 64));
+        auto buffer = allocateFrameCacheBuffer(size_t(image->bytes));
+        uint8_t *out[4] = {buffer.get()};
         int pitch[4] = {image->stride[0]};
         int rows = sws_scale(scaler, frame->data, frame->linesize, 0, h, out, pitch);
         if (rows != h)
@@ -446,54 +442,57 @@ struct Index {
     int measuredIntervals = 0;
     double minInterval = 0., maxInterval = 0.;
 
+    int64_t originPts = AV_NOPTS_VALUE;
+    double originTime = 0;
+
+    void indexStamp(size_t i, double tick, double fps)
+    {
+        const auto &s = stamps[i];
+        if (s.key || !i)
+            keys.push_back(int(i));
+        if (i && stamps[i - 1].pts != AV_NOPTS_VALUE && s.pts > stamps[i - 1].pts) {
+            const auto delta = double(uint64_t(s.pts) - uint64_t(stamps[i - 1].pts)) * tick;
+            minInterval = measuredIntervals ? std::min(minInterval, delta) : delta;
+            maxInterval = std::max(maxInterval, delta);
+            ++measuredIntervals;
+        }
+        double t = duration;
+        if (s.pts == AV_NOPTS_VALUE) {
+            uniquePts = false;
+        } else {
+            if (originPts == AV_NOPTS_VALUE) {
+                originPts = s.pts;
+                originTime = duration;
+            }
+            // Subtract integer stream ticks first, including for recorder clocks far from zero.
+            if (s.pts >= originPts) {
+                const double actual = originTime + double(uint64_t(s.pts) - uint64_t(originPts)) * tick;
+                if (!i || actual > seconds.back())
+                    t = actual;
+                else
+                    uniquePts = false;
+            } else {
+                uniquePts = false;
+            }
+        }
+        seconds.push_back(t);
+        duration = t + (s.duration > 0 ? double(s.duration) * tick : 1. / fps);
+    }
+
     void finish(double tick, double fps)
     {
         seconds.reserve(stamps.size());
-        double next = 0;
-        int64_t originPts = AV_NOPTS_VALUE;
-        double originTime = 0;
-        uint64_t minDelta = UINT64_MAX, maxDelta = 0;
-        for (size_t i = 0; i < stamps.size(); ++i) {
-            const auto &s = stamps[i];
-            if (s.key || !i)
-                keys.push_back(int(i));
-            if (i && stamps[i - 1].pts != AV_NOPTS_VALUE && s.pts > stamps[i - 1].pts) {
-                const auto delta = uint64_t(s.pts) - uint64_t(stamps[i - 1].pts);
-                minDelta = std::min(minDelta, delta);
-                maxDelta = std::max(maxDelta, delta);
-                ++measuredIntervals;
-            }
-            double t = next;
-            if (s.pts == AV_NOPTS_VALUE) {
-                uniquePts = false;
-            } else {
-                if (originPts == AV_NOPTS_VALUE) {
-                    originPts = s.pts;
-                    originTime = next;
-                }
-                // Subtract in stream ticks before converting to seconds. Files
-                // can carry a large absolute start PTS (e.g. a recorder clock).
-                if (s.pts >= originPts) {
-                    const uint64_t elapsed = uint64_t(s.pts) - uint64_t(originPts);
-                    const double actual = originTime + double(elapsed) * tick;
-                    if (!i || actual > seconds.back())
-                        t = actual;
-                    else
-                        uniquePts = false;
-                } else {
-                    uniquePts = false;
-                }
-            }
-            seconds.push_back(t);
-            next = t + (s.duration > 0 ? double(s.duration) * tick : 1.0 / fps);
-        }
-        duration = next;
-        if (measuredIntervals && tick > 0. && std::isfinite(tick)) {
-            minInterval = double(minDelta) * tick;
-            maxInterval = double(maxDelta) * tick;
-        } else {
-            measuredIntervals = 0;
-        }
+        for (size_t i = 0; i < stamps.size(); ++i)
+            indexStamp(i, tick, fps);
+    }
+
+    int ordinalAt(double t, bool complete) const
+    {
+        if (seconds.empty() || !std::isfinite(t)) return -1;
+        const double tolerance = 4 * std::numeric_limits<double>::epsilon() * std::abs(t);
+        if (!complete && t > seconds.back() + tolerance) return -1;
+        const auto it = std::upper_bound(seconds.begin(), seconds.end(), t + tolerance);
+        return std::max(0, int(it - seconds.begin()) - 1);
     }
 
     void addTimingDetails(QJsonObject &report) const
@@ -527,7 +526,7 @@ struct Index {
     }
 };
 
-bool sampleIndexedMovie(Reader &reader, Index &index)
+bool packetIndexCandidate(const Reader &reader)
 {
     // MOV/MP4 AVC, HEVC and these intraframe tracks have one access unit per
     // sample. Use presentation order, never the decode-order sample number.
@@ -539,9 +538,13 @@ bool sampleIndexedMovie(Reader &reader, Index &index)
     case AV_CODEC_ID_HEVC:
     case AV_CODEC_ID_PRORES:
     case AV_CODEC_ID_DNXHD:
-    case AV_CODEC_ID_MJPEG: break;
+    case AV_CODEC_ID_MJPEG: return true;
     default: return false;
     }
+}
+
+bool sampleIndexedMovie(Reader &reader, Index &index)
+{
     std::vector<Stamp> samples;
     while (reader.nextPacket()) {
         auto *p = reader.packet;
@@ -565,138 +568,300 @@ struct IndexMismatch {};
 } // namespace
 
 struct VideoSource::Impl {
-    Impl(const QString &file, qint64 cap)
-        : path(file), budget(std::max(qint64(1), cap)), worker([this] { run(); }) {}
+    Impl(const QString &file, std::shared_ptr<FrameCacheStream> stream)
+        : path(file), cache(std::move(stream)), worker([this] { run(); }) {}
 
     ~Impl()
     {
-        {
-            std::lock_guard lock(mutex);
-            stopped = true;
-        }
-        changed.notify_one();
+        stopped = true;
+        changed.notify_all();
         worker.join();
     }
 
-    // All window/cache methods run with mutex held. The directional window
-    // keeps frames on both sides even when transport is moving steadily.
-    std::pair<int, int> window() const
-    {
-        int count = info.frameCount;
-        int capacity = int(std::clamp<qint64>(budget / maxFrameBytes, 1, std::min(4096, count)));
-        const int behind = direction == 0 ? capacity / 2
-                         : direction > 0 ? capacity / 4 : (capacity * 3) / 4;
-        int lo = std::clamp(target - behind, 0, count - capacity);
-        return {lo, lo + capacity - 1};
+    const Index &timing() const { return index ? *index : *prefix; } // mutex held
+    int ordinalAt(double t) const {
+        return info.ready ? timing().ordinalAt(t, info.indexComplete) : -1;
     }
-
-    void trim()
-    {
-        while (used > budget && cache.size() > 1) {
-            auto first = cache.begin();
-            auto last = std::prev(cache.end());
-            auto victim = first;
-            if (info.ready) {
-                auto [lo, hi] = window();
-                if (first->first >= lo || last->first - hi > lo - first->first)
-                    victim = last;
-            } else {
-                victim = last;
-            }
-            if (victim->first == target)
-                victim = victim == last ? first : last;
-            used -= victim->second->bytes;
-            cache.erase(victim);
-        }
+    int nextJob() const {
+        return cache->nextMissing(target, info.frameCount, maxFrameBytes);
     }
-
-    void put(int ordinal, std::shared_ptr<const VideoFrame> image)
-    {
+    void put(int ordinal, std::shared_ptr<const VideoFrame> image) {
         maxFrameBytes = std::max(maxFrameBytes, image->bytes);
-        auto [it, inserted] = cache.emplace(ordinal, std::move(image));
-        if (inserted)
-            used += it->second->bytes;
-        trim();
+        cache->put(ordinal, std::move(image));
+    }
+    static Stamp stamp(const Reader &r) {
+        return {r.frame->best_effort_timestamp, r.frame->duration, bool(r.frame->flags & AV_FRAME_FLAG_KEY)};
+    }
+    void appendKnown(int ordinal, const Stamp &s) // mutex held
+    {
+        if (!prefix || ordinal != int(prefix->stamps.size())) return;
+        prefix->stamps.push_back(s);
+        prefix->indexStamp(size_t(ordinal), tick, info.fps);
+        info.indexedFrames = ordinal + 1;
+        info.frameCount = std::max(info.frameCount, info.indexedFrames);
+        info.durationSeconds = std::max(info.durationSeconds, prefix->duration);
+        ++timingRevision;
     }
 
-    int firstMissing(int lo, int hi) const
+    void begin(Reader &reader)
     {
-        auto it = cache.lower_bound(lo);
-        while (lo <= hi && it != cache.end() && it->first == lo) {
-            ++lo;
-            ++it;
-        }
-        return lo <= hi ? lo : -1;
-    }
-
-    int nextJob() const
-    {
-        if (!cache.count(target))
-            return target;
-        auto [lo, hi] = window();
-        int first = direction < 0 ? firstMissing(lo, target) : firstMissing(target, hi);
-        return first >= 0 ? first : direction < 0 ? firstMissing(target, hi) : firstMissing(lo, target);
-    }
-
-    void publishDetails(const Reader &reader, bool havePicture)
-    {
-        auto report = reader.mediaDetails(havePicture);
-        if (index) index->addTimingDetails(report);
-        std::lock_guard lock(mutex);
-        details.swap(report);
-        havePictureDetails = havePicture;
-    }
-
-    void buildIndex(Reader &reader, bool fast)
-    {
-        auto idx = std::make_shared<Index>();
         auto meta = reader.metadata();
-        if (!fast || !sampleIndexedMovie(reader, *idx)) {
-            reader.open();
-            while (reader.nextFrame()) {
-                if (!havePictureDetails) publishDetails(reader, true);
-                if (idx->stamps.size() >= size_t(INT_MAX))
-                    throw std::runtime_error("视频帧数超出范围");
-                idx->stamps.push_back({reader.frame->best_effort_timestamp, reader.frame->duration,
-                                      bool(reader.frame->flags & AV_FRAME_FLAG_KEY)});
+        if (!reader.nextFrame()) throw std::runtime_error("文件中没有可显示的视频帧");
+        auto picture = reader.displayFrame(0);
+        auto report = reader.mediaDetails(true);
+        const double timeBase = av_q2d(reader.stream->time_base);
+        const auto first = stamp(reader);
+        const auto firstPts = first.pts != AV_NOPTS_VALUE ? first.pts : reader.stream->start_time;
+        if (firstPts != AV_NOPTS_VALUE && reader.format->start_time != AV_NOPTS_VALUE)
+            meta.mediaStartSeconds = std::max(0., firstPts * timeBase - double(reader.format->start_time) / AV_TIME_BASE);
+        if (reader.stream->duration > 0)
+            meta.durationSeconds = reader.stream->duration * timeBase;
+        else if (reader.format->duration > 0)
+            meta.durationSeconds = std::max(0., reader.format->duration / double(AV_TIME_BASE) - meta.mediaStartSeconds);
+        if (reader.stream->nb_frames > 0 && reader.stream->nb_frames <= INT_MAX)
+            meta.frameCount = int(reader.stream->nb_frames);
+        else
+            meta.frameCount = int(std::clamp(std::ceil(meta.durationSeconds * meta.fps), 1., double(INT_MAX)));
+        meta.ready = true;
+        std::lock_guard lock(mutex);
+        meta.indexRevision = info.indexRevision + 1;
+        info = std::move(meta);
+        tick = timeBase;
+        details = std::move(report);
+        index.reset();
+        prefix = std::make_shared<Index>();
+        sparse.reset();
+        appendKnown(0, first);
+        put(0, std::move(picture));
+    }
+
+    // This reader only indexes. The independent foreground reader can seek to a different
+    // GOP without interrupting prefix discovery or repositioning the scanner.
+    void scan(bool fast)
+    {
+        Reader scanner(path, stopped);
+        scanner.open();
+        auto result = std::make_shared<Index>();
+        const bool tryPackets = fast && packetIndexCandidate(scanner);
+        bool packets = tryPackets && sampleIndexedMovie(scanner, *result);
+        if (packets) {
+            result->finish(tick, scanner.metadata().fps);
+            std::lock_guard lock(mutex);
+            const auto &known = prefix->stamps;
+            packets = known.size() <= result->stamps.size() &&
+                std::equal(known.begin(), known.end(), result->stamps.begin(),
+                           [](const Stamp &a, const Stamp &b) { return a.pts == b.pts; });
+        }
+        if (!packets) {
+            {
+                std::lock_guard lock(mutex);
+                scanningPackets = false;
+            }
+            result.reset();
+            if (tryPackets) scanner.open();
+            int ordinal = 0;
+            while (scanner.nextFrame()) {
+                if (ordinal == INT_MAX) throw std::runtime_error("视频帧数超出范围");
                 bool retain;
                 {
                     std::lock_guard lock(mutex);
-                    retain = cache.empty() || used <= budget - maxFrameBytes;
+                    appendKnown(ordinal, stamp(scanner));
+                    retain = !cache->contains(ordinal) && cache->wants(ordinal, target, info.frameCount, maxFrameBytes);
                 }
                 if (retain) {
-                    auto picture = reader.displayFrame(int(idx->stamps.size()) - 1);
+                    auto image = scanner.displayFrame(ordinal);
                     std::lock_guard lock(mutex);
-                    put(int(idx->stamps.size() - 1), std::move(picture));
+                    put(ordinal, std::move(image));
                 }
+                ++ordinal;
             }
+            std::lock_guard lock(mutex);
+            result = prefix;
+            if (ordinal != int(result->stamps.size())) throw std::runtime_error("视频索引长度不一致");
         }
-        if (idx->stamps.empty())
-            throw std::runtime_error("文件中没有可显示的视频帧");
-        double tick = av_q2d(reader.stream->time_base);
-        idx->finish(tick, meta.fps);
-        int64_t firstPts = idx->stamps.front().pts;
-        if (firstPts == AV_NOPTS_VALUE)
-            firstPts = reader.stream->start_time;
-        if (firstPts != AV_NOPTS_VALUE && reader.format->start_time != AV_NOPTS_VALUE)
-            meta.mediaStartSeconds = std::max(0.0, firstPts * tick - double(reader.format->start_time) / AV_TIME_BASE);
-        meta.frameCount = int(idx->stamps.size());
-        meta.durationSeconds = idx->duration;
-        meta.ready = true;
-        QJsonObject indexedDetails;
+        std::unique_ptr<TimedFrameCache> staging;
         {
             std::lock_guard lock(mutex);
-            indexedDetails = details;
+            if (result->stamps.empty()) throw std::runtime_error("文件中没有可显示的视频帧");
+            info.frameCount = info.indexedFrames = int(result->stamps.size());
+            info.durationSeconds = result->duration;
+            info.indexComplete = true;
+            ++info.indexRevision;
+            ++timingRevision;
+            index = result;
+            prefix.reset();
+            result->addTimingDetails(details);
+            if (requestedTime) target = index->ordinalAt(*requestedTime, true);
+            target = std::clamp(target, 0, info.frameCount - 1);
+            cache->prefer();
+            cache->setTarget(target);
+            if (sparse) {
+                timingRevision += sparse->revision();
+                staging = std::move(sparse);
+            }
         }
-        idx->addTimingDetails(indexedDetails);
-        reader.open();
-        std::lock_guard lock(mutex);
-        target = std::clamp(target, 0, meta.frameCount - 1);
-        meta.indexRevision = info.indexRevision + 1;
-        index = std::move(idx);
-        details.swap(indexedDetails);
-        info = std::move(meta);
-        trim();
+        changed.notify_all();
+        // Preserve the resident window when its authoritative ordinals become available.
+        // All transfer and release work happens outside the decoder/GUI coordination lock.
+        if (staging && result->uniquePts) {
+            staging->promote(*cache, [&](const VideoFrame &image) {
+                const int ordinal = result->findPts(image.pts);
+                std::lock_guard lock(mutex);
+                if (stopped || ordinal < 0 || !cache->wants(ordinal, target, info.frameCount, image.bytes))
+                    return -1;
+                return ordinal;
+            });
+        }
+    }
+
+    struct Cursor {
+        int ordinal = 0; // -1 after a seek until an indexed PTS identifies it
+        bool hasPicture = true;
+        bool fromStart = true;
+        double time = 0;
+    };
+
+    // Resolve a time using two adjacent pictures in presentation order, never a nominal
+    // frame number. Only a sequential walk from the origin can extend the ordinal index.
+    void decodeTime(Reader &reader, Cursor &cursor, double wanted, uint64_t requestId)
+    {
+        int64_t origin;
+        double fps;
+        {
+            std::lock_guard lock(mutex);
+            if (!prefix) return;
+            origin = prefix->stamps.front().pts;
+            fps = info.fps;
+        }
+        const bool jump = !cursor.hasPicture || wanted < cursor.time || wanted - cursor.time > 1.;
+        if (jump) {
+            const long double offset = static_cast<long double>(wanted) / tick;
+            const auto pts = static_cast<int64_t>(std::clamp(static_cast<long double>(origin) + std::floor(offset),
+                static_cast<long double>(INT64_MIN + 1), static_cast<long double>(INT64_MAX - 2048)));
+            if (origin != AV_NOPTS_VALUE && reader.seek(pts)) {
+                cursor.ordinal = -1;
+                cursor.fromStart = false;
+            } else {
+                reader.open();
+                cursor.fromStart = true;
+                cursor.ordinal = 0;
+            }
+            cursor.hasPicture = reader.nextFrame();
+        }
+        // Keep a single native lookbehind until the *next* PTS confirms its end.
+        // Replaying a long GOP must not allocate and copy cache planes for discarded pictures.
+        const auto release = [](AVFrame *p) { av_frame_free(&p); };
+        std::unique_ptr<AVFrame, decltype(release)> previous(av_frame_alloc(), release);
+        if (!previous) throw std::bad_alloc();
+        int previousOrdinal = -1;
+        double previousTime = 0, previousDuration = 0;
+        const double tolerance = 4 * std::numeric_limits<double>::epsilon() * std::abs(wanted);
+        auto keep = [&](double end) {
+            if (!previous->data[0] || !(end > previousTime)) return;
+            std::unique_lock lock(mutex);
+            if (!prefix || generation != requestId) return;
+            if (previousOrdinal >= 0) {
+                if (cache->contains(previousOrdinal) ||
+                    !cache->wants(previousOrdinal, target, info.frameCount, maxFrameBytes)) return;
+            } else {
+                if (!requestedTime) return;
+                if (!sparse) sparse = std::make_unique<TimedFrameCache>(cache->sibling());
+                if (sparse->image(previousTime, false)) return;
+                const auto [lo, hi] = sparse->timeWindow(*requestedTime, fps, info.frameCount, maxFrameBytes);
+                if (previousTime > hi || end <= lo) return;
+            }
+            lock.unlock();
+            auto image = reader.displayFrame(previousOrdinal, previous.get());
+            lock.lock();
+            if (!prefix || generation != requestId) return;
+            if (previousOrdinal >= 0) put(previousOrdinal, std::move(image));
+            else {
+                maxFrameBytes = std::max(maxFrameBytes, image->bytes);
+                sparse->store(previousTime, end, std::move(image), *requestedTime, fps, info.frameCount);
+            }
+        };
+        bool retryFromStart = jump;
+        while (cursor.hasPicture && !stopped) {
+            const auto s = stamp(reader);
+            double t;
+            {
+                std::lock_guard lock(mutex);
+                if (requestId != generation || !prefix || info.indexComplete) return;
+                if (cursor.fromStart)
+                    appendKnown(cursor.ordinal, s);
+                else
+                    cursor.ordinal = prefix->uniquePts && s.pts != AV_NOPTS_VALUE ? prefix->findPts(s.pts) : -1;
+                if (cursor.ordinal >= 0 && cursor.ordinal < int(prefix->seconds.size()))
+                    t = prefix->seconds[size_t(cursor.ordinal)];
+                else if (s.pts != AV_NOPTS_VALUE && s.pts >= origin && prefix->uniquePts)
+                    t = double(uint64_t(s.pts) - uint64_t(origin)) * tick;
+                else
+                    return;
+            }
+            cursor.time = t;
+            if (previous->data[0]) {
+                keep(t);
+                if (t > wanted + tolerance) return;
+            }
+            if (t > wanted + tolerance) {
+                if (!retryFromStart) return;
+                reader.open(); // Some demuxers land on a key beyond the requested PTS.
+                cursor.fromStart = true;
+                cursor.ordinal = 0;
+                cursor.hasPicture = reader.nextFrame();
+                retryFromStart = false;
+                continue;
+            }
+            previousOrdinal = cursor.ordinal;
+            previousTime = t;
+            previousDuration = s.duration > 0 ? s.duration * tick : 1. / fps;
+            av_frame_unref(previous.get());
+            av_frame_move_ref(previous.get(), reader.frame);
+            if (cursor.ordinal >= 0 && cursor.ordinal < INT_MAX) ++cursor.ordinal;
+            cursor.hasPicture = reader.nextFrame();
+        }
+        if (!cursor.hasPicture) keep(previousTime + previousDuration);
+    }
+
+    void serveDuringScan(Reader &reader)
+    {
+        Cursor cursor;
+        std::unique_lock lock(mutex);
+        while (!stopped && !info.indexComplete && scanError.isEmpty()) {
+            const int known = int(prefix->seconds.size());
+            const int mapped = requestedTime ? ordinalAt(*requestedTime) : target;
+            if (mapped >= 0) cache->prefer();
+            const bool haveTarget = mapped >= 0 && mapped < known && cache->contains(mapped);
+            std::optional<double> wanted;
+            if (requestedTime && !haveTarget && (mapped >= 0 || prefix->uniquePts)) {
+                if (!sparse || !sparse->image(*requestedTime, false)) {
+                    wanted = requestedTime;
+                } else if (mapped < 0) {
+                    wanted = sparse->nextTime(*requestedTime, info.fps, info.durationSeconds,
+                                              info.frameCount, maxFrameBytes);
+                }
+            } else if (!requestedTime && !haveTarget && target >= 0 && target < known) {
+                wanted = prefix->seconds[size_t(target)];
+            }
+            if (!wanted && haveTarget) {
+                const int next = cache->nextMissing(target, info.frameCount, maxFrameBytes);
+                if (next >= 0 && next < known)
+                    wanted = prefix->seconds[size_t(next)];
+                else if (next == known && scanningPackets && cursor.fromStart)
+                    wanted = prefix->duration; // Learn the next true PTS while the packet scanner runs.
+            }
+            if (!wanted) {
+                changed.wait_for(lock, std::chrono::milliseconds(25));
+                continue;
+            }
+            const auto id = generation;
+            const auto before = timingRevision + cache->revision() + (sparse ? sparse->revision() : 0);
+            lock.unlock();
+            decodeTime(reader, cursor, *wanted, id);
+            lock.lock();
+            if (before == timingRevision + cache->revision() + (sparse ? sparse->revision() : 0) && id == generation)
+                changed.wait_for(lock, std::chrono::milliseconds(20));
+        }
     }
 
     void serve(Reader &reader)
@@ -707,10 +872,11 @@ struct VideoSource::Impl {
             uint64_t requestId;
             {
                 std::unique_lock lock(mutex);
-                changed.wait(lock, [&] { return stopped || nextJob() >= 0; });
-                if (stopped)
-                    return;
                 job = nextJob();
+                if (job < 0) {
+                    changed.wait_for(lock, std::chrono::milliseconds(180));
+                    continue;
+                }
                 requestId = generation;
             }
             // A short forward walk is cheaper than resetting a threaded decoder.
@@ -740,7 +906,6 @@ struct VideoSource::Impl {
                     restarted = true;
                     continue;
                 }
-                if (!havePictureDetails) publishDetails(reader, true);
                 int ordinal = nextOrdinal;
                 const int64_t pts = reader.frame->best_effort_timestamp;
                 if (ordinal < 0) {
@@ -775,8 +940,7 @@ struct VideoSource::Impl {
                 bool retain;
                 {
                     std::lock_guard lock(mutex);
-                    auto [lo, hi] = window();
-                    retain = ordinal >= lo && ordinal <= hi && !cache.count(ordinal);
+                    retain = !cache->contains(ordinal) && cache->wants(ordinal, target, info.frameCount, maxFrameBytes);
                     if (requestId != generation && !retain)
                         break;
                 }
@@ -792,70 +956,101 @@ struct VideoSource::Impl {
         }
     }
 
+    void indexAndServe(Reader &reader, bool fast)
+    {
+        begin(reader);
+        scanningPackets = fast && packetIndexCandidate(reader);
+        std::thread scanner([&, fast] {
+            try { scan(fast); }
+            catch (const std::exception &e) {
+                std::lock_guard lock(mutex);
+                scanError = QString::fromUtf8(e.what());
+            }
+            changed.notify_all();
+        });
+        try {
+            serveDuringScan(reader);
+            {
+                std::lock_guard lock(mutex);
+                if (!scanError.isEmpty()) throw std::runtime_error(scanError.toStdString());
+            }
+            if (!stopped) {
+                reader.open();
+                serve(reader); // The scanner can finish promoting cached islands concurrently.
+            }
+        } catch (IndexMismatch &) {
+            scanner.join();
+            throw;
+        } catch (...) {
+            stopped = true;
+            scanner.join();
+            throw;
+        }
+        scanner.join();
+    }
+
     void run() noexcept
     {
         try {
             Reader reader(path, stopped);
-            try {
-                reader.open();
-            } catch (...) {
-                // The container and audio tracks may still be readable when
-                // the requested file has no playable video stream.
-                if (!stopped) publishDetails(reader, false);
+            try { reader.open(); }
+            catch (...) {
+                if (!stopped) {
+                    auto report = reader.mediaDetails(false);
+                    std::lock_guard lock(mutex);
+                    details.swap(report);
+                }
                 throw;
             }
-            publishDetails(reader, false);
-            buildIndex(reader, true);
-            try {
-                serve(reader);
-            } catch (IndexMismatch &) {
+            try { indexAndServe(reader, true); }
+            catch (IndexMismatch &) {
                 qCWarning(decodeLog) << "Container index mismatch, rebuilding from decoded frames:" << path;
-                // Field-coded streams or nonstandard edit lists may diverge from
-                // the container sample count. Index the actual decoded output.
                 {
                     std::lock_guard lock(mutex);
-                    info.ready = false;
+                    info.ready = info.indexComplete = false;
+                    ++info.indexRevision;
                     index.reset();
-                    cache.clear();
-                    used = 0;
-                    maxFrameBytes = 1;
+                    sparse.reset();
+                    cache->clear();
                 }
                 reader.open();
-                buildIndex(reader, false);
-                serve(reader);
+                indexAndServe(reader, false);
             }
         } catch (const std::exception &error) {
-            if (!stopped) {
-                const auto message = QString::fromUtf8(error.what());
-                qCCritical(decodeLog) << "Video open/index/decode failed:" << path << message;
-                std::lock_guard lock(mutex);
-                info.ready = false;
-                info.error = message;
-                info.fileMissing = dynamic_cast<const MissingMedia *>(&error) != nullptr;
-            }
+            const auto message = QString::fromUtf8(error.what());
+            if (!stopped) qCCritical(decodeLog) << "Video open/index/decode failed:" << path << message;
+            std::lock_guard lock(mutex);
+            info.ready = false;
+            info.error = message;
+            info.fileMissing = dynamic_cast<const MissingMedia *>(&error) != nullptr;
         }
     }
 
     QString path;
+    std::shared_ptr<FrameCacheStream> cache;
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::atomic_bool stopped{false};
     VideoInfo info;
     QJsonObject details;
-    bool havePictureDetails = false; // Worker-only.
+    QString scanError;
+    bool scanningPackets = false;
+    // prefix grows under mutex; index is immutable for the entire random-access serving phase.
+    std::shared_ptr<Index> prefix;
     std::shared_ptr<const Index> index;
-    std::map<int, std::shared_ptr<const VideoFrame>> cache;
-    int target = 0;
-    int direction = 0;
-    uint64_t generation = 0;
-    qint64 used = 0;
+    std::unique_ptr<TimedFrameCache> sparse;
+    std::optional<double> requestedTime;
+    double tick = 0;
+    int target = 0, direction = 0;
+    uint64_t generation = 0, timingRevision = 0;
     qint64 maxFrameBytes = 1;
-    qint64 budget;
     std::thread worker;
 };
 
 VideoSource::VideoSource(const QString &path, qint64 cacheBytes)
-    : impl(std::make_unique<Impl>(path, cacheBytes)) {}
+    : VideoSource(path, FrameCacheStream::standalone(path, cacheBytes)) {}
+VideoSource::VideoSource(const QString &path, std::shared_ptr<FrameCacheStream> cache)
+    : impl(std::make_unique<Impl>(path, std::move(cache))) {}
 VideoSource::~VideoSource() = default;
 
 VideoInfo VideoSource::info() const
@@ -880,71 +1075,133 @@ void VideoSource::request(int frame, int direction)
 {
     {
         std::lock_guard lock(impl->mutex);
-        if (impl->info.ready)
+        if (impl->info.ready && impl->info.indexComplete)
             frame = std::clamp(frame, 0, impl->info.frameCount - 1);
         direction = std::clamp(direction, -1, 1);
-        if (frame == impl->target && direction == impl->direction)
+        impl->cache->prefer();
+        if (!impl->requestedTime && frame == impl->target && direction == impl->direction) {
+            if (!impl->cache->contains(frame)) {
+                impl->cache->setTarget(frame);
+                impl->changed.notify_all();
+            }
             return;
-        impl->target = frame;
+        }
+        impl->requestedTime.reset();
+        impl->target = std::max(0, frame);
+        impl->cache->setTarget(impl->target);
         impl->direction = direction;
         ++impl->generation;
     }
-    impl->changed.notify_one();
+    impl->changed.notify_all();
 }
 
 std::shared_ptr<const VideoFrame> VideoSource::image(int frame) const
 {
+    return impl->cache->image(frame);
+}
+
+std::shared_ptr<const VideoFrame> VideoSource::imageAtTime(double seconds, int direction)
+{
+    if (!std::isfinite(seconds)) return {};
     std::lock_guard lock(impl->mutex);
-    auto it = impl->cache.find(frame);
-    return it == impl->cache.end() ? nullptr : it->second;
+    if (!impl->info.ready) return {};
+    seconds = std::max(0., seconds);
+    const int ordinal = impl->ordinalAt(seconds);
+    // This estimate only locates the cache budget window. It never identifies a displayed picture.
+    const int target = ordinal >= 0 ? ordinal :
+        int(std::clamp(seconds * impl->info.fps, 0., double(impl->info.frameCount - 1)));
+    if (impl->requestedTime != seconds || impl->target != target || impl->direction != direction) {
+        impl->target = target;
+        impl->cache->setTarget(target);
+        if (ordinal < 0) {
+            if (!impl->sparse) impl->sparse = std::make_unique<TimedFrameCache>(impl->cache->sibling());
+            impl->sparse->focus(seconds, impl->info.fps, impl->info.frameCount);
+        } else {
+            impl->cache->prefer();
+        }
+        impl->direction = direction;
+        impl->requestedTime = seconds;
+        ++impl->generation;
+        impl->changed.notify_all();
+    }
+    if (ordinal >= 0) {
+        if (auto image = impl->cache->image(ordinal)) return image;
+        impl->cache->setTarget(ordinal);
+        impl->changed.notify_all();
+    }
+    return impl->sparse ? impl->sparse->image(seconds, true) : nullptr;
+}
+
+std::shared_ptr<const VideoFrame> VideoSource::peekImageAtTime(double seconds) const
+{
+    std::lock_guard lock(impl->mutex);
+    const int ordinal = impl->ordinalAt(seconds);
+    if (ordinal >= 0)
+        if (auto image = impl->cache->peek(ordinal)) return image;
+    return impl->sparse ? impl->sparse->image(seconds, false) : nullptr;
 }
 
 int VideoSource::frameAtTime(double seconds) const
 {
     std::lock_guard lock(impl->mutex);
-    if (!impl->index || !(seconds > 0.0))
-        return 0;
-    const auto &ts = impl->index->seconds;
-    // Equivalent rational timestamps can differ by a few floating-point units
-    // when calculated independently from the project rate and the stream clock.
-    const double rounding = 4 * std::numeric_limits<double>::epsilon() * std::abs(seconds);
-    auto i = std::upper_bound(ts.begin(), ts.end(), seconds + rounding);
-    return std::max(0, int(i - ts.begin()) - 1);
+    return impl->ordinalAt(seconds);
 }
 
 double VideoSource::timeAtFrame(int frame) const
 {
     std::lock_guard lock(impl->mutex);
-    if (!impl->index)
-        return 0.0;
-    const auto &ts = impl->index->seconds;
+    if (!impl->info.ready) return std::numeric_limits<double>::quiet_NaN();
+    const auto &ts = impl->timing().seconds;
+    if (frame >= int(ts.size()) && !impl->info.indexComplete) return std::numeric_limits<double>::quiet_NaN();
     return ts[size_t(std::clamp(frame, 0, int(ts.size()) - 1))];
 }
 
-qint64 VideoSource::cachedBytes() const
+quint64 VideoSource::cacheRevision() const
 {
     std::lock_guard lock(impl->mutex);
-    return impl->used;
+    return impl->timingRevision + impl->cache->revision() + (impl->sparse ? impl->sparse->revision() : 0);
 }
 
-int VideoSource::cachedFrames() const
+QVector<std::pair<double, double>> VideoSource::cachedTimeRanges() const
 {
+    QVector<std::pair<double,double>> result;
     std::lock_guard lock(impl->mutex);
-    return int(impl->cache.size());
+    if (!impl->info.ready) return result;
+    const auto &timing = impl->timing();
+    const int size = int(timing.seconds.size());
+    for (const auto &[first,last] : impl->cache->ranges()) {
+        if (first >= size || first < 0) continue;
+        const double begin = timing.seconds[size_t(first)];
+        const double end = last < size - 1 ? timing.seconds[size_t(last + 1)] :
+            impl->info.indexComplete ? timing.duration : timing.seconds.back();
+        if (end > begin) result.push_back({begin,end});
+    }
+    if (!impl->sparse) return result;
+    for (auto range : impl->sparse->ranges()) {
+        auto it = std::lower_bound(result.begin(), result.end(), range.first,
+                                   [](const auto &r, double t) { return r.second < t; });
+        while (it != result.end() && it->first <= range.second) {
+            range.first = std::min(range.first, it->first);
+            range.second = std::max(range.second, it->second);
+            it = result.erase(it);
+        }
+        result.insert(it, range);
+    }
+    return result;
 }
 
+qint64 VideoSource::cachedBytes() const {
+    std::lock_guard lock(impl->mutex);
+    return impl->cache->bytes() + (impl->sparse ? impl->sparse->bytes() : 0);
+}
+int VideoSource::cachedFrames() const {
+    std::lock_guard lock(impl->mutex);
+    return impl->cache->count() + (impl->sparse ? impl->sparse->count() : 0);
+}
 void VideoSource::setCacheBudget(qint64 bytes)
 {
-    {
-        std::lock_guard lock(impl->mutex);
-        bytes = std::max(qint64(1), bytes);
-        if (bytes == impl->budget)
-            return;
-        impl->budget = bytes;
-        impl->trim();
-        ++impl->generation;
-    }
-    impl->changed.notify_one();
+    impl->cache->setStandaloneBudget(bytes);
+    impl->changed.notify_all();
 }
 
 } // namespace fv

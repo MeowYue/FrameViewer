@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QStringList>
+#include <memory>
 
 class QTabBar;
 class QStackedWidget;
@@ -14,6 +15,7 @@ class QTreeWidget;
 class QLabel;
 
 namespace fv {
+class FrameCachePool;
 class ReviewInbox;
 class ReviewWindow;
 
@@ -32,7 +34,6 @@ class ProjectTabs final : public DisplayWindow {
     ReviewWindow *openInTab(const QString &path, ReviewWindow *target, QString &error);
     void openPaths(const QStringList &paths, bool externalLaunch = false);
     ReviewInbox &inbox() const { return *m_inbox; }
-    qint64 cacheAllowance(const ReviewWindow *project) const;
 
   protected:
     void closeEvent(QCloseEvent *event) override;
@@ -44,8 +45,6 @@ class ProjectTabs final : public DisplayWindow {
     void activateCurrent();
     void requestClose(ReviewWindow *project);
     void removeProject(ReviewWindow *project);
-    void rebalanceCaches();
-    void setCacheLimit(qint64 bytes);
     void setCurrent(ReviewWindow *page);
     int indexOf(const ReviewWindow *page) const;
     ReviewWindow *pageAt(int index) const;
@@ -54,6 +53,7 @@ class ProjectTabs final : public DisplayWindow {
     void setupInbox(QToolButton *button);
     void refreshInbox();
     void layoutInbox();
+    std::shared_ptr<FrameCachePool> m_cachePool;
     QStackedWidget *m_pages{};
     QTabBar *m_bar{};
     QScrollArea *m_scroll{};

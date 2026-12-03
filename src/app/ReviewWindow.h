@@ -2,6 +2,7 @@
 #include "DisplayWindow.h"
 #include "Scene.h"
 #include "media/VideoSource.h"
+#include "media/FrameCache.h"
 #include "view/VideoCanvas.h"
 #include <QElapsedTimer>
 #include <QTimer>
@@ -75,10 +76,12 @@ class ReviewWindow final : public DisplayWindow {
     int m_scrubStartFrame = 0;
     int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
     std::optional<int> m_annotationFrame;
-    qint64 m_budget = 2ll << 30;
+    std::shared_ptr<FrameCachePool> m_cachePool;
+    QVector<quint64> m_cacheVersions;
+    quint64 cacheProjectId() const { return quint64(quintptr(this)); }
     double m_next = 0;
     QElapsedTimer m_clock;
-    qint64 m_statTime = -1000, m_audioCheck = -1000;
+    qint64 m_statTime = -1000, m_audioCheck = -1000, m_indexUiTime = -1000;
     QTimer m_timer;
     VideoCanvas *m_canvas{};
     Timeline *m_timeline{};
@@ -87,12 +90,12 @@ class ReviewWindow final : public DisplayWindow {
     QLabel *m_project{}, *m_trackCount{}, *m_spec{}, *m_srcFrame{}, *m_status{}, *m_cache{}, *m_range{},
         *m_mixText{}, *m_error{};
     QListWidget *m_list{};
-    QComboBox *m_reference{}, *m_fps{}, *m_speed{}, *m_budgetBox{};
+    QComboBox *m_reference{}, *m_fps{}, *m_speed{};
     QSpinBox *m_frame{}, *m_in{}, *m_out{}, *m_offset{}, *m_anchor{};
     QComboBox *m_offsetMode{};
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
-    QPushButton *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
+    QPushButton *m_frameUnit{}, *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
     QPushButton *m_pencilColor{}, *m_pencilUndo{};
     QDoubleSpinBox *m_pencilWidth{}, *m_fontSize{};
@@ -149,10 +152,14 @@ class ReviewWindow final : public DisplayWindow {
     void customRateDialog();
     std::pair<int, int> playbackRange() const;
     void setOverlap(bool enabled);
-    void setBudget(qint64 bytes);
-    void updateCacheBudgets();
-    qint64 cacheAllowance() const;
-    void applyCacheAllowance(qint64 bytes);
+    static FrameCacheLimits savedCacheLimits();
+    void setCacheLimits(const FrameCacheLimits &limits);
+    void showCacheSettings();
+    void syncTimeDisplay();
+    void updateCacheDisplay();
+    double clipStartSeconds(int index) const;
+    double sourceSeconds(int index, int frame) const;
+    std::unique_ptr<VideoSource> openSource(const QString &path);
     void editClip(int field);
     void setClipStart(int frame, bool preserveTimelineStart);
     void nudgeClip(int frames);

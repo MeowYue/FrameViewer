@@ -1,4 +1,5 @@
 #include "Icons.h"
+#include "ProjectTabs.h"
 #include "ReviewWindow.h"
 #include "Timeline.h"
 #include <QAudioOutput>
@@ -12,6 +13,7 @@
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
+#include <climits>
 
 namespace fv {
 Q_LOGGING_CATEGORY(audioLog, "frameviewer.audio")
@@ -37,22 +39,38 @@ void ReviewWindow::setPlaybackSpeed(const PlaybackSpeed &speed) {
 
 bool ReviewWindow::updateMetadata() {
     bool changed = false;
+    const auto now = m_clock.elapsed();
     for (int i = 0; i < int(m_sources.size()); i++) {
         auto &s = m_sources[i];
         if (!s.info.error.isEmpty())
             continue;
         auto next = s.media->info();
-        if (next.ready == s.info.ready && next.indexRevision == s.info.indexRevision && next.error == s.info.error &&
-            next.frameCount == s.info.frameCount && next.durationSeconds == s.info.durationSeconds)
+        const auto &clip = m_scene.clips[i];
+        const auto crossed = [&](int ordinal) {
+            return s.info.indexedFrames <= ordinal && ordinal < next.indexedFrames;
+        };
+        const bool trimBecameKnown = crossed(clip.in) ||
+            (clip.out >= 0 && clip.out < INT_MAX && crossed(clip.out + 1));
+        const bool structural = trimBecameKnown || next.ready != s.info.ready ||
+            next.indexComplete != s.info.indexComplete || next.indexRevision != s.info.indexRevision ||
+            next.error != s.info.error;
+        const bool boundsChanged = next.frameCount != s.info.frameCount || next.durationSeconds != s.info.durationSeconds;
+        // Containers without a duration grow their provisional extent with every
+        // decoded frame. Rebuilding the editor at decoder speed stalls scrubbing.
+        if (!structural && (!boundsChanged || now - m_indexUiTime < 180)) {
+            s.info.indexedFrames = next.indexedFrames;
             continue;
+        }
         s.info = next;
         changed = true;
         if (!next.ready || next.frameCount < 1)
             continue;
         auto &c = m_scene.clips[i];
-        c.in = std::clamp(c.in, 0, next.frameCount - 1);
-        if (c.out >= 0)
-            c.out = std::clamp(c.out, c.in, next.frameCount - 1);
+        if (next.indexComplete) {
+            c.in = std::clamp(c.in, 0, next.frameCount - 1);
+            if (c.out >= 0)
+                c.out = std::clamp(c.out, c.in, next.frameCount - 1);
+        }
         const int l = qBound(0, c.crop.left(), next.width - 1), t = qBound(0, c.crop.top(), next.height - 1);
         c.crop = {l, t, qBound(0, c.crop.right(), next.width - l - 1),
                   qBound(0, c.crop.bottom(), next.height - t - 1)};
@@ -62,11 +80,11 @@ bool ReviewWindow::updateMetadata() {
         }
     }
     if (changed) {
+        m_indexUiTime = now;
         rebuildList();
         updateRange();
         updateEditor();
         m_renderDirty = true;
-        m_presented = -1;
     }
     return changed;
 }
@@ -108,11 +126,24 @@ bool ReviewWindow::present() {
         entry.projectIndex = i;
         entry.sourceFrame = frame;
         entry.transform = c.transform;
-        if (frame >= 0 && s.info.error.isEmpty()) {
-            if (!m_direction)
-                entry.label += QString("   ·   帧 %1").arg(frame);
-            s.media->request(frame, m_direction ? m_direction : m_hint);
-            entry.frame = s.media->image(frame);
+        const bool waitingForIndex = !s.info.indexComplete && s.info.ready &&
+            m_scene.frame >= c.offset && (m_scene.frame <= endFrame(i) || m_scene.frame > m_last) && frame < 0;
+        if ((frame >= 0 || waitingForIndex) && s.info.error.isEmpty()) {
+            const int direction = m_direction ? m_direction : m_hint;
+            if (frame >= 0) {
+                s.media->request(frame, direction);
+                entry.frame = s.media->image(frame);
+            } else {
+                const double seconds = sourceSeconds(i, m_scene.frame);
+                // Unknown ordinal on a VFR seek: ask for the actual picture
+                // covering the source timestamp. Never infer its ordinal from fps.
+                if (m_scene.frame <= endFrame(i) && std::isfinite(seconds) && (c.out < 0 || c.out < s.info.indexedFrames))
+                    entry.frame = s.media->imageAtTime(seconds, direction);
+                if (entry.frame)
+                    entry.sourceFrame = entry.frame->ordinal;
+            }
+            if (!m_direction && entry.sourceFrame >= 0)
+                entry.label += QString("   ·   帧 %1").arg(entry.sourceFrame);
             if (!entry.frame)
                 ready = false;
             const auto &m = c.crop;
@@ -158,11 +189,12 @@ void ReviewWindow::invalidate() {
     pump();
 }
 void ReviewWindow::schedule() {
-    if (m_sources.empty()) {
+    const bool active = !m_tabs || m_tabs->activeProject() == this;
+    if (m_sources.empty() && !active) {
         m_timer.stop();
         return;
     }
-    int interval = m_direction ? 4 : m_renderDirty ? 8 : 180;
+    const int interval = m_sources.empty() ? 500 : m_direction ? 4 : m_renderDirty ? 8 : 180;
     if (!m_timer.isActive() || m_timer.interval() != interval)
         m_timer.start(interval);
 }
@@ -221,16 +253,48 @@ void ReviewWindow::pump() {
     }
     if (m_direction && !m_renderDirty)
         syncAudio(false);
-    if (now - m_statTime >= 450 || m_sources.empty()) {
-        qint64 bytes = 0, frames = 0;
-        for (auto &s : m_sources) {
-            bytes += s.media->cachedBytes();
-            frames += s.media->cachedFrames();
-        }
-        m_cache->setText(QString("已缓存 %1 帧   ·   %2 MiB").arg(frames).arg(bytes / (1 << 20)));
+    if (now - m_statTime >= 300 || (m_sources.empty() && m_statTime < 0)) {
+        if (!m_tabs || m_tabs->activeProject() == this)
+            updateCacheDisplay();
         m_statTime = qint64(now);
     }
     schedule();
+}
+void ReviewWindow::updateCacheDisplay() {
+    const auto resident = m_cachePool->processBytes();
+    const auto mib = [](qint64 bytes) { return (bytes + (1 << 19)) >> 20; };
+    const auto process = resident > 0 ? QString("%1 MiB").arg(mib(resident)) : QStringLiteral("—");
+    m_cache->setText(QString("内存 %1  ·  帧缓存 %2 MiB").arg(process).arg(mib(m_cachePool->cachedBytes())));
+    m_cache->setToolTip(QString("当前工程的帧缓存：%1 MiB").arg(mib(m_cachePool->projectBytes(cacheProjectId()))));
+    QVector<quint64> versions;
+    for (const auto &s : m_sources)
+        versions.append(s.media->cacheRevision());
+    if (!versions.isEmpty() && versions == m_cacheVersions)
+        return;
+    m_cacheVersions = std::move(versions);
+    QVector<QVector<Lane>> lanes(m_sources.size());
+    for (int i = 0; i < lanes.size(); ++i) {
+        const auto &s = m_sources[i];
+        if (!s.info.ready)
+            continue;
+        const auto &c = m_scene.clips[i];
+        const auto origin = clipStartSeconds(i);
+        if (!std::isfinite(origin))
+            continue;
+        const int last = endFrame(i);
+        for (auto [begin, end] : s.media->cachedTimeRanges()) {
+            // Seconds cover [begin,end); the timeline displays inclusive project ticks.
+            const auto tick = [&](double seconds) {
+                const double time = (seconds - origin - c.phaseSeconds) * m_scene.fps;
+                return std::ceil(snapTick(time, seconds * m_scene.fps)) + c.offset;
+            };
+            const double firstTick = std::max(double(c.offset), tick(begin));
+            const double lastTick = std::min(double(last), tick(end) - 1.);
+            if (firstTick <= lastTick)
+                lanes[i].append({int(firstTick), int(lastTick)});
+        }
+    }
+    m_timeline->setReadyRanges(std::move(lanes));
 }
 void ReviewWindow::setPosition(int frame) {
     int before = m_scene.frame;
@@ -291,7 +355,8 @@ void ReviewWindow::stopAudio() {
 void ReviewWindow::syncAudio(bool force) {
     int i = m_scene.primary;
     if (m_direction != 1 || !m_scene.sound || !source(i) || !m_sources[i].info.hasAudio || m_renderDirty ||
-        sourceFrame(i, m_scene.frame) < 0) {
+        m_scene.frame < m_scene.clips[i].offset || m_scene.frame > endFrame(i) ||
+        !std::isfinite(clipStartSeconds(i))) {
         stopAudio();
         return;
     }

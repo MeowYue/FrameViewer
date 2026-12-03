@@ -3,6 +3,7 @@
 #include "Icons.h"
 #include "ReviewWindow.h"
 #include "ProjectTabs.h"
+#include "ProjectFrameBox.h"
 #include "Timeline.h"
 
 #include <QApplication>
@@ -77,14 +78,19 @@ class TransportBar final : public QWidget {
         m_groups->addLayout(playbackControls, 1);
     }
     QHBoxLayout *frameControls, *playbackControls;
+    bool fitToWidth() {
+        const auto margins = m_groups->contentsMargins();
+        const int required = frameControls->minimumSize().width() + playbackControls->minimumSize().width()
+                             + margins.left() + margins.right() + m_groups->spacing();
+        const auto direction = width() < required ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
+        if (direction == m_groups->direction()) return false;
+        m_groups->setDirection(direction);
+        return true;
+    }
   protected:
     bool event(QEvent *event) override {
-        if (m_groups && (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest)) {
-            const int required = frameControls->minimumSize().width() + playbackControls->minimumSize().width()
-                               + m_groups->contentsMargins().left() + m_groups->contentsMargins().right()
-                               + m_groups->spacing();
-            m_groups->setDirection(width() < required ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
-        }
+        if (m_groups && (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest))
+            fitToWidth();
         return QWidget::event(event);
     }
   private:
@@ -152,6 +158,43 @@ void line(QVBoxLayout *l) {
     l->addWidget(w);
 }
 } // namespace
+
+void ReviewWindow::prepareCaptureLayout() {
+    if (!m_tabs || m_tabs->activeProject() == this)
+        return;
+    // Hidden pages do not receive resize events. Lay out the canvas at the visible
+    // page's size, including the transport which can change height at its new width.
+    resize(m_tabs->activeProject()->size());
+    ensurePolished();
+    QList<QLayout *> layouts;
+    for (auto *w = m_canvas->parentWidget(); w && w != parentWidget(); w = w->parentWidget())
+        if (w->layout()) layouts.prepend(w->layout());
+    auto activate = [&] {
+        for (auto it = layouts.crbegin(); it != layouts.crend(); ++it)
+            (*it)->invalidate();
+        for (auto *layout : layouts)
+            layout->activate();
+    };
+    activate();
+    auto *transport = static_cast<TransportBar *>(m_frameUnit->parentWidget());
+    if (transport->fitToWidth()) {
+        transport->layout()->activate();
+        transport->updateGeometry();
+        activate();
+    }
+}
+
+void ReviewWindow::syncTimeDisplay() {
+    const bool time = QSettings().value("showProjectTime", false).toBool();
+    m_frameUnit->setChecked(time);
+    m_frameUnit->setText(time ? "工程时间" : "工程帧");
+    m_frameUnit->setToolTip(time ? "切换到工程帧号" : "切换到工程时间");
+    static_cast<ProjectFrameBox *>(m_frame)->setDisplay(time, m_scene.fps);
+    m_frame->setAccessibleName(time ? "当前工程时间" : "当前工程帧号");
+    m_frame->setToolTip(time ? "时:分:秒.毫秒 · 工程帧 0 为零，输入时间跳转到最近一帧"
+                             : "当前工程帧号 · 输入可跳转，左右方向键按工程帧率步进");
+    m_range->setText("/  " + (time ? ProjectFrameBox::timeText(m_last, m_scene.fps) : QString::number(m_last)));
+}
 
 void ReviewWindow::syncPlaybackSpeedControls() {
     const QSignalBlocker blocker(m_speed);
@@ -407,10 +450,18 @@ void ReviewWindow::buildUi() {
     auto *transport = new TransportBar;
     transport->setObjectName("transport");
     auto *tr = transport->frameControls;
-    tr->addWidget(label("工程帧", "muted"));
-    m_frame = spin("projectFrame", -100000000, 100000000);
-    m_frame->setAccessibleName("当前工程帧号");
-    m_frame->setToolTip("当前工程帧号 · 输入可跳转，左右方向键按工程帧率步进");
+    m_frameUnit = new QPushButton;
+    m_frameUnit->setObjectName("projectTimeUnit");
+    m_frameUnit->setProperty("role", "scope");
+    m_frameUnit->setCursor(Qt::PointingHandCursor);
+    m_frameUnit->setCheckable(true);
+    m_frameUnit->setAccessibleName("切换工程帧与工程时间");
+    tr->addWidget(m_frameUnit);
+    m_frame = new DragSpinBox<ProjectFrameBox>;
+    m_frame->setObjectName("projectFrame");
+    m_frame->setRange(-100000000, 100000000);
+    m_frame->setKeyboardTracking(false);
+    m_frame->setAlignment(Qt::AlignRight);
     m_frame->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_frame->setProperty("role", "counter");
     m_frame->setFixedWidth(66);
@@ -420,7 +471,16 @@ void ReviewWindow::buildUi() {
             seek(f);
     });
     m_range = label("/  0", "mono");
+    m_range->setObjectName("projectRange");
     tr->addWidget(m_range);
+    syncTimeDisplay();
+    connect(m_frameUnit, &QPushButton::clicked, this, [this](bool time) {
+        QSettings().setValue("showProjectTime", time);
+        syncTimeDisplay();
+        if (m_tabs)
+            for (auto *page : m_tabs->projects())
+                if (page != this) page->syncTimeDisplay();
+    });
     m_speed = new QComboBox;
     m_speed->setObjectName("globalPlaybackSpeed");
     m_speed->setAccessibleName("全局播放倍速");
@@ -731,19 +791,18 @@ void ReviewWindow::buildUi() {
     foot->addWidget(dot);
     m_status = label("就绪", "muted");
     foot->addWidget(m_status, 1);
-    m_cache = label("已缓存 0 MiB", "mono");
+    m_cache = label({}, "mono");
+    m_cache->setObjectName("cacheUsage");
+    m_cache->setAccessibleName("应用内存和已缓存的视频帧");
     foot->addWidget(m_cache);
-    m_budgetBox = new QComboBox;
-    m_budgetBox->setObjectName("cacheBudget");
-    m_budgetBox->setToolTip("全部工程共享的帧缓存上限");
-    for (int gib : {1, 2, 4, 8, 16, 32})
-        m_budgetBox->addItem(QString("%1 GiB").arg(gib), qint64(gib) << 30);
-    foot->addWidget(m_budgetBox);
+    auto *cacheSettings = new QPushButton("缓存设置…");
+    cacheSettings->setObjectName("cacheSettings");
+    cacheSettings->setProperty("role", "scope");
+    cacheSettings->setToolTip("设置应用内存、工程与文件缓存限额，以及前后预读比例");
+    cacheSettings->setCursor(Qt::PointingHandCursor);
+    foot->addWidget(cacheSettings);
+    connect(cacheSettings, &QPushButton::clicked, this, &ReviewWindow::showCacheSettings);
     outer->addWidget(footer);
-    connect(m_budgetBox, &QComboBox::currentIndexChanged, this, [this](int i) {
-        if (!m_updating && i >= 0)
-            setBudget(m_budgetBox->itemData(i).toLongLong());
-    });
     for (auto *field : root->findChildren<QAbstractSpinBox *>()) {
         const auto tip = field->toolTip();
         field->setToolTip((tip.isEmpty() ? QString{} : tip + "\n") + field->accessibleDescription());

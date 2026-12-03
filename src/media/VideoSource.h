@@ -2,12 +2,16 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QVector>
+#include <utility>
 
 #include <cstdint>
 #include <limits>
 #include <memory>
 
 namespace fv {
+
+class FrameCacheStream;
 
 enum class PixelLayout { Yuv420p, Nv12, Rgba };
 enum class YuvMatrix { Bt601, Bt709, Bt2020 };
@@ -31,7 +35,9 @@ struct VideoFrame {
 };
 
 struct VideoInfo {
-    bool ready = false;
+    bool ready = false; // The first picture and media clock are available.
+    bool indexComplete = false;
+    int indexedFrames = 0; // Authoritative presentation-order prefix.
     bool fileMissing = false;
     quint64 indexRevision = 0;
     QString error;
@@ -48,6 +54,7 @@ struct VideoInfo {
 class VideoSource {
 public:
     explicit VideoSource(const QString &path, qint64 cacheBytes = 256ll << 20);
+    VideoSource(const QString &path, std::shared_ptr<FrameCacheStream> cache);
     ~VideoSource();
     VideoSource(const VideoSource &) = delete;
     VideoSource &operator=(const VideoSource &) = delete;
@@ -58,9 +65,14 @@ public:
     bool hasIndex(quint64 revision) const;
     void request(int frame, int direction = 0);
     std::shared_ptr<const VideoFrame> image(int frame) const;
-    // Source-relative presentation time; out-of-range queries clamp at each end.
+    // Source-relative seconds. A seek can resolve exact pixels before their ordinal is indexed.
+    std::shared_ptr<const VideoFrame> imageAtTime(double seconds, int direction = 0);
+    std::shared_ptr<const VideoFrame> peekImageAtTime(double seconds) const;
+    // An unknown time / ordinal returns -1 / NaN until that part is indexed.
     int frameAtTime(double seconds) const;
     double timeAtFrame(int frame) const;
+    quint64 cacheRevision() const;
+    QVector<std::pair<double, double>> cachedTimeRanges() const; // half-open source seconds
     qint64 cachedBytes() const;
     int cachedFrames() const;
     void setCacheBudget(qint64 bytes);

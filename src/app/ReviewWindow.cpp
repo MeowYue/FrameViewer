@@ -40,6 +40,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <climits>
 
 namespace fv {
 namespace {
@@ -67,10 +68,9 @@ int boundedFrame(double value) { return int(std::clamp(value, -1000000000., 1000
 ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(parent), m_tabs(tabs) {
     if (tabs)
         setWindowFlags(Qt::Widget);
-    m_budget = QSettings().value("cacheGiB", 2).toLongLong();
-    if (!QList<qint64>{1, 2, 4, 8, 16, 32}.contains(m_budget))
-        m_budget = 2;
-    m_budget <<= 30;
+    m_cachePool = tabs ? tabs->m_cachePool : std::make_shared<FrameCachePool>(savedCacheLimits());
+    if (!tabs)
+        m_cachePool->setActiveProject(cacheProjectId());
     buildUi();
     connect(m_canvas, &VideoCanvas::pencilPressed, this, [this] {
         // Freeze the image under the pointer, even if a newer seek is still decoding.
@@ -109,24 +109,6 @@ ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(p
     updateRange();
     updateEditor();
     updateTitle();
-}
-void ReviewWindow::prepareCaptureLayout() {
-    if (!m_tabs || m_tabs->activeProject() == this)
-        return;
-    // Hidden pages do not receive normal resize events until first shown. Lay out the
-    // path down to the canvas at the current tab size before capturing it offscreen.
-    resize(m_tabs->activeProject()->size());
-    ensurePolished();
-    QList<QWidget *> parents;
-    for (auto *w = m_canvas->parentWidget(); w && w != this; w = w->parentWidget())
-        parents.prepend(w);
-    parents.prepend(this);
-    for (auto *w : parents) {
-        if (auto *layout = w->layout()) {
-            layout->invalidate();
-            layout->activate();
-        }
-    }
 }
 const VideoSource *ReviewWindow::source(int index) const {
     return index >= 0 && size_t(index) < m_sources.size() ? m_sources[size_t(index)].media.get() : nullptr;
@@ -219,14 +201,12 @@ void ReviewWindow::addMedia(const QStringList &paths) {
         return;
     setPlayback(0);
     const bool first = m_sources.empty();
-    const auto share = cacheAllowance() / qint64(m_sources.size() + paths.size());
     for (const auto &path : paths) {
         ClipSettings clip;
         clip.path = QFileInfo(path).absoluteFilePath();
         m_scene.clips.push_back(clip);
-        m_sources.push_back({std::make_unique<VideoSource>(clip.path, share), {}});
+        m_sources.push_back({openSource(clip.path), {}});
     }
-    updateCacheBudgets();
     if (first) {
         m_scene.primary = 0;
         m_scene.reference = m_sources.size() > 1 ? 1 : 0;
@@ -256,7 +236,7 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_sources.clear();
     ++m_reviewRevision;
     m_scene = std::move(scene);
-    m_timeline->clearSpeedSelection();
+    m_timeline->resetView();
     syncPlaybackSpeedControls();
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
@@ -268,10 +248,8 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     m_suggestRenamedPath = false;
     m_followRate = false;
     QSettings().setValue("lastFolder", QFileInfo(path).absolutePath());
-    const auto share = cacheAllowance() / qMax<qint64>(1, m_scene.clips.size());
     for (const auto &clip : m_scene.clips)
-        m_sources.push_back({std::make_unique<VideoSource>(clip.path, share), {}});
-    updateCacheBudgets();
+        m_sources.push_back({openSource(clip.path), {}});
     if (m_scene.primary == m_scene.reference && m_sources.size() > 1)
         m_scene.reference = m_scene.primary ? 0 : 1;
     m_canvas->setMode(CompareMode(m_scene.mode));
@@ -426,7 +404,7 @@ void ReviewWindow::newProject() {
     m_sources.clear();
     ++m_reviewRevision;
     m_scene = {};
-    m_timeline->clearSpeedSelection();
+    m_timeline->resetView();
     syncPlaybackSpeedControls();
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
@@ -568,7 +546,6 @@ bool ReviewWindow::removeClip(int index) {
         m_followRate = true;
         m_scene.timelineStart = 0;
     }
-    updateCacheBudgets();
     m_canvas->setSources({});
     markDirty();
     rebuildList();
@@ -601,7 +578,7 @@ void ReviewWindow::replaceMedia(int index, const QString &path) {
     } else {
         ++m_reviewRevision;
     }
-    m_sources[index] = {std::make_unique<VideoSource>(clip.path, cacheAllowance() / m_sources.size()), {}};
+    m_sources[index] = {openSource(clip.path), {}};
     rebuildList();
     updateRange();
     updateEditor();
@@ -653,17 +630,37 @@ void ReviewWindow::rebuildList() {
     updateTitle();
 }
 int ReviewWindow::outPoint(int index) const {
-    int last = m_sources[index].info.frameCount - 1;
-    int out = m_scene.clips[index].out;
-    return out < 0 ? last : std::min(out, last);
+    const auto &info = m_sources[index].info;
+    const int out = m_scene.clips[index].out;
+    if (out < 0)
+        return info.frameCount - 1;
+    return info.indexComplete ? std::min(out, info.frameCount - 1) : out;
+}
+double ReviewWindow::clipStartSeconds(int index) const {
+    return m_sources[index].media->timeAtFrame(m_scene.clips[index].in);
+}
+double ReviewWindow::sourceSeconds(int index, int frame) const {
+    const auto &c = m_scene.clips[index];
+    return clipStartSeconds(index) + c.phaseSeconds + (double(frame) - c.offset) / m_scene.fps;
 }
 double ReviewWindow::lastClipTick(int index, const ClipSettings &c, double rate) const {
     const auto &s = m_sources[index];
     if (!s.info.ready)
         return c.offset - 1;
-    int out = outPoint(index);
-    double end = out + 1 < s.info.frameCount ? s.media->timeAtFrame(out + 1) : s.info.durationSeconds;
-    const double ticks = (end - s.media->timeAtFrame(c.in) - c.phaseSeconds) * rate;
+    double start = s.media->timeAtFrame(c.in);
+    double end = s.info.durationSeconds;
+    const double nominal = s.info.fps > 0 ? s.info.fps : rate;
+    // Estimates only size the timeline. Presentation and edits use decoded PTS.
+    if (!std::isfinite(start))
+        start = c.in / nominal;
+    if (c.out >= 0 && c.out < INT_MAX &&
+        (!s.info.indexComplete || c.out < s.info.frameCount - 1)) {
+        double afterOut = s.media->timeAtFrame(c.out + 1);
+        if (!std::isfinite(afterOut))
+            afterOut = (double(c.out) + 1) / nominal;
+        end = std::min(end, afterOut);
+    }
+    const double ticks = (end - start - c.phaseSeconds) * rate;
     const double count = std::ceil(snapTick(ticks, end * rate));
     return c.offset + std::max(0., count) - 1.;
 }
@@ -675,9 +672,13 @@ int ReviewWindow::sourceFrame(int index, int frame) const {
     const auto &c = m_scene.clips[index];
     if (!s.info.ready || frame < c.offset || frame > endFrame(index))
         return -1;
-    return std::clamp(s.media->frameAtTime(s.media->timeAtFrame(c.in) + c.phaseSeconds +
-                                           (double(frame) - c.offset) / m_scene.fps),
-                      c.in, outPoint(index));
+    const double seconds = sourceSeconds(index, frame);
+    if (!std::isfinite(seconds))
+        return -1;
+    const int ordinal = s.media->frameAtTime(seconds);
+    if (ordinal < 0)
+        return -1;
+    return s.info.indexComplete ? std::clamp(ordinal, c.in, outPoint(index)) : ordinal;
 }
 int ReviewWindow::displayFrame(int index, int frame) const {
     const auto &clip = m_scene.clips[index];
@@ -687,7 +688,10 @@ int ReviewWindow::displayFrame(int index, int frame) const {
 }
 void ReviewWindow::updateSourceFrameLabel(int index) {
     const int frame = displayFrame(index, m_scene.frame);
-    if (frame < 0)
+    if (frame < 0 && !m_sources[index].info.indexComplete && m_scene.frame >= m_scene.clips[index].offset &&
+        m_scene.frame <= endFrame(index))
+        m_srcFrame->setText("正在确认源帧号…");
+    else if (frame < 0)
         m_srcFrame->setText("当前播放头在素材范围外");
     else if (m_scene.frame < m_scene.clips[index].offset)
         m_srcFrame->setText(QString("入点定格   ·   素材帧 %1").arg(frame));
@@ -705,7 +709,8 @@ void ReviewWindow::updateRange(bool clamp) {
         if (s.info.ready) {
             m_first = std::min(m_first, start);
             m_last = std::max(m_last, end);
-        } else if (s.info.error.isEmpty())
+        }
+        if (!s.info.indexComplete && s.info.error.isEmpty())
             loading = true;
         lanes.append({start, end});
     }
@@ -716,9 +721,14 @@ void ReviewWindow::updateRange(bool clamp) {
     m_timeline->setExtent(m_first, m_last, lanes, editorIndex());
     m_timeline->setFrame(m_scene.frame);
     QScopedValueRollback guard(m_updating, true);
-    m_frame->setRange(std::min(m_first, m_scene.frame), std::max(m_last, m_scene.frame));
-    m_frame->setValue(m_scene.frame);
-    m_range->setText("/  " + QString::number(m_last));
+    const int first = std::min(m_first, m_scene.frame), last = std::max(m_last, m_scene.frame);
+    if (first != m_frame->minimum() || last != m_frame->maximum())
+        m_frame->setRange(first, last);
+    if (m_frame->value() != m_scene.frame)
+        m_frame->setValue(m_scene.frame);
+    syncTimeDisplay();
+    m_cacheVersions.clear();
+    m_statTime = -1000;
 }
 std::pair<int, int> ReviewWindow::playbackRange() const {
     if (!m_scene.overlapOnly)
@@ -810,29 +820,32 @@ void ReviewWindow::setRate(double rate) {
     updateEditor();
     invalidate();
 }
-qint64 ReviewWindow::cacheAllowance() const {
-    return m_tabs ? m_tabs->cacheAllowance(this) : m_budget;
+FrameCacheLimits ReviewWindow::savedCacheLimits() {
+    QSettings settings;
+    const auto previous = settings.value("cacheGiB", 2).toLongLong();
+    const qint64 defaultMiB = (previous >= 1 && previous <= 32 ? previous : 2) * 1024;
+    const auto bytes = [&](const char *key) {
+        const auto mib = settings.value(key, defaultMiB).toLongLong();
+        return (mib >= 1 && mib <= 1048576 ? mib : defaultMiB) << 20;
+    };
+    FrameCacheLimits limits;
+    limits.applicationBytes = bytes("cache/applicationMiB");
+    limits.projectBytes = bytes("cache/projectMiB");
+    limits.fileBytes = bytes("cache/fileMiB");
+    limits.beforePercent = qBound(1, settings.value("cache/beforePercent", 33).toInt(), 99);
+    return limits;
 }
-void ReviewWindow::applyCacheAllowance(qint64 bytes) {
-    for (auto &s : m_sources)
-        s.media->setCacheBudget(bytes / qint64(m_sources.size()));
-    m_statTime = -1000;
-    schedule();
+void ReviewWindow::setCacheLimits(const FrameCacheLimits &limits) {
+    m_cachePool->setLimits(limits);
+    QSettings settings;
+    settings.setValue("cache/applicationMiB", limits.applicationBytes >> 20);
+    settings.setValue("cache/projectMiB", limits.projectBytes >> 20);
+    settings.setValue("cache/fileMiB", limits.fileBytes >> 20);
+    settings.setValue("cache/beforePercent", limits.beforePercent);
+    updateCacheDisplay();
 }
-void ReviewWindow::updateCacheBudgets() {
-    if (m_tabs)
-        m_tabs->rebalanceCaches();
-    else
-        applyCacheAllowance(m_budget);
-}
-void ReviewWindow::setBudget(qint64 bytes) {
-    QSettings().setValue("cacheGiB", bytes >> 30);
-    if (m_tabs)
-        m_tabs->setCacheLimit(bytes);
-    else {
-        m_budget = bytes;
-        applyCacheAllowance(bytes);
-    }
+std::unique_ptr<VideoSource> ReviewWindow::openSource(const QString &path) {
+    return std::make_unique<VideoSource>(path, m_cachePool->open(cacheProjectId(), path));
 }
 void ReviewWindow::setMode(CompareMode mode) {
     if (int(mode) == m_scene.mode)
@@ -890,7 +903,6 @@ void ReviewWindow::updateEditor() {
     m_fps->setCurrentIndex(m_fps->findData(m_scene.fps));
     m_fps->setToolTip(QString("工程帧率 %1 fps，每步 %2 ms。各路素材按同一时刻的显示时间戳取帧。")
                           .arg(fpsText(m_scene.fps), QString::number(1000. / m_scene.fps, 'g', 8)));
-    m_budgetBox->setCurrentIndex(m_budgetBox->findData(m_budget));
     m_scope->setChecked(m_scene.overlapOnly);
     m_scope->setText(m_scene.overlapOnly ? "公共区间" : "全段");
     m_overlapAction->setChecked(m_scene.overlapOnly);
@@ -902,7 +914,7 @@ void ReviewWindow::updateEditor() {
     m_sizing->setVisible(s.info.ready);
     m_errorPanel->setVisible(!s.info.error.isEmpty());
     m_error->setText(s.info.error);
-    m_spec->setText(s.info.ready ? QString("%1   ·   %2 帧   ·   %3 s")
+    m_spec->setText(s.info.ready ? QString(s.info.indexComplete ? "%1   ·   %2 帧   ·   %3 s" : "%1   ·   约 %2 帧   ·   %3 s")
                                        .arg(s.info.codec.toUpper())
                                        .arg(s.info.frameCount)
                                        .arg(s.info.durationSeconds, 0, 'f', 2)
@@ -911,9 +923,9 @@ void ReviewWindow::updateEditor() {
         m_srcFrame->clear();
         return;
     }
-    m_in->setRange(0, outPoint(index));
+    m_in->setRange(0, std::max(c.in, outPoint(index)));
     m_in->setValue(c.in);
-    m_out->setRange(c.in, s.info.frameCount - 1);
+    m_out->setRange(c.in, std::max({c.in, c.out, s.info.frameCount - 1}));
     m_out->setValue(outPoint(index));
     const bool relative = m_offsetMode->currentIndex() == 0;
     m_offset->setRange(relative ? 0 : -100000000, relative ? 100000000 - m_first : 100000000);
@@ -977,8 +989,12 @@ void ReviewWindow::trimAtPlayhead(bool inPoint) {
     if (!source(index))
         return;
     const int ordinal = sourceFrame(index, m_scene.frame);
-    if (ordinal < 0)
+    if (ordinal < 0) {
+        if (m_sources[index].info.ready && !m_sources[index].info.indexComplete &&
+            m_scene.frame >= m_scene.clips[index].offset && m_scene.frame <= endFrame(index))
+            m_status->setText("正在确认这一帧的源帧号，暂时无法设置入点或出点");
         return;
+    }
     setPlayback(0);
     auto &clip = m_scene.clips[index];
     if (inPoint) {
@@ -1007,6 +1023,10 @@ void ReviewWindow::applyAnchor() {
     auto &s = m_sources[i];
     const double anchorTime = s.media->timeAtFrame(m_anchor->value());
     const double dt = anchorTime - s.media->timeAtFrame(clip.in);
+    if (!std::isfinite(dt)) {
+        m_status->setText("正在确认对应的源时间，暂时无法设置同步锚点");
+        return;
+    }
     const auto whole = std::floor(snapTick(dt * m_scene.fps, anchorTime * m_scene.fps));
     clip.offset = qBound(-100000000, boundedFrame(m_scene.frame - whole), 100000000);
     clip.phaseSeconds = qBound(0., dt - whole / m_scene.fps, std::nextafter(1. / m_scene.fps, 0.));

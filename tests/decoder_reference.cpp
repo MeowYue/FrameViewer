@@ -149,6 +149,68 @@ void verifyUnavailable(const QString &path, bool missing, int audioTracks)
         require(details["streams"].toArray().first().toObject()["sampleRateHz"] == 48000, "Audio-only probe was lost");
 }
 
+void verifyPacketScanPrefetch(const QString &path)
+{
+    fv::VideoSource source(path, 32LL << 20);
+    const auto deadline = Clock::now() + 30s;
+    // A MOV/MP4 packet index does not itself produce any pictures. The other
+    // reader must fill the playable head even when the user stays on frame zero.
+    while (Clock::now() < deadline) {
+        const auto info = source.info();
+        require(info.error.isEmpty(), info.error);
+        if (source.image(5) && !source.info().indexComplete) return;
+        if (info.indexComplete) break;
+        std::this_thread::sleep_for(200us);
+    }
+    require(false, "MOV/MP4 head prefetch waited for the packet scan to finish");
+}
+
+void verifyProgressive(const QString &path)
+{
+    // A repeated numbered source in Matroska takes the sequential decoded-index path.
+    // Read the head and then an unrelated late time while that scan is still running.
+    const auto start = Clock::now();
+    constexpr qint64 budget = 48LL << 20;
+    fv::VideoSource source(path, budget);
+    auto wait = [&](auto predicate, const QString &what) {
+        while (!predicate()) {
+            const auto info = source.info();
+            require(info.error.isEmpty(), info.error);
+            require(Clock::now() - start < 90s, "Timeout: " + what);
+            std::this_thread::sleep_for(200us);
+        }
+    };
+    wait([&] { return source.info().ready && source.image(0); }, "first playable picture");
+    const double firstMs = Milliseconds(Clock::now() - start).count();
+    require(!source.info().indexComplete && source.info().durationSeconds > 600., "Long file waited for EOF");
+    const double wanted = source.info().durationSeconds - 12.37;
+    source.imageAtTime(wanted / 2);
+    std::shared_ptr<const fv::VideoFrame> early;
+    wait([&] { early = source.imageAtTime(wanted); return bool(early); }, "unindexed seek");
+    const double seekMs = Milliseconds(Clock::now() - start).count() - firstMs;
+    require(!source.info().indexComplete && source.frameAtTime(wanted) < 0 &&
+            early->ordinal == -1, "Unindexed seek waited for or guessed a source ordinal");
+    wait([&] {
+        const auto ranges = source.cachedTimeRanges();
+        return std::any_of(ranges.cbegin(), ranges.cend(), [&](const auto &r) {
+            return r.first <= wanted - .15 && wanted + .3 < r.second;
+        });
+    }, "preloading both sides of an unindexed seek");
+    require(!source.info().indexComplete && source.peekImageAtTime(wanted - .15) &&
+            source.peekImageAtTime(wanted + .3), "Remote neighbors were unavailable before EOF");
+    const auto reference = digest(*early);
+    wait([&] { return source.info().indexComplete; }, "complete timeline index");
+    require(source.frameAtTime(wanted) >= 0, "Missing exact ordinal after indexing");
+    std::shared_ptr<const fv::VideoFrame> exact;
+    wait([&] { exact = source.imageAtTime(wanted); return bool(exact); }, "indexed seek");
+    require(exact->ordinal == source.frameAtTime(wanted) && early->pts == exact->pts &&
+            std::abs(early->pts * .001 - source.timeAtFrame(exact->ordinal)) < 1.e-8 &&
+            digest(*exact) == reference, "Progressive and fully indexed pixels disagree");
+    require(source.cachedBytes() <= budget, "Progressive loading exceeded its frame budget");
+    std::cout << "progressive: first_ms=" << firstMs << " far_seek_ms=" << seekMs
+              << " full_index_ms=" << Milliseconds(Clock::now() - start).count() << std::endl;
+}
+
 void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprobe)
 {
     // The CLI decodes linearly. Its presentation-order output is the oracle
@@ -175,9 +237,9 @@ void verify(const Fixture &fixture, const QString &ffmpeg, const QString &ffprob
     constexpr qint64 budget = 4ll << 20;
     fv::VideoSource source(fixture.path, budget);
     fv::VideoInfo info;
-    while (!(info = source.info()).ready && info.error.isEmpty() && Clock::now() - open < 10s)
+    while (!(info = source.info()).indexComplete && info.error.isEmpty() && Clock::now() - open < 10s)
         std::this_thread::sleep_for(100us);
-    require(info.ready, "Open failed " + info.error);
+    require(info.ready && info.indexComplete, "Open failed " + info.error);
     double openMs = Milliseconds(Clock::now() - open).count();
     require(info.frameCount > 0 && info.frameCount == hashes.size() && info.frameCount == frames.size(),
             "Frame count disagrees with sequential decode");
@@ -265,6 +327,10 @@ int main(int argc, char **argv)
             run(ffmpeg, QStringList{"-v", "error", "-y"} + options + QStringList{path});
             return path;
         };
+        verifyPacketScanPrefetch(generate("long-progressive.mp4", {"-stream_loop", "359", "-i", source,
+                                                                   "-map", "0:v:0", "-c:v", "copy"}));
+        verifyProgressive(generate("long-progressive.mkv", {"-stream_loop", "71", "-i", source,
+                                                               "-map", "0:v:0", "-c:v", "copy"}));
         fixtures.push_back({generate("comparison.mkv", {"-i", source, "-map", "0:v:0", "-c", "copy"})});
         fixtures.push_back({generate("audio.mp4", {"-i", source, "-filter_complex",
             "sine=frequency=440:sample_rate=48000:duration=5.17[a];sine=frequency=220:sample_rate=44100:duration=5.17[b]",
@@ -285,6 +351,8 @@ int main(int argc, char **argv)
         fixtures.push_back({generate("variable.mp4", {"-i", samples.absoluteFilePath("frame60.mp4"),
             "-vf", "select='if(lt(n,80),not(mod(n,3)),if(lt(n,160),not(mod(n,2)),1))',scale=512:288",
             "-fps_mode", "vfr", "-c:v", "mpeg4", "-bf", "2", "-g", "24", "-q:v", "2"})});
+        verifyProgressive(generate("long-progressive-vfr.mkv", {"-stream_loop", "71", "-i", fixtures.back().path,
+                                                                   "-map", "0:v:0", "-c:v", "copy"}));
         // Fractional B-frame track with a large recording clock and a two-hour
         // VFR hold. Covers exact boundaries at both ends without a huge fixture.
         fixtures.push_back({generate("fractional-clock.mov", {"-r", "24000/1001", "-i", source,

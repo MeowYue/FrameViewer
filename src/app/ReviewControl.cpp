@@ -12,6 +12,7 @@
 #include <QJsonDocument>
 #include <QMap>
 #include <QTimer>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -95,6 +96,7 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
         const int shown = v.m_annotationFrame ? v.displayFrame(i, *v.m_annotationFrame) : -1;
         clips.append(QJsonObject{{"index", i}, {"path", sc.clips[i].path}, {"ready", info.ready},
             {"error", info.error}, {"fps", info.fps}, {"frame_count", info.frameCount},
+            {"index_complete", info.indexComplete},
             {"transform", transformState(sc.clips[i].transform)},
             {"source_frame", shown >= 0 ? QJsonValue(shown) : QJsonValue::Null}});
     }
@@ -342,7 +344,7 @@ void ReviewControl::positionForRequest(ReviewWindow &v, QObject &request, const 
     poll->setInterval(12);
     QElapsedTimer elapsed;
     elapsed.start();
-    // Defer seeking until metadata fixes the true mixed-rate timeline range.
+    // A container without a duration can grow its provisional project range.
     auto advance = [this, poll, reply = std::move(reply), tabId, capture, frame = *frame, width = *width, pencilMode, elapsed,
                     revision = v.m_reviewRevision, sought = false]() mutable {
         auto done = [&](const QJsonObject &result) {
@@ -365,6 +367,10 @@ void ReviewControl::positionForRequest(ReviewWindow &v, QObject &request, const 
             if (!s.info.error.isEmpty()) { done(failure(s.info.error)); return; }
         }
         if (frame < v.m_first || frame > v.m_last) {
+            if (frame > v.m_last && std::any_of(v.m_sources.cbegin(), v.m_sources.cend(), [](const auto &s) {
+                    return !s.info.indexComplete && s.info.error.isEmpty();
+                }))
+                return;
             done(failure(QString("Frame %1 is outside the project range [%2, %3].").arg(frame).arg(v.m_first).arg(v.m_last)));
             return;
         }
