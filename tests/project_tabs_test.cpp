@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -276,6 +277,34 @@ void checkNarrowInbox(fv::ProjectTabs &host) {
     }
 }
 
+void checkUndoOnActiveTab(const QString &video) {
+    fv::ProjectTabs host;
+    host.show();
+    host.activateWindow();
+    check(QTest::qWaitForWindowActive(&host), "workspace is not active for annotation undo");
+    const auto addDot = [&](fv::ReviewWindow *page) {
+        page->addMedia({video});
+        check(QTest::qWaitFor([&] { return page->presentedFrame() == 0; }), "annotation video did not load");
+        auto *canvas = page->findChild<fv::VideoCanvas *>();
+        const QSize image = canvas->captureFrame(false).size();
+        QString error;
+        check(page->addAnnotation("add_stroke_annotation",
+                                  {{"frame", 0}, {"image_width", image.width()}, {"image_height", image.height()},
+                                   {"points", QJsonArray{image.width() / 2, image.height() / 2}}}, error),
+              "could not add annotation for shortcut test");
+    };
+    auto *first = host.activeProject();
+    addDot(first);
+    auto *second = host.newTab();
+    addDot(second);
+    auto *undo = second->findChild<QPushButton *>("viewportPencilUndo");
+    check(undo && undo->isEnabled(), "active tab cannot undo its annotation");
+    undo->setFocus();
+    QTest::keySequence(undo, QKeySequence(QKeySequence::Undo));
+    check(first->scene().annotations.frames.value(0).size() == 1 && !second->scene().annotations.frames.contains(0),
+          "Undo shortcut did not affect only the visible project");
+}
+
 void run(const QString &video) {
     fv::ProjectTabs host;
     host.resize(1200, 760);
@@ -435,6 +464,7 @@ void run(const QString &video) {
     checkInboxUi(host, video, dir.path());
     checkNarrowInbox(host);
     checkPackageSnapshot(host, video, dir.path());
+    checkUndoOnActiveTab(video);
 }
 } // namespace
 

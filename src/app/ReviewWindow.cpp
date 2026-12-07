@@ -87,6 +87,7 @@ ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(p
             return;
         appendAnnotation(frame, referenceSize, stroke);
     });
+    connect(m_canvas, &VideoCanvas::annotationEraseRequested, this, &ReviewWindow::eraseAnnotation);
     connect(m_canvas, &VideoCanvas::textPlaced, this,
             [this](int frame, const QSizeF &reference, const QPointF &position) {
         bool accepted = false;
@@ -240,7 +241,8 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     syncPlaybackSpeedControls();
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
-    m_canvas->setAnnotations(m_scene.annotations);
+    m_pencilHistory.clear();
+    syncAnnotationDisplay();
     syncPencilControls();
     m_editReference = false;
     m_path = QFileInfo(path).absoluteFilePath();
@@ -408,7 +410,8 @@ void ReviewWindow::newProject() {
     syncPlaybackSpeedControls();
     m_annotationFrame.reset();
     m_canvas->setAnnotationFrame(std::nullopt);
-    m_canvas->setAnnotations(m_scene.annotations);
+    m_pencilHistory.clear();
+    syncAnnotationDisplay();
     syncPencilControls();
     m_editReference = false;
     m_path.clear();
@@ -810,8 +813,9 @@ void ReviewWindow::setRate(double rate) {
     m_scene.annotations.retime(m_scene.fps, rate);
     m_canvas->setAnnotationFrame(std::nullopt);
     m_annotationFrame.reset();
-    m_canvas->setAnnotations(m_scene.annotations);
-    updatePencilUndo();
+    // Retiming can merge frames and change the indices stored in undo entries.
+    m_pencilHistory.clear();
+    syncAnnotationDisplay();
     m_scene.frame = int(frame);
     m_scene.timelineStart = int(timelineStart);
     m_scene.fps = rate;

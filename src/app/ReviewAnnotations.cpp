@@ -1,16 +1,82 @@
 #include "ReviewWindow.h"
+#include "Timeline.h"
 
 #include <QJsonArray>
+#include <QAction>
+#include <QPushButton>
 #include <limits>
 
 namespace fv {
 
+void ReviewWindow::syncAnnotationDisplay() {
+    const auto &notes = m_scene.annotations;
+    QVector<int> markedFrames;
+    markedFrames.reserve(notes.frames.size());
+    for (auto it = notes.frames.cbegin(); it != notes.frames.cend(); ++it)
+        if (!it->isEmpty()) markedFrames.append(it.key());
+    m_timeline->setAnnotationFrames(std::move(markedFrames));
+    m_canvas->setAnnotations(notes);
+    updatePencilUndo();
+}
+
 void ReviewWindow::appendAnnotation(int frame, const QSizeF &reference, PencilMark mark) {
     auto &notes = m_scene.annotations;
     notes.referenceSize = reference;
-    notes.frames[frame].append(std::move(mark));
-    m_canvas->setAnnotations(notes);
-    updatePencilUndo();
+    auto &marks = notes.frames[frame];
+    m_pencilHistory[frame].append(PencilEdit{marks.size(), std::nullopt});
+    marks.append(std::move(mark));
+    syncAnnotationDisplay();
+    markDirty();
+}
+
+void ReviewWindow::eraseAnnotation(int frame, int index) {
+    if (m_annotationFrame != frame)
+        return;
+    auto &frames = m_scene.annotations.frames;
+    auto it = frames.find(frame);
+    if (it == frames.end() || index < 0 || index >= it->size())
+        return;
+    m_pencilHistory[frame].append(PencilEdit{index, it->takeAt(index)});
+    if (it->isEmpty())
+        frames.erase(it);
+    syncAnnotationDisplay();
+    markDirty();
+}
+
+void ReviewWindow::updatePencilUndo() {
+    bool available = false;
+    if (m_annotationFrame) {
+        const auto &frames = m_scene.annotations.frames;
+        const auto it = frames.constFind(*m_annotationFrame);
+        available = m_pencilHistory.contains(*m_annotationFrame) || (it != frames.cend() && !it->isEmpty());
+    }
+    m_pencilUndo->setEnabled(available);
+    m_viewportPencilUndo->setEnabled(available);
+    m_pencilUndoAction->setEnabled(available);
+}
+
+void ReviewWindow::undoAnnotation() {
+    if (!m_annotationFrame || m_canvas->gestureActive() || !m_pencilUndoAction->isEnabled())
+        return;
+    const int frame = *m_annotationFrame;
+    seek(frame);
+    auto &marks = m_scene.annotations.frames[frame];
+    auto history = m_pencilHistory.find(frame);
+    if (history != m_pencilHistory.end()) {
+        auto edit = history->takeLast();
+        if (history->isEmpty())
+            m_pencilHistory.erase(history);
+        if (edit.erased)
+            marks.insert(edit.index, std::move(*edit.erased));
+        else
+            marks.removeAt(edit.index);
+    } else {
+        // Keep the last-mark undo available for annotations loaded from disk.
+        marks.removeLast();
+    }
+    if (marks.isEmpty())
+        m_scene.annotations.frames.remove(frame);
+    syncAnnotationDisplay();
     markDirty();
 }
 

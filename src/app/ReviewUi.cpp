@@ -328,7 +328,12 @@ void ReviewWindow::buildUi() {
     m_scrubTool->setChecked(true);
     connect(m_scrubTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Scrub); });
     connect(m_transformTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Transform); });
-    connect(m_pencilTool, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Pencil); });
+    connect(m_pencilTool, &QPushButton::clicked, this, &ReviewWindow::selectPencil);
+    m_viewportPencilUndo = button("", Glyph::Undo, "撤销本帧标注操作 · " +
+                                      QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText));
+    m_viewportPencilUndo->setObjectName("viewportPencilUndo");
+    connect(m_viewportPencilUndo, &QPushButton::clicked, this, &ReviewWindow::undoAnnotation);
+    mh->addWidget(m_viewportPencilUndo);
     mh->addStretch();
     auto *zoom = new QComboBox;
     zoom->setObjectName("zoom");
@@ -825,11 +830,12 @@ QWidget *ReviewWindow::buildPencilInspector() {
     layout->setContentsMargins(14, 14, 14, 14);
     layout->setSpacing(9);
     layout->addWidget(label("标注 · Grease Pencil", "heading"));
-    auto *markType = new QComboBox;
-    markType->setObjectName("pencilMarkType");
-    markType->setAccessibleName("标注工具");
-    markType->addItems({"画线", "文字"});
-    layout->addWidget(markType);
+    m_pencilMarkType = new QComboBox;
+    m_pencilMarkType->setObjectName("pencilMarkType");
+    m_pencilMarkType->setAccessibleName("标注工具");
+    m_pencilMarkType->addItems({"画线", "文字", "橡皮擦"});
+    m_pencilMarkType->setToolTip("选橡皮擦后，点击当前帧的笔迹或文字可整项擦除");
+    layout->addWidget(m_pencilMarkType);
     auto *brush = new QGridLayout;
     brush->addWidget(label("颜色", "muted"), 0, 0);
     auto *sizeLabel = label("粗细", "muted");
@@ -862,20 +868,22 @@ QWidget *ReviewWindow::buildPencilInspector() {
     m_fontSize->setAlignment(Qt::AlignRight);
     sizes->addWidget(m_fontSize);
     brush->addWidget(sizes, 1, 1);
-    connect(markType, &QComboBox::currentIndexChanged, this, [this, sizes, sizeLabel](int index) {
-        sizes->setCurrentIndex(index);
+    connect(m_pencilMarkType, &QComboBox::currentIndexChanged, this, [this, sizes, sizeLabel](int index) {
+        sizes->setCurrentIndex(index == 1 ? 1 : 0);
         sizeLabel->setText(index == 1 ? "字号" : "粗细");
+        m_pencilColor->setEnabled(index != 2);
+        sizes->setEnabled(index != 2);
         m_canvas->setPencilTextMode(index == 1);
+        m_canvas->setPencilEraserMode(index == 2);
     });
     brush->setColumnStretch(0, 1);
     brush->setColumnStretch(1, 1);
     layout->addLayout(brush);
-    m_pencilUndo = new QPushButton("撤销本帧上个标注");
+    m_pencilUndo = new QPushButton("撤销本帧标注操作");
     m_pencilUndo->setObjectName("pencilUndo");
-    m_pencilUndo->setToolTip("撤销当前画面最后添加的标注 · " +
-                             QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText));
+    m_pencilUndo->setToolTip(m_viewportPencilUndo->toolTip());
     layout->addWidget(m_pencilUndo);
-    connect(m_pencilUndo, &QPushButton::clicked, this, &ReviewWindow::undoPencilStroke);
+    connect(m_pencilUndo, &QPushButton::clicked, this, &ReviewWindow::undoAnnotation);
     line(layout);
     m_ghosting = new QCheckBox("显示前后帧残影");
     m_ghosting->setObjectName("pencilGhosting");
@@ -962,29 +970,10 @@ void ReviewWindow::syncPencilControls() {
     updatePencilUndo();
 }
 
-void ReviewWindow::updatePencilUndo() {
-    const auto &frames = m_scene.annotations.frames;
-    const auto it = m_annotationFrame ? frames.constFind(*m_annotationFrame) : frames.cend();
-    const bool available = m_canvas->tool() == ViewportTool::Pencil && it != frames.cend() && !it->isEmpty();
-    m_pencilUndo->setEnabled(available);
-    m_pencilUndoAction->setEnabled(available);
-}
-
-void ReviewWindow::undoPencilStroke() {
-    if (!m_annotationFrame || m_canvas->tool() != ViewportTool::Pencil)
-        return;
-    const int frame = *m_annotationFrame;
-    seek(frame);
-    auto &frames = m_scene.annotations.frames;
-    auto it = frames.find(frame);
-    if (it == frames.end() || it->isEmpty())
-        return;
-    it->removeLast();
-    if (it->isEmpty())
-        frames.erase(it);
-    m_canvas->setAnnotations(m_scene.annotations);
-    updatePencilUndo();
-    markDirty();
+void ReviewWindow::selectPencil() {
+    if (m_pencilMarkType->currentIndex() == 2)
+        m_pencilMarkType->setCurrentIndex(0);
+    setTool(ViewportTool::Pencil);
 }
 
 void ReviewWindow::customRateDialog() {
@@ -1070,13 +1059,13 @@ void ReviewWindow::buildMenus() {
     auto *view = makeMenu("视图");
     view->addAction("逐帧工具", QKeySequence("A"), this, [this] { setTool(ViewportTool::Scrub); });
     view->addAction("选取与变换工具", QKeySequence("V"), this, [this] { setTool(ViewportTool::Transform); });
-    view->addAction("画笔工具", QKeySequence("B"), this, [this] { setTool(ViewportTool::Pencil); });
-    m_pencilUndoAction = new QAction("撤销本帧上个标注", this);
+    view->addAction("画笔工具", QKeySequence("B"), this, &ReviewWindow::selectPencil);
+    m_pencilUndoAction = new QAction("撤销本帧标注操作", this);
     m_pencilUndoAction->setShortcut(QKeySequence::Undo);
     m_pencilUndoAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
-    m_canvas->addAction(m_pencilUndoAction);
+    addAction(m_pencilUndoAction);
     view->addAction(m_pencilUndoAction);
-    connect(m_pencilUndoAction, &QAction::triggered, this, &ReviewWindow::undoPencilStroke);
+    connect(m_pencilUndoAction, &QAction::triggered, this, &ReviewWindow::undoAnnotation);
     view->addSeparator();
     QStringList modes = {"单画面", "并排", "擦除", "叠化"};
     for (int i = 0; i < 4; i++) {

@@ -34,10 +34,46 @@ struct PencilText: Codable {
     var text: String
 }
 
+enum PencilMark {
+    case stroke(PencilStroke)
+    case text(PencilText)
+}
+
 struct PencilFrame: Codable {
     var frame: Int
     var strokes: [PencilStroke]
     var texts: [PencilText]?
+
+    var markCount: Int { strokes.count + (texts?.count ?? 0) }
+
+    mutating func removeMark(at index: Int) -> PencilMark? {
+        guard (0..<markCount).contains(index) else { return nil }
+        var orderedText = texts ?? []
+        let textIndex = orderedText.firstIndex { $0.index >= index } ?? orderedText.count
+        let removed: PencilMark
+        if textIndex < orderedText.count && orderedText[textIndex].index == index {
+            removed = .text(orderedText.remove(at: textIndex))
+        } else {
+            removed = .stroke(strokes.remove(at: index - textIndex))
+        }
+        for i in textIndex..<orderedText.count { orderedText[i].index -= 1 }
+        texts = orderedText.isEmpty ? nil : orderedText
+        return removed
+    }
+
+    mutating func insertMark(_ mark: PencilMark, at index: Int) {
+        var orderedText = texts ?? []
+        let textIndex = orderedText.firstIndex { $0.index >= index } ?? orderedText.count
+        for i in textIndex..<orderedText.count { orderedText[i].index += 1 }
+        switch mark {
+        case .stroke(let stroke):
+            strokes.insert(stroke, at: index - textIndex)
+        case .text(var text):
+            text.index = index
+            orderedText.insert(text, at: textIndex)
+        }
+        texts = orderedText.isEmpty ? nil : orderedText
+    }
 }
 
 struct PencilDocument: Codable {
@@ -53,14 +89,16 @@ struct PencilDocument: Codable {
     static let blank = PencilDocument(color: "#ffffcf4a", width: 3, font_size: 24, ghosting: false,
                                       before: 2, after: 2, fade: true, referenceSize: nil, frames: [])
 
+    var markedFrames: [Int] { frames.filter { $0.markCount > 0 }.map(\.frame).sorted() }
+
     mutating func edit(frame: Int, change: (inout PencilFrame) -> Void) {
         if let i = frames.firstIndex(where: { $0.frame == frame }) {
             change(&frames[i])
-            if frames[i].strokes.isEmpty && (frames[i].texts ?? []).isEmpty { frames.remove(at: i) }
+            if frames[i].markCount == 0 { frames.remove(at: i) }
         } else {
             var marks = PencilFrame(frame: frame, strokes: [], texts: nil)
             change(&marks)
-            if !marks.strokes.isEmpty || !(marks.texts ?? []).isEmpty { frames.append(marks) }
+            if marks.markCount > 0 { frames.append(marks) }
         }
     }
 }

@@ -14,8 +14,11 @@
 
 namespace fv {
 namespace {
-constexpr int margin = 35, right = 16, ruler = 25, row = 14, speedHeight = 16;
+constexpr int margin = 35, right = 16, ruler = 25, row = 14;
+constexpr int annotationHeight = 13, speedHeight = 16;
+constexpr int markerRadius = 2;
 constexpr QColor cachedColor{53, 125, 102};
+constexpr QColor annotationColor = theme::tracks[3].ink;
 auto firstReadyAtOrAfter(const QVector<Lane> &ranges, int frame) {
     return std::lower_bound(ranges.cbegin(), ranges.cend(), frame,
                             [](const Lane &range, int at) { return range.last < at; });
@@ -39,6 +42,7 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent) {
     setAccessibleName("工程时间轴");
     setToolTip(QStringLiteral("拖动定位 · 滚轮逐帧 · ⌘ / Ctrl + 滚轮缩放 · 双击恢复全长\n"
                               "素材轨底部的绿色短线表示帧已缓存，可立即查看\n"
+                              "点击批注轨上的紫色标记，定位到有批注的工程帧\n"
                               "在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置局部倍速"));
     setAccessibleDescription(toolTip());
 }
@@ -73,20 +77,32 @@ void Timeline::setExtent(int first, int last, QVector<Lane> lanes, int selected)
     m_last = last;
     m_lanes = std::move(lanes);
     m_selected = selected;
-    setFixedHeight(speedLaneTop() + (m_lanes.isEmpty() ? 9 : speedHeight + 4));
+    setFixedHeight(m_lanes.isEmpty() ? annotationLaneTop() + 9 : speedLaneTop() + speedHeight + 4);
     update();
 }
 void Timeline::resetView() {
     m_left = m_first;
     m_span = qMax(1., double(m_last) - m_first);
     m_ready.clear();
+    m_annotationFrames.clear();
     clearSpeedSelection();
 }
 void Timeline::setReadyRanges(QVector<QVector<Lane>> ranges) {
     if (ranges == m_ready)
         return;
     m_ready = std::move(ranges);
-    update(QRect(margin, ruler, width() - margin - right, speedLaneTop() - ruler));
+    update(QRect(margin, ruler, width() - margin - right, annotationLaneTop() - ruler));
+}
+void Timeline::setAnnotationFrames(QVector<int> frames) {
+    if (!std::is_sorted(frames.cbegin(), frames.cend()))
+        std::sort(frames.begin(), frames.end());
+    if (std::adjacent_find(frames.cbegin(), frames.cend()) != frames.cend())
+        frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    if (frames == m_annotationFrames)
+        return;
+    m_annotationFrames = std::move(frames);
+    update(QRect(margin - markerRadius, annotationLaneTop(), width() - margin - right + 2 * markerRadius + 1,
+                 annotationHeight));
 }
 int Timeline::frameForX(double x) const {
     const double frame = m_left + (x - margin) * m_span / qMax(1, width() - margin - right);
@@ -112,8 +128,35 @@ void Timeline::setFrame(int frame) {
             update(QRect(qRound(xForFrame(position)) - 5, 13, 11, height() - 13));
     }
 }
-int Timeline::speedLaneTop() const {
+int Timeline::annotationLaneTop() const {
     return ruler + qBound(2, int(m_lanes.size()), 4) * row + 2;
+}
+int Timeline::speedLaneTop() const {
+    return annotationLaneTop() + annotationHeight + 2;
+}
+std::optional<int> Timeline::annotationAt(const QPointF &pos) const {
+    const int top = annotationLaneTop();
+    if (m_lanes.isEmpty() || pos.y() < top || pos.y() >= top + annotationHeight ||
+        pos.x() < margin || pos.x() > width() - right)
+        return {};
+    // Search around the pointer's fractional frame so ties between neighboring
+    // markers are resolved consistently even when several frames span one pixel.
+    const auto next = std::lower_bound(m_annotationFrames.cbegin(), m_annotationFrames.cend(), pos.x(),
+                                       [this](int frame, double x) { return xForFrame(frame) < x; });
+    std::optional<int> hit;
+    double distance = markerRadius + 1.;
+    const auto consider = [&](int frame) {
+        if (frame < m_left || frame > m_left + m_span || frame < m_first || frame > m_last)
+            return;
+        const double offset = std::abs(pos.x() - qRound(xForFrame(frame)));
+        if (offset <= distance) {
+            distance = offset;
+            hit = frame;
+        }
+    };
+    if (next != m_annotationFrames.cend()) consider(*next);
+    if (next != m_annotationFrames.cbegin()) consider(*std::prev(next));
+    return hit;
 }
 QRectF Timeline::rangeRect(int first, int last, int y, int height) const {
     const double edge = width() - right;
@@ -227,6 +270,26 @@ void Timeline::paintEvent(QPaintEvent *event) {
             p.fillRect(a, ruler - 3, qMax(1, b - a + 1), 2, theme::accent);
         }
     }
+    const int annotationTop = annotationLaneTop();
+    if (!m_lanes.isEmpty() && event->rect().intersects(QRect(0, annotationTop, width(), annotationHeight))) {
+        p.setPen(annotationColor);
+        p.drawText(QRect(0, annotationTop, margin, annotationHeight), Qt::AlignCenter, "批注");
+        p.fillRect(margin, annotationTop, width() - right - margin, annotationHeight, theme::card);
+        const auto first = std::max({m_first, int(std::ceil(m_left)), frameForX(event->rect().left() - markerRadius - 1)});
+        const auto last = std::min({m_last, int(std::floor(m_left + m_span)),
+                                    frameForX(event->rect().right() + markerRadius + 1)});
+        auto marker = std::lower_bound(m_annotationFrames.cbegin(), m_annotationFrames.cend(), first);
+        int previousX = -1;
+        for (; marker != m_annotationFrames.cend() && *marker <= last; ++marker) {
+            const int x = qRound(xForFrame(*marker));
+            if (x == previousX)
+                continue;
+            p.fillRect(x - markerRadius, annotationTop + 3, 2 * markerRadius + 1, annotationHeight - 6,
+                       annotationColor);
+            previousX = x;
+        }
+    }
+
     if (!m_lanes.isEmpty()) {
         const int top = speedLaneTop();
         p.setPen(theme::muted);
@@ -276,6 +339,10 @@ void Timeline::mousePressEvent(QMouseEvent *e) {
         return;
     }
     clearSpeedSelection();
+    if (const auto marked = annotationAt(e->position())) {
+        emit scrubbed(*marked);
+        return;
+    }
     if (e->position().x() < margin && e->position().y() >= ruler) {
         int idx = int(e->position().y() - ruler) / row;
         auto ids = displayedLanes();
@@ -318,7 +385,11 @@ bool Timeline::event(QEvent *e) {
     if (e->type() == QEvent::ToolTip) {
         auto *help = static_cast<QHelpEvent *>(e);
         const auto pos = help->pos();
-        if (pos.y() >= ruler && pos.y() < speedLaneTop() && pos.x() >= margin && pos.x() <= width() - right) {
+        if (const auto marked = annotationAt(pos)) {
+            QToolTip::showText(help->globalPos(), QString("工程帧 %1 · 有批注").arg(*marked), this);
+            return true;
+        }
+        if (pos.y() >= ruler && pos.y() < annotationLaneTop() && pos.x() >= margin && pos.x() <= width() - right) {
             const auto ids = displayedLanes();
             const int rowIndex = (pos.y() - ruler) / row;
             if (rowIndex < ids.size()) {

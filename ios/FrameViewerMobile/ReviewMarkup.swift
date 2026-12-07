@@ -2,21 +2,8 @@ import SwiftUI
 import UIKit
 
 enum MarkupTool: String, CaseIterable, Identifiable {
-    case view, pen, text
+    case view, pen, text, eraser
     var id: Self { self }
-}
-
-extension PencilDocument {
-    mutating func undoLast(at frame: Int) {
-        edit(frame: frame) { marks in
-            let lastIndex = marks.strokes.count + (marks.texts?.count ?? 0) - 1
-            if marks.texts?.last?.index == lastIndex {
-                marks.texts?.removeLast()
-            } else if !marks.strokes.isEmpty {
-                marks.strokes.removeLast()
-            }
-        }
-    }
 }
 
 private struct MarkupGeometry: Equatable {
@@ -64,17 +51,9 @@ struct ReviewMarkup: View {
     let fontSize: Double
     let showGhosts: Bool
     let onBegin: () -> Void
-    let onChange: (PencilDocument) -> Void
+    let onAdd: (Int, CGSize, PencilMark) -> Void
+    let onErase: (Int, Int) -> Void
     @State private var placement: TextPlacement?
-
-    private func commit(reference: CGSize, edit: (inout PencilDocument) -> Void) {
-        var document = review.scene.annotations ?? .blank
-        if document.referenceSize == nil || document.frames.isEmpty {
-            document.referenceSize = [reference.width, reference.height]
-        }
-        edit(&document)
-        onChange(document)
-    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -86,14 +65,12 @@ struct ReviewMarkup: View {
                 MarkupSurface(document: document, project: review.id, frame: frame, tool: tool, geometry: geometry,
                               color: color, width: width, showGhosts: showGhosts, onBegin: onBegin,
                               onStroke: { stroke in
-                    commit(reference: geometry.reference) { marks in
-                        marks.color = stroke.color
-                        marks.width = stroke.width
-                        marks.edit(frame: frame) { $0.strokes.append(stroke) }
-                    }
+                    onAdd(frame, geometry.reference, .stroke(stroke))
                 }, onText: { point in
                     placement = TextPlacement(project: review.id, frame: frame, reference: geometry.reference,
                                               point: point, color: color, fontSize: fontSize)
+                }, onErase: { index in
+                    onErase(frame, index)
                 })
                 .allowsHitTesting(tool != .view)
                 Color.clear.frame(width: 1, height: 1)
@@ -102,17 +79,9 @@ struct ReviewMarkup: View {
                         MarkupTextEditor(onCancel: { placement = nil }, onSave: { text in
                             guard placement?.id == draft.id, draft.project == review.id,
                                   draft.frame == frame, tool == .text else { return }
-                            commit(reference: draft.reference) { marks in
-                                marks.color = draft.color
-                                marks.font_size = draft.fontSize
-                                marks.edit(frame: draft.frame) { layer in
-                                    let index = layer.strokes.count + (layer.texts?.count ?? 0)
-                                    let mark = PencilText(index: index, x: draft.point.x, y: draft.point.y,
-                                                          color: draft.color, font_size: draft.fontSize, text: text)
-                                    if layer.texts == nil { layer.texts = [] }
-                                    layer.texts?.append(mark)
-                                }
-                            }
+                            let mark = PencilText(index: 0, x: draft.point.x, y: draft.point.y,
+                                                  color: draft.color, font_size: draft.fontSize, text: text)
+                            onAdd(draft.frame, draft.reference, .text(mark))
                             placement = nil
                         })
                         .presentationCompactAdaptation(.popover)
@@ -174,6 +143,7 @@ private struct MarkupSurface: UIViewRepresentable {
     let onBegin: () -> Void
     let onStroke: (PencilStroke) -> Void
     let onText: (CGPoint) -> Void
+    let onErase: (Int) -> Void
 
     func makeUIView(context: Context) -> InkView { InkView() }
     func updateUIView(_ view: InkView, context: Context) { view.surface = self }
@@ -183,12 +153,13 @@ private struct MarkupSurface: UIViewRepresentable {
             didSet {
                 if oldValue?.project != surface?.project || oldValue?.frame != surface?.frame ||
                    oldValue?.tool != surface?.tool || oldValue?.geometry != surface?.geometry { cancel() }
-                penContact.isEnabled = surface?.tool == .pen
+                penContact.isEnabled = surface?.tool == .pen || surface?.tool == .eraser
                 setNeedsDisplay()
             }
         }
         private let preview = CAShapeLayer()
         private let penContact = UILongPressGestureRecognizer()
+        private static let textFont = UIFont.systemFont(ofSize: 64)
         private var touch: UITouch?
         private var path = CGMutablePath()
         private var points: [Double] = []
@@ -291,15 +262,66 @@ private struct MarkupSurface: UIViewRepresentable {
         }
 
         private func draw(_ text: PencilText, in ctx: CGContext) {
+            let font = Self.textFont
+            let scale = text.font_size / font.pointSize
             ctx.saveGState()
             ctx.translateBy(x: text.x, y: text.y)
-            ctx.scaleBy(x: text.font_size / 64, y: text.font_size / 64)
-            let font = UIFont.systemFont(ofSize: 64)
+            ctx.scaleBy(x: scale, y: scale)
             let style: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(reviewHex: text.color)]
             for (i, line) in text.text.components(separatedBy: "\n").enumerated() {
                 (line as NSString).draw(at: CGPoint(x: 0, y: CGFloat(i) * font.lineHeight), withAttributes: style)
             }
             ctx.restoreGState()
+        }
+
+        private func hitMark(at point: CGPoint, surface: MarkupSurface) -> Int? {
+            guard let frame = surface.document.frames.first(where: { $0.frame == surface.frame }) else { return nil }
+            let tolerance = 8 / surface.geometry.scale
+            let texts = frame.texts ?? []
+            var textIndex = texts.count - 1
+            var strokeIndex = frame.strokes.count - 1
+            for index in (0..<frame.markCount).reversed() {
+                if textIndex >= 0 && texts[textIndex].index == index {
+                    if hits(texts[textIndex], at: point, tolerance: tolerance) { return index }
+                    textIndex -= 1
+                } else {
+                    if hits(frame.strokes[strokeIndex], at: point, tolerance: tolerance) { return index }
+                    strokeIndex -= 1
+                }
+            }
+            return nil
+        }
+
+        private func hits(_ text: PencilText, at point: CGPoint, tolerance: CGFloat) -> Bool {
+            let font = Self.textFont
+            let scale = text.font_size / font.pointSize
+            for (index, line) in text.text.components(separatedBy: "\n").enumerated() where !line.isEmpty {
+                let width = (line as NSString).size(withAttributes: [.font: font]).width * scale
+                let height = font.lineHeight * scale
+                let bounds = CGRect(x: text.x, y: text.y + CGFloat(index) * height, width: width, height: height)
+                if bounds.insetBy(dx: -tolerance, dy: -tolerance).contains(point) { return true }
+            }
+            return false
+        }
+
+        private func hits(_ stroke: PencilStroke, at point: CGPoint, tolerance: CGFloat) -> Bool {
+            let points = stroke.points
+            guard points.count >= 2 else { return false }
+            let radius = CGFloat(stroke.width / 2) + tolerance
+            var start = CGPoint(x: points[0], y: points[1])
+            if hypot(point.x - start.x, point.y - start.y) <= radius { return true }
+            for i in stride(from: 2, to: points.count - 1, by: 2) {
+                let end = CGPoint(x: points[i], y: points[i + 1])
+                let dx = end.x - start.x, dy = end.y - start.y
+                let lengthSquared = dx * dx + dy * dy
+                if lengthSquared > 0 {
+                    let projection = ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared
+                    let along = min(1, max(0, projection))
+                    if hypot(point.x - start.x - along * dx, point.y - start.y - along * dy) <= radius { return true }
+                }
+                start = end
+            }
+            return false
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -329,13 +351,14 @@ private struct MarkupSurface: UIViewRepresentable {
                 let p = sample.location(in: self)
                 if p == lastPoint { continue }
                 lastPoint = p
-                if surface.tool == .text {
-                    if hypot(p.x - firstPoint.x, p.y - firstPoint.y) > 12 { cancel(); return }
-                } else {
+                if surface.tool == .pen {
                     let reference = surface.geometry.referencePoint(p)
                     points.append(reference.x)
                     points.append(reference.y)
                     path.addLine(to: p)
+                } else if hypot(p.x - firstPoint.x, p.y - firstPoint.y) > 12 {
+                    cancel()
+                    return
                 }
             }
             if surface.tool == .pen && points.count > 2 {
@@ -356,7 +379,11 @@ private struct MarkupSurface: UIViewRepresentable {
             } else {
                 let anchor = surface.geometry.referencePoint(firstPoint)
                 cancel()
-                if surface.tool == .text { surface.onText(anchor) }
+                if surface.tool == .text {
+                    surface.onText(anchor)
+                } else if surface.tool == .eraser, let index = hitMark(at: anchor, surface: surface) {
+                    surface.onErase(index)
+                }
             }
         }
 

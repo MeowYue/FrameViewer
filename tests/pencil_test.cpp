@@ -1,5 +1,6 @@
 #include "app/ReviewWindow.h"
 #include "app/Theme.h"
+#include "app/Timeline.h"
 #include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
@@ -37,8 +38,8 @@ void stroke(VideoCanvas &canvas, QPoint start, QPoint end) {
         send(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
     send(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
 }
-QColor sample(VideoCanvas &canvas, QPoint pos) {
-    const QImage image = canvas.grab().toImage();
+QColor sample(QWidget &widget, QPoint pos) {
+    const QImage image = widget.grab().toImage();
     return image.pixelColor(qRound(pos.x() * image.devicePixelRatio()),
                             qRound(pos.y() * image.devicePixelRatio()));
 }
@@ -128,6 +129,83 @@ void checkTextAndRemoteDrawing(ReviewWindow &w, VideoCanvas &canvas, const QStri
     check(meta["has_ghosts"].toBool() && !meta["has_text"].toBool() &&
           meta["layers"].toArray()[0].toObject()["texts"].toArray()[0].toObject()["text"] == literal &&
           canvas.captureFrame(true) != canvas.captureFrame(false), "neighbor text missing from ghost layer");
+}
+
+void checkEraseUndoAndTimeline(ReviewWindow &w, VideoCanvas &canvas, const QString &project) {
+    w.activateWindow();
+    QApplication::setActiveWindow(&w);
+    canvas.setFocus();
+    auto &timeline = *field<Timeline>(w, "timeline");
+    auto &tool = *field<QComboBox>(w, "pencilMarkType");
+    auto &undo = *field<QAbstractButton>(w, "viewportPencilUndo");
+    const int eraser = tool.findText("橡皮擦");
+    check(eraser >= 0 && tool.isVisible(), "eraser is missing from the Pencil Inspector");
+    constexpr int frame = 16;
+    const QPoint marker(qRound(35. + frame * (timeline.width() - 51.) / w.lastFrame()), timeline.height() - 29);
+    seek(w, frame + 1);
+    const QColor emptyMarker = sample(timeline, marker);
+    seek(w, frame);
+    tool.setCurrentIndex(0);
+    const QPoint center(canvas.width() / 2, canvas.height() / 2);
+    stroke(canvas, center - QPoint(65, 0), center + QPoint(65, 0));
+    stroke(canvas, center - QPoint(0, 32), center + QPoint(0, 32));
+    const auto marks = w.scene().annotations.frames.value(frame);
+    check(marks.size() == 2, "fixture did not draw two intersecting strokes");
+    seek(w, frame + 1);
+    check(sample(timeline, marker) != emptyMarker, "annotated frame was missing its timeline mark");
+
+    QTest::keyClick(w.windowHandle(), Qt::Key_E);
+    check(canvas.tool() == ViewportTool::Pencil && tool.currentIndex() == 0, "E changed the annotation tool");
+    tool.setCurrentIndex(eraser);
+    stroke(canvas, center, center);
+    check(w.scene().annotations.frames.value(frame).size() == 2 &&
+          !w.scene().annotations.frames.contains(frame + 1), "eraser changed a neighboring ghost frame");
+    QTest::mouseClick(&timeline, Qt::LeftButton, {}, marker);
+    check(w.currentFrame() == frame, "clicking the annotation marker did not select its frame");
+    seek(w, frame);
+    stroke(canvas, center - QPoint(0, 32), center + QPoint(0, 32));
+    check(w.scene().annotations.frames.value(frame).size() == 2, "dragging accidentally erased a stroke");
+    stroke(canvas, center, center);
+    const auto remaining = w.scene().annotations.frames.value(frame);
+    check(remaining.size() == 1 && std::get<PencilStroke>(remaining.first()).points ==
+              std::get<PencilStroke>(marks.first()).points, "eraser did not remove exactly the topmost whole stroke");
+    undo.click();
+    const auto restored = w.scene().annotations.frames.value(frame);
+    check(restored.size() == 2 && std::get<PencilStroke>(restored.last()).points ==
+              std::get<PencilStroke>(marks.last()).points, "toolbar undo did not restore the erased stroke in place");
+
+    stroke(canvas, center, center);
+    stroke(canvas, center, center);
+    check(!w.scene().annotations.frames.contains(frame) && undo.isEnabled(),
+          "the last erase left a mark or could not be undone");
+    seek(w, frame + 1);
+    check(sample(timeline, marker) == emptyMarker && !undo.isEnabled(),
+          "erase left a timeline marker or leaked undo history to another frame");
+    seek(w, frame);
+    QTest::keyClick(w.windowHandle(), Qt::Key_A);
+    undo.setFocus(Qt::OtherFocusReason);
+    QTest::keySequence(&undo, QKeySequence(QKeySequence::Undo));
+    check(w.scene().annotations.frames.value(frame).size() == 1,
+          "Undo shortcut outside the canvas or Pencil tool did not restore a stroke");
+    QTest::keySequence(&undo, QKeySequence(QKeySequence::Undo));
+    check(w.scene().annotations.frames.value(frame).size() == 2, "repeated undo lost an erased stroke");
+    seek(w, frame + 1);
+    check(sample(timeline, marker) != emptyMarker, "Undo did not restore the timeline marker");
+
+    const int textFrame = 8;
+    seek(w, textFrame);
+    QTest::keyClick(w.windowHandle(), Qt::Key_B);
+    check(canvas.tool() == ViewportTool::Pencil && tool.currentIndex() == 0, "B did not return to drawing");
+    tool.setCurrentIndex(eraser);
+    const auto text = std::get<PencilText>(w.scene().annotations.frames.value(textFrame).first());
+    const auto imagePoint = canvas.referenceToImage(canvas.size()).map(text.position + QPointF(14, 9));
+    stroke(canvas, imagePoint.toPoint(), imagePoint.toPoint());
+    check(!w.scene().annotations.frames.contains(textFrame), "eraser missed the text block");
+    QString error;
+    check(w.writeProject(project, error) && w.openProject(project, error), "edited annotations could not reopen");
+    seek(w, frame + 1);
+    check(!w.scene().annotations.frames.contains(textFrame) && sample(timeline, marker) != emptyMarker,
+          "reopening lost the removed mark or the remaining timeline marker");
 }
 
 void run(const QString &fixture, const QString &dir) {
@@ -221,6 +299,7 @@ void run(const QString &fixture, const QString &dir) {
     QTest::keyClick(w.windowHandle(), Qt::Key_V);
     check(cv.tool() == ViewportTool::Transform, "V failed to restore transform");
     checkTextAndRemoteDrawing(w, cv, project);
+    checkEraseUndoAndTimeline(w, cv, project);
 }
 } // namespace
 int main(int argc, char **argv) {

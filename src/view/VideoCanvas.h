@@ -51,6 +51,7 @@ public:
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
     void setPencilTextMode(bool textMode);
+    void setPencilEraserMode(bool eraserMode);
     QSizeF pencilReferenceSize() const;
     QTransform referenceToImage(QSize imageSize) const;
     bool gestureActive() const;
@@ -80,6 +81,7 @@ signals:
     void pencilPressed();
     void textPlaced(int frame, const QSizeF &referenceSize, const QPointF &position);
     void strokeFinished(int frame, const QSizeF &referenceSize, const PencilStroke &stroke);
+    void annotationEraseRequested(int frame, int index);
     void sourcePicked(int projectIndex);
     void sourceTransformChanged(int projectIndex, const ClipTransform &transform);
     void mixChanged(double mix);

@@ -5,6 +5,7 @@
 #include "media/FrameCache.h"
 #include "view/VideoCanvas.h"
 #include <QElapsedTimer>
+#include <QHash>
 #include <QTimer>
 #include <array>
 #include <functional>
@@ -76,6 +77,11 @@ class ReviewWindow final : public DisplayWindow {
     int m_scrubStartFrame = 0;
     int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
     std::optional<int> m_annotationFrame;
+    struct PencilEdit {
+        qsizetype index;
+        std::optional<PencilMark> erased;
+    };
+    QHash<int, QVector<PencilEdit>> m_pencilHistory;
     std::shared_ptr<FrameCachePool> m_cachePool;
     QVector<quint64> m_cacheVersions;
     quint64 cacheProjectId() const { return quint64(quintptr(this)); }
@@ -92,12 +98,12 @@ class ReviewWindow final : public DisplayWindow {
     QListWidget *m_list{};
     QComboBox *m_reference{}, *m_fps{}, *m_speed{};
     QSpinBox *m_frame{}, *m_in{}, *m_out{}, *m_offset{}, *m_anchor{};
-    QComboBox *m_offsetMode{};
+    QComboBox *m_offsetMode{}, *m_pencilMarkType{};
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
     QPushButton *m_frameUnit{}, *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
-    QPushButton *m_pencilColor{}, *m_pencilUndo{};
+    QPushButton *m_pencilColor{}, *m_pencilUndo{}, *m_viewportPencilUndo{};
     QDoubleSpinBox *m_pencilWidth{}, *m_fontSize{};
     QCheckBox *m_ghosting{};
     QSpinBox *m_ghostBefore{}, *m_ghostAfter{};
@@ -130,11 +136,14 @@ class ReviewWindow final : public DisplayWindow {
     void select(int index);
     int editorIndex() const { return m_editReference ? m_scene.reference : m_scene.primary; }
     void setTool(ViewportTool tool);
+    void selectPencil();
     QWidget *buildPencilInspector();
     void syncPencilControls();
+    void syncAnnotationDisplay();
     void appendAnnotation(int frame, const QSizeF &reference, PencilMark mark);
+    void eraseAnnotation(int frame, int index);
     void updatePencilUndo();
-    void undoPencilStroke();
+    void undoAnnotation();
     void updateTransformFields();
     void applyTransform(int index, const ClipTransform &transform);
     void removeSelected();

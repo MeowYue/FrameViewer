@@ -92,7 +92,14 @@ private struct ReviewPictures: View {
 }
 
 struct ReviewPlayer: View {
+    private enum MarkupUndo {
+        case added(index: Int)
+        case erased(index: Int, mark: PencilMark)
+    }
+
     @State private var review: ReviewProject
+    @State private var markupHistory: [Int: [MarkupUndo]] = [:]
+    @State private var markedFrameNumbers: [Int]
     @StateObject private var timeline = ReviewTimeline()
     @State private var tool: MarkupTool = .view
     @State private var brush = "#ffffc445"
@@ -112,6 +119,7 @@ struct ReviewPlayer: View {
 
     init(project: ReviewProject, onSend: @escaping (ReviewProject) -> Void) {
         _review = State(initialValue: project)
+        _markedFrameNumbers = State(initialValue: project.scene.annotations?.markedFrames ?? [])
         if let marks = project.scene.annotations {
             _brush = State(initialValue: marks.color)
             _lineWidth = State(initialValue: marks.width)
@@ -290,7 +298,7 @@ struct ReviewPlayer: View {
                     ReviewPictures(timeline: timeline, scene: review.scene, canvas: size)
                     ReviewMarkup(review: review, frame: timeline.frame, tool: tool, color: brush, width: lineWidth,
                                  fontSize: fontSize, showGhosts: ghosts, onBegin: { timeline.seek(timeline.frame) },
-                                 onChange: save)
+                                 onAdd: addMarkup, onErase: eraseMarkup)
                     if tool == .view {
                         Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 4)
                             .onChanged { value in
@@ -333,6 +341,7 @@ struct ReviewPlayer: View {
             Slider(value: Binding(get: { Double(timeline.frame) }, set: { timeline.seek(Int($0.rounded())) }),
                    in: Double(timeline.first)...Double(max(timeline.first + 1, timeline.last)), step: 1)
                 .accessibilityLabel("工程时间线").disabled(timeline.loading || timeline.last <= timeline.first)
+            MarkupFrameBand(first: timeline.first, last: timeline.last, frames: markedFrameNumbers).equatable()
             ReviewSpeedBand(first: timeline.first, last: timeline.last,
                             ranges: review.scene.playbackSpeed.ranges, edit: editSpeed,
                             editCurrent: { editSpeed(timeline.frame...timeline.frame) })
@@ -374,10 +383,23 @@ struct ReviewPlayer: View {
     private var markupControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("批注").font(.headline).accessibilityIdentifier("review.tools")
-            HStack(spacing: 2) {
-                toolButton(.view, "查看", "hand.point.up.left")
-                toolButton(.pen, "画笔", "pencil.tip")
-                toolButton(.text, "文字", "text.bubble")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 2) {
+                    toolButton(.view, "查看", "hand.point.up.left")
+                    toolButton(.pen, "画笔", "pencil.tip")
+                    toolButton(.text, "文字", "text.bubble")
+                    toolButton(.eraser, "橡皮擦", "eraser")
+                }
+                VStack(spacing: 2) {
+                    HStack(spacing: 2) {
+                        toolButton(.view, "查看", "hand.point.up.left")
+                        toolButton(.pen, "画笔", "pencil.tip")
+                    }
+                    HStack(spacing: 2) {
+                        toolButton(.text, "文字", "text.bubble")
+                        toolButton(.eraser, "橡皮擦", "eraser")
+                    }
+                }
             }
             Button { styleSheet = true } label: {
                 HStack(spacing: 8) {
@@ -388,25 +410,22 @@ struct ReviewPlayer: View {
                     Image(systemName: "chevron.forward").font(.caption)
                 }.frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).font(.subheadline)
-            Button {
-                guard var doc = review.scene.annotations else { return }
-                doc.undoLast(at: timeline.frame)
-                save(doc)
-            } label: {
+            Button(action: undoMarkup) {
                 Label("撤销本帧批注", systemImage: "arrow.uturn.backward").frame(minHeight: 44)
-            }.font(.subheadline).accessibilityLabel("撤销本帧最后一条批注")
-                .disabled(!(review.scene.annotations?.frames.contains { $0.frame == timeline.frame } ?? false))
+            }
+                .font(.subheadline).accessibilityIdentifier("review.undoMarkup")
+                .accessibilityHint("撤销在此帧添加或擦除的批注")
+                .disabled(markupHistory[timeline.frame]?.last == nil && !markedFrameNumbers.contains(timeline.frame))
         }
     }
 
     @ViewBuilder private var markedFrames: some View {
-        let marked = (review.scene.annotations?.frames ?? []).map(\.frame).sorted()
-        if !marked.isEmpty {
+        if !markedFrameNumbers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("已批注帧").font(.subheadline.weight(.semibold))
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 4) {
-                        ForEach(marked, id: \.self) { frame in
+                        ForEach(markedFrameNumbers, id: \.self) { frame in
                             Button { timeline.seek(frame) } label: {
                                 Text(String(frame)).font(.subheadline.monospacedDigit())
                                     .padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
@@ -440,8 +459,61 @@ struct ReviewPlayer: View {
         timeline.apply(speed: speed)
     }
 
-    private func save(_ document: PencilDocument) {
-        do { review = try review.saving(document) } catch { self.error = error.localizedDescription }
+    private func persistMarkup(_ document: PencilDocument) -> Bool {
+        do {
+            review = try review.saving(document)
+            markedFrameNumbers = document.markedFrames
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    private func addMarkup(frame: Int, reference: CGSize, mark: PencilMark) {
+        var document = review.scene.annotations ?? .blank
+        if document.referenceSize == nil { document.referenceSize = [reference.width, reference.height] }
+        switch mark {
+        case .stroke(let stroke):
+            document.color = stroke.color
+            document.width = stroke.width
+        case .text(let text):
+            document.color = text.color
+            document.font_size = text.font_size
+        }
+        var index = 0
+        document.edit(frame: frame) { layer in
+            index = layer.markCount
+            layer.insertMark(mark, at: index)
+        }
+        if persistMarkup(document) { markupHistory[frame, default: []].append(.added(index: index)) }
+    }
+
+    private func eraseMarkup(frame: Int, index: Int) {
+        guard var document = review.scene.annotations else { return }
+        var removed: PencilMark?
+        document.edit(frame: frame) { removed = $0.removeMark(at: index) }
+        if let removed, persistMarkup(document) {
+            markupHistory[frame, default: []].append(.erased(index: index, mark: removed))
+        }
+    }
+
+    private func undoMarkup() {
+        guard var document = review.scene.annotations else { return }
+        let frame = timeline.frame
+        timeline.stop()
+        let edit = markupHistory[frame]?.last
+        document.edit(frame: frame) { layer in
+            switch edit {
+            case .added(let index): _ = layer.removeMark(at: index)
+            case .erased(let index, let mark): layer.insertMark(mark, at: index)
+            case nil: _ = layer.removeMark(at: layer.markCount - 1)
+            }
+        }
+        if persistMarkup(document), edit != nil {
+            markupHistory[frame]?.removeLast()
+            if markupHistory[frame]?.isEmpty == true { markupHistory[frame] = nil }
+        }
     }
 
     private func toolButton(_ choice: MarkupTool, _ title: String, _ icon: String) -> some View {
@@ -453,7 +525,7 @@ struct ReviewPlayer: View {
                 Image(systemName: icon)
                 Text(title).font(.caption.weight(.medium))
             }
-            .frame(maxWidth: .infinity, minHeight: 48)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 48)
             .foregroundStyle(tool == choice ? Palette.accent : Palette.ink)
             .background(tool == choice ? Palette.wash : .clear, in: RoundedRectangle(cornerRadius: 9))
             .contentShape(Rectangle())
@@ -462,6 +534,42 @@ struct ReviewPlayer: View {
             .accessibilityIdentifier("review.tool." + title)
     }
 
+}
+
+private struct MarkupFrameBand: View, Equatable {
+    let first, last: Int
+    let frames: [Int]
+
+    var body: some View {
+        Group {
+            if frames.isEmpty {
+                Color.clear.accessibilityHidden(true)
+            } else {
+                band
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("批注时间线")
+                    .accessibilityValue("\(frames.count) 个批注帧")
+                    .accessibilityIdentifier("review.annotationBand")
+            }
+        }
+        .frame(height: 7)
+        .allowsHitTesting(false)
+    }
+
+    private var band: some View {
+        Canvas { context, size in
+            let inset = min(14, size.width / 4)
+            let width = size.width - inset * 2
+            let duration = Double(max(1, last - first))
+            var path = Path()
+            for frame in frames where frame >= first && frame <= last {
+                let x = inset + width * Double(frame - first) / duration
+                path.addRoundedRect(in: CGRect(x: x - 1.5, y: 1, width: 3, height: 5),
+                                    cornerSize: CGSize(width: 1, height: 1))
+            }
+            context.fill(path, with: .color(Color(red: 0.45, green: 0.31, blue: 0.63)))
+        }
+    }
 }
 
 extension UIColor {

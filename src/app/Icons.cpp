@@ -48,6 +48,14 @@ QIcon icon(Glyph kind, QColor color, int size) {
         poly({{4, 20}, {5, 15}, {16, 4}, {20, 8}, {9, 19}, {4, 20}}, false);
         line(13, 7, 17, 11);
         break;
+    case Glyph::Undo: {
+        poly({{9, 4}, {4, 9}, {9, 14}}, false);
+        QPainterPath path(QPointF(4, 9));
+        path.lineTo(14, 9);
+        path.cubicTo(21, 9, 21, 19, 14, 19);
+        p.drawPath(path);
+        break;
+    }
     case Glyph::Brand:
         p.setPen(QPen(color, 2.4, Qt::SolidLine, Qt::SquareCap));
         poly({{3, 17}, {3, 5}, {17, 5}}, false);

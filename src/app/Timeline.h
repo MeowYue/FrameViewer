@@ -17,6 +17,7 @@ class Timeline final : public QWidget {
     void setExtent(int first, int last, QVector<Lane> lanes, int selected);
     void setFrame(int frame);
     void setReadyRanges(QVector<QVector<Lane>> ranges);
+    void setAnnotationFrames(QVector<int> frames);
     void resetView();
     void setSpeedRanges(const QVector<SpeedRange> &ranges);
     void clearSpeedSelection();
@@ -46,6 +47,7 @@ class Timeline final : public QWidget {
     double m_left = 0, m_span = 1;
     QVector<Lane> m_lanes;
     QVector<QVector<Lane>> m_ready;
+    QVector<int> m_annotationFrames;
     QVector<SpeedRange> m_speeds;
     std::optional<Lane> m_selection;
     int m_selectionAnchor = 0;
@@ -55,6 +57,8 @@ class Timeline final : public QWidget {
     QVector<int> displayedLanes() const;
     int frameForX(double x) const;
     double xForFrame(double f) const;
+    int annotationLaneTop() const;
+    std::optional<int> annotationAt(const QPointF &pos) const;
     int speedLaneTop() const;
     QRectF rangeRect(int first, int last, int y, int height) const;
     QRectF speedRect(int first, int last) const;
