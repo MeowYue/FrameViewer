@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QHostAddress>
+#include <QHostInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkProxy>
@@ -25,6 +26,30 @@ QString configPath() {
     auto folder = qEnvironmentVariable("FRAMEVIEWER_PROFILE_DIR");
     if (folder.isEmpty()) folder = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
     return QDir(folder).filePath("review-exchange.json");
+}
+QString computerName() {
+    const auto name = QHostInfo::localHostName().trimmed();
+    return name.isEmpty() ? QStringLiteral("FrameViewer") : name.left(160);
+}
+bool validName(const QString &name) {
+    return !name.isEmpty() && name.size() <= 160 &&
+           std::none_of(name.cbegin(), name.cend(), [](QChar c) { return c.category() == QChar::Other_Control; });
+}
+QString loadDeviceId() {
+    const auto dir = QFileInfo(configPath()).absoluteDir();
+    const auto path = dir.filePath("review-receiver-id");
+    QFile existing(path);
+    if (existing.exists()) {
+        if (!existing.open(QIODevice::ReadOnly) || existing.size() > 128) return {};
+        const auto id = QUuid(QString::fromLatin1(existing.readAll().trimmed()));
+        return id.isNull() ? QString() : id.toString(QUuid::WithoutBraces);
+    }
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QSaveFile file(path);
+    const auto bytes = id.toLatin1();
+    if (!dir.mkpath(".") || !file.open(QIODevice::WriteOnly) ||
+        file.write(bytes) != bytes.size() || !file.commit()) return {};
+    return id;
 }
 QString requestError(int status) {
     if (status == 401 || status == 403) return QStringLiteral("服务器拒绝了授权，请检查交换令牌。");
@@ -63,12 +88,15 @@ bool validExchangeToken(const QByteArray &token) {
 
 ReviewExchange::ReviewExchange(ReviewInbox &inbox) : m_inbox(inbox) {
     activeReceiver = this;
+    m_name = computerName();
     m_network.setProxy(QNetworkProxy::NoProxy);
     m_poll.setSingleShot(true);
     connect(&m_poll, &QTimer::timeout, this, &ReviewExchange::poll);
     m_environment = qEnvironmentVariableIsSet("FRAMEVIEWER_EXCHANGE_URL") ||
                     qEnvironmentVariableIsSet("FRAMEVIEWER_EXCHANGE_TOKEN");
     if (m_environment) {
+        const auto overrideName = qEnvironmentVariable("FRAMEVIEWER_EXCHANGE_NAME").trimmed();
+        if (!overrideName.isEmpty()) m_name = overrideName;
         apply(true, exchangeOrigin(qEnvironmentVariable("FRAMEVIEWER_EXCHANGE_URL")),
               qgetenv("FRAMEVIEWER_EXCHANGE_TOKEN"));
         return;
@@ -80,6 +108,8 @@ ReviewExchange::ReviewExchange(ReviewInbox &inbox) : m_inbox(inbox) {
         return;
     }
     const auto config = QJsonDocument::fromJson(file.readAll()).object();
+    const auto savedName = config["display_name"].toString().trimmed();
+    if (!savedName.isEmpty()) m_name = savedName;
     apply(config["enabled"].toBool(), exchangeOrigin(config["address"].toString()),
           config["token"].toString().toUtf8());
 }
@@ -90,7 +120,7 @@ ReviewExchange::~ReviewExchange() {
 }
 ReviewExchange *ReviewExchange::instance() { return activeReceiver; }
 
-bool ReviewExchange::configure(bool enabled, const QString &address, const QByteArray &token, QString &error) {
+bool ReviewExchange::configure(bool enabled, const QString &address, const QByteArray &token, const QString &name, QString &error) {
     if (m_environment) { error = "交换服务器连接由启动环境设置。"; return false; }
     const auto origin = exchangeOrigin(address);
     if ((enabled || !address.trimmed().isEmpty()) && origin.isEmpty()) {
@@ -101,16 +131,19 @@ bool ReviewExchange::configure(bool enabled, const QString &address, const QByte
         error = "请输入有效的交换服务器令牌。";
         return false;
     }
+    const auto chosen = name.trimmed().isEmpty() ? computerName() : name.trimmed().normalized(QString::NormalizationForm_C);
+    if (!validName(chosen)) { error = "接收端名称需为 1 至 160 个字符，且不能包含控制字符。"; return false; }
     const auto path = configPath();
     QSaveFile file(path);
     const auto data = QJsonDocument(QJsonObject{{"enabled", enabled}, {"address", origin.toString()},
-                                                {"token", QString::fromUtf8(token)}}).toJson(QJsonDocument::Compact);
+                                                {"display_name", chosen}, {"token", QString::fromUtf8(token)}}).toJson(QJsonDocument::Compact);
     if (!QDir().mkpath(QFileInfo(path).absolutePath()) || !file.open(QIODevice::WriteOnly) ||
         !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
         file.write(data) != data.size() || !file.commit()) {
         error = "无法保存交换服务器配置。";
         return false;
     }
+    m_name = chosen;
     apply(enabled, origin, token);
     return true;
 }
@@ -121,9 +154,13 @@ void ReviewExchange::apply(bool enabled, const QUrl &origin, const QByteArray &t
     m_token = token;
     m_enabled = enabled;
     m_ip.clear();
+    m_named = false;
     m_backoff = 2000;
     if (!enabled) { setStatus("未启用"); return; }
     if (origin.isEmpty() || !validExchangeToken(token)) { setStatus("交换服务器地址或令牌无效。"); return; }
+    if (!validName(m_name)) { setStatus("接收端名称无效。"); return; }
+    m_deviceId = loadDeviceId();
+    if (m_deviceId.isEmpty()) { setStatus("无法读取或保存本机审阅标识，请检查配置目录。"); return; }
     setStatus("正在连接服务器…");
     m_poll.start(0);
 }
@@ -149,7 +186,7 @@ void ReviewExchange::setStatus(const QString &message) {
 }
 void ReviewExchange::idle(int delay) {
     m_backoff = 2000;
-    setStatus("已连接，等待审阅");
+    setStatus(m_named ? "已连接，可按电脑名收件" : "已连接，此服务器只支持按 IP 收件");
     m_poll.start(delay);
 }
 void ReviewExchange::retry(const QString &message) {
@@ -163,6 +200,8 @@ QNetworkRequest ReviewExchange::request(const QString &path) const {
     url.setPath(path);
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", "Bearer " + m_token);
+    req.setRawHeader("FrameViewer-Receiver-Id", m_deviceId.toLatin1());
+    req.setRawHeader("FrameViewer-Receiver-Name", m_name.toUtf8().toBase64());
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
@@ -198,6 +237,7 @@ void ReviewExchange::poll() {
     jsonRequest("/v1/whoami", false, [this](int, const QJsonObject &body) {
         const QHostAddress address(body["ip"].toString());
         if (address.isNull()) { retry("服务器未返回有效的目标机 IP。"); return; }
+        m_named = body["receiver_id"].toString() == m_deviceId;
         m_ip = address.toString();
         emit statusChanged();
         nextReview();

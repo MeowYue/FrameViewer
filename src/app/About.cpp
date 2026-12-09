@@ -62,6 +62,11 @@ QWidget *exchangeSettings(ReviewExchange &exchange) {
     address->setObjectName("exchangeAddress");
     address->setPlaceholderText("192.168.1.10 或 https://192.168.1.10:8443");
     form->addRow("服务器地址", address);
+    auto *name = new QLineEdit(exchange.displayName());
+    name->setObjectName("exchangeDisplayName");
+    name->setMaxLength(160);
+    name->setPlaceholderText("留空使用本机电脑名");
+    form->addRow("接收端名称", name);
     auto *token = new QLineEdit(QString::fromUtf8(exchange.token()));
     token->setObjectName("exchangeToken");
     token->setEchoMode(QLineEdit::Password);
@@ -85,7 +90,7 @@ QWidget *exchangeSettings(ReviewExchange &exchange) {
     ipRow->addWidget(ip, 1);
     ipRow->addWidget(copy);
     form->addRow("本机收件 IP", ipRow);
-    auto *hint = new QLabel("将本机收件 IP 提供给发送方。播放器上线后会领取服务器为这个 IP 暂存的审阅。");
+    auto *hint = new QLabel("发送方可在交换服务器上按名称选择这台电脑。播放器离线期间收到的审阅会在下次连接时取回。");
     hint->setWordWrap(true);
     form->addRow(hint);
     auto update = [&exchange, ip, status, copy] {
@@ -98,19 +103,22 @@ QWidget *exchangeSettings(ReviewExchange &exchange) {
     QObject::connect(copy, &QPushButton::clicked, ip, [ip] {
         QApplication::clipboard()->setText(ip->text());
     });
-    QObject::connect(apply, &QPushButton::clicked, page, [&exchange, enabled, address, token, status] {
+    QObject::connect(apply, &QPushButton::clicked, page, [&exchange, enabled, address, token, name, status] {
         QString error;
-        if (!exchange.configure(enabled->isChecked(), address->text(), token->text().toUtf8(), error))
+        if (!exchange.configure(enabled->isChecked(), address->text(), token->text().toUtf8(), name->text(), error))
             status->setText(error);
-        else
+        else {
             address->setText(exchange.origin().toString());
+            name->setText(exchange.displayName());
+        }
     });
     if (exchange.environmentConfigured()) {
         enabled->setEnabled(false);
         address->setReadOnly(true);
         token->setReadOnly(true);
+        name->setReadOnly(true);
         apply->setEnabled(false);
-        hint->setText("当前连接由启动环境设置。将本机收件 IP 提供给发送方。");
+        hint->setText("当前连接由启动环境设置。可通过 FRAMEVIEWER_EXCHANGE_NAME 指定接收端名称。");
     }
     return page;
 }

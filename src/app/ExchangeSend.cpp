@@ -25,7 +25,7 @@ QJsonObject failure(const QString &message) {
 
 class Delivery final : public QObject {
 public:
-    Delivery(QObject &owner, QUrl origin, QByteArray token, QString target, QString title, QString requestId, Done done)
+    Delivery(QObject &owner, QUrl origin, QByteArray token, QJsonObject target, QString title, QString requestId, Done done)
         : QObject(&owner), origin(std::move(origin)), token(std::move(token)), target(std::move(target)),
           title(std::move(title)), requestId(std::move(requestId)), done(std::move(done)) {
         network.setProxy(QNetworkProxy::NoProxy);
@@ -57,7 +57,8 @@ public:
 private:
     const QUrl origin;
     const QByteArray token;
-    const QString target, title, requestId;
+    const QJsonObject target;
+    const QString title, requestId;
     Done done;
     QThread *worker = nullptr;
     QTemporaryDir folder;
@@ -69,8 +70,12 @@ private:
         deleteLater();
     }
     void finish(const QString &reviewId, const QString &status) {
-        done({{"ok", true}, {"result", QJsonObject{{"review_id", reviewId}, {"request_id", requestId},
-              {"status", status}, {"target_ip", target}, {"size_bytes", package.size()}}}});
+        auto receipt = target;
+        receipt.insert("review_id", reviewId);
+        receipt.insert("request_id", requestId);
+        receipt.insert("status", status);
+        receipt.insert("size_bytes", package.size());
+        done({{"ok", true}, {"result", receipt}});
         deleteLater();
     }
     QNetworkRequest request(const QString &path, const QByteArray &type) const {
@@ -128,7 +133,10 @@ private:
         });
     }
     void reserve() {
-        QJsonObject args{{"title", title}, {"target_ip", target}, {"size_bytes", package.size()}, {"request_id", requestId}};
+        auto args = target;
+        args.insert("title", title);
+        args.insert("size_bytes", package.size());
+        args.insert("request_id", requestId);
         QJsonObject call{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
                          {"params", QJsonObject{{"name", "submit_review"}, {"arguments", args}}}};
         auto req = request("/mcp", "application/json");
@@ -165,29 +173,75 @@ private:
         });
     }
 };
+
+struct Connection { QUrl origin; QByteArray token; };
+QString exchangeConnection(const QJsonObject &args, Connection &c) {
+    auto *configured = ReviewExchange::instance();
+    if (args.contains("server_ip")) c.origin = exchangeOrigin(args.value("server_ip").toString());
+    else if (configured) c.origin = configured->origin();
+    if (!c.origin.isValid() || c.origin.host().isEmpty())
+        return "Supply the IP or HTTP(S) origin of the exchange server.";
+    if (args.contains("server_token")) c.token = args.value("server_token").toString().toUtf8();
+    else if (configured && configured->origin() == c.origin) c.token = configured->token();
+    if (!validExchangeToken(c.token)) return "Supply a valid exchange token or configure this server in About.";
+    return {};
+}
+}
+
+void listExchangeReceivers(QObject &owner, const QJsonObject &args, Done done) {
+    Connection c;
+    const auto error = exchangeConnection(args, c);
+    if (!error.isEmpty()) { done(failure(error)); return; }
+    c.origin.setPath("/v1/receivers");
+    auto *network = new QNetworkAccessManager(&owner);
+    network->setProxy(QNetworkProxy::NoProxy);
+    QNetworkRequest req(c.origin);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    req.setTransferTimeout(15000);
+    req.setRawHeader("Authorization", "Bearer " + c.token);
+    req.setRawHeader("Accept", "application/json");
+    auto *reply = network->get(req);
+    constexpr qint64 limit = 8 * 1024 * 1024;
+    reply->setReadBufferSize(limit + 1);
+    QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply] {
+        if (reply->bytesAvailable() > limit) reply->abort();
+    });
+    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, network, done = std::move(done)] {
+        const auto code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        network->deleteLater();
+        if (reply->error() != QNetworkReply::NoError || code != 200 || reply->bytesAvailable() > limit) {
+            done(failure(code == 404 ? QStringLiteral("Update the exchange server to enable receiver discovery.")
+                                     : QString("Cannot list exchange receivers (HTTP %1).").arg(code)));
+            return;
+        }
+        const auto body = QJsonDocument::fromJson(reply->readAll()).object();
+        if (!body["receivers"].isArray()) { done(failure("Invalid receiver directory.")); return; }
+        done({{"ok", true}, {"result", body}});
+    });
 }
 
 void sendExchangeReview(QObject &owner, const Scene &scene, const QString &name, const QJsonObject &args, Done done) {
-    const auto origin = exchangeOrigin(args.value("server_ip").toString());
-    if (!origin.isValid() || origin.host().isEmpty()) {
-        done(failure("Supply the IP or HTTP(S) origin of the exchange server.")); return;
+    Connection c;
+    const auto error = exchangeConnection(args, c);
+    if (!error.isEmpty()) { done(failure(error)); return; }
+    if (args.contains("target_ip") == args.contains("target_id")) {
+        done(failure("Choose exactly one target_id from list_receivers or one target_ip.")); return;
     }
-    const auto tokenText = args.value("server_token").toString();
-    auto token = tokenText.toUtf8();
-    if (!args.contains("server_token")) {
-        auto *configured = ReviewExchange::instance();
-        if (configured && configured->origin() == origin) token = configured->token();
-    }
-    if (!validExchangeToken(token)) {
-        done(failure("Supply a valid exchange token or configure this server in About.")); return;
-    }
-    QHostAddress target(args.value("target_ip").toString());
-    bool mapsToIPv4 = false;
-    const auto ipv4 = target.toIPv4Address(&mapsToIPv4);
-    if (mapsToIPv4 && target.scopeId().isEmpty()) target.setAddress(ipv4);
-    if (target.isNull() || target.isMulticast() || target.isBroadcast() || target == QHostAddress::Any ||
-        target == QHostAddress::AnyIPv4 || target == QHostAddress::AnyIPv6 || !target.scopeId().isEmpty()) {
-        done(failure("Supply one unicast target IP address.")); return;
+    QJsonObject target;
+    if (args.contains("target_id")) {
+        const auto id = QUuid(args.value("target_id").toString());
+        if (id.isNull()) { done(failure("Choose a valid receiver_id from list_receivers.")); return; }
+        target.insert("target_id", id.toString(QUuid::WithoutBraces));
+    } else {
+        QHostAddress ip(args.value("target_ip").toString());
+        bool mapsToIPv4 = false;
+        const auto ipv4 = ip.toIPv4Address(&mapsToIPv4);
+        if (mapsToIPv4 && ip.scopeId().isEmpty()) ip.setAddress(ipv4);
+        if (ip.isNull() || ip.isMulticast() || ip.isBroadcast() || ip == QHostAddress::Any ||
+            ip == QHostAddress::AnyIPv4 || ip == QHostAddress::AnyIPv6 || !ip.scopeId().isEmpty()) {
+            done(failure("Supply one unicast target IP address.")); return;
+        }
+        target.insert("target_ip", ip.toString());
     }
     const auto title = args.contains("title") ? args.value("title").toString().trimmed() : name;
     if (title.isEmpty() || title.size() > 256) { done(failure("Supply a title of 1 to 256 characters.")); return; }
@@ -201,7 +255,7 @@ void sendExchangeReview(QObject &owner, const Scene &scene, const QString &name,
     }
     const QUuid uuid = args.contains("request_id") ? QUuid(args.value("request_id").toString()) : QUuid::createUuid();
     if (uuid.isNull()) { done(failure("Supply a valid nonzero request_id UUID.")); return; }
-    auto *delivery = new Delivery(owner, origin, token, target.toString(), title, uuid.toString(QUuid::WithoutBraces),
+    auto *delivery = new Delivery(owner, c.origin, c.token, target, title, uuid.toString(QUuid::WithoutBraces),
                                   std::move(done));
     delivery->start(std::move(snapshot));
 }

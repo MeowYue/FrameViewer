@@ -74,6 +74,8 @@ class ReviewWindow final : public DisplayWindow {
     bool m_suggestRenamedPath = false;
     bool m_dirty = false, m_followRate = true, m_updating = false, m_renderDirty = true;
     bool m_editReference = false;
+    int m_isolatedSource = -1; // Per-tab viewing state, independent of the saved comparison.
+    bool m_fitPending = false;
     int m_scrubStartFrame = 0;
     int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
     std::optional<int> m_annotationFrame;
@@ -93,6 +95,7 @@ class ReviewWindow final : public DisplayWindow {
     Timeline *m_timeline{};
     QStackedWidget *m_stack{}, *m_inspectorPages{};
     QWidget *m_inspector{}, *m_pairPanel{}, *m_sizing{}, *m_errorPanel{};
+    QWidget *m_timingEdit{};
     QLabel *m_project{}, *m_trackCount{}, *m_spec{}, *m_srcFrame{}, *m_status{}, *m_cache{}, *m_range{},
         *m_mixText{}, *m_error{};
     QListWidget *m_list{};
@@ -102,6 +105,10 @@ class ReviewWindow final : public DisplayWindow {
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
     QPushButton *m_frameUnit{}, *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
+    QPushButton *m_isolate{}, *m_fitSource{};
+    QWidget *m_manipulators{};
+    std::array<QPushButton *, 4> m_transformHandles{};
+    void syncTransformTools();
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
     QPushButton *m_pencilColor{}, *m_pencilUndo{}, *m_viewportPencilUndo{};
     QDoubleSpinBox *m_pencilWidth{}, *m_fontSize{};
@@ -134,7 +141,9 @@ class ReviewWindow final : public DisplayWindow {
     bool allowReplace();
     void newProject();
     void select(int index);
-    int editorIndex() const { return m_editReference ? m_scene.reference : m_scene.primary; }
+    int editorIndex() const { return m_isolatedSource >= 0 ? m_isolatedSource : (m_editReference ? m_scene.reference : m_scene.primary); }
+    void setIsolation(int index);
+    void fitSelection();
     void setTool(ViewportTool tool);
     void selectPencil();
     QWidget *buildPencilInspector();
@@ -183,6 +192,7 @@ class ReviewWindow final : public DisplayWindow {
     bool updateMetadata();
     bool present();
     void invalidate();
+    QVector<int> layoutIndices() const;
     QVector<int> visibleIndices() const;
     int sourceFrame(int index, int frame) const;
     int displayFrame(int index, int frame) const;

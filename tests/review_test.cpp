@@ -16,6 +16,8 @@
 #include <QFileInfo>
 #include <QHelpEvent>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -648,8 +650,11 @@ void checkViewportTransform(ReviewWindow &window) {
     const QPointF delta(-24, 12), moved = tileCenter + delta;
     leftDrag(*canvas, tileCenter, moved);
     require(window.scene().primary == 3 && list->currentRow() == 3, "Tile selection missed bottom right clip");
-    leftDrag(*canvas, moved, moved - QPointF(160, 0), Qt::ShiftModifier);
-    leftDrag(*canvas, moved, moved + QPointF(31, 0), Qt::ControlModifier);
+    QTest::keyClick(canvas, Qt::Key_R);
+    leftDrag(*canvas, moved, moved - QPointF(160, 0));
+    QTest::keyClick(canvas, Qt::Key_E);
+    leftDrag(*canvas, moved, moved + QPointF(31, 0));
+    QTest::keyClick(canvas, Qt::Key_W);
     const auto &transform = window.scene().clips[3].transform;
     require(control<QDoubleSpinBox>(window, "transformRotation")->value() == 31. &&
             control<QDoubleSpinBox>(window, "transformScale")->value() == 50. &&
@@ -794,13 +799,84 @@ void checkTransformedPixels() {
         edited = value;
         canvas.setSourceTransform(index, value);
     });
-    leftDrag(canvas, {51, 1}, {125.5, 75.5});
+    canvas.setTransformMode(TransformMode::Scale);
+    leftDrag(canvas, {254, 150}, {227, 150});
     require(std::abs(edited.scale - .5) < .005 && edited.translation.isNull() && edited.rotation == 0,
-            "Dragging a corner halfway to the center should halve the size without shifting the image");
-    // On the half-size square the top rotation handle is 20 px below the top edge.
-    leftDrag(canvas, {200, 95}, {255, 150});
+            "R radial drag should halve size around the pivot");
+    canvas.setTransformMode(TransformMode::Rotate);
+    leftDrag(canvas, {238, 150}, {200, 188});
     require(std::abs(edited.rotation - 90) < .01 && std::abs(edited.scale - .5) < .005,
-            "Dragging the rotation handle clockwise did not turn the image around its center");
+            "E ring drag did not rotate the image around its center");
+
+    auto clean = [&] {
+        canvas.setTool(ViewportTool::Scrub);
+        const auto shot = canvas.captureFrame(false);
+        canvas.setTool(ViewportTool::Transform);
+        return shot;
+    };
+    const auto beforePivot = clean();
+    canvas.togglePivotEdit();
+    const QPointF pivot(227, 138);
+    leftDrag(canvas, {200, 150}, pivot);
+    const QPointF ringPoint(27, 27);
+    leftDrag(canvas, pivot + ringPoint, pivot + QPointF(-27, 27));
+    canvas.togglePivotEdit();
+    require(!canvas.pivotEditing() && std::abs(edited.pivotAngle - 90) < .001 &&
+            QLineF(edited.pivot, QPointF(-12./150., -27./150.)).length() < 1.e-6,
+            "D did not move and orient a pivot on a rotated and scaled image");
+    require(beforePivot == clean(), "Editing the pivot changed actual video pixels");
+    canvas.setTransformMode(TransformMode::Move);
+    leftDrag(canvas, pivot - QPointF(32, 0), pivot - QPointF(52, -16));
+    require(std::abs(edited.translation.x() * canvas.width() + 20.) < .001 &&
+            std::abs(edited.translation.y()) < 1.e-8, "W axis constraint ignored the edited pivot orientation");
+    const auto relocated = pivot - QPointF(20, 0);
+    // Color bands run vertically after the quarter turn. The boundary 10.5 px
+    // right of the relocated pivot must move to 21 px right at double scale.
+    canvas.setTransformMode(TransformMode::Scale);
+    leftDrag(canvas, relocated - QPointF(54, 0), relocated - QPointF(108, 0));
+    require(std::abs(edited.scale - 1.) < .001, "Scaling about the edited pivot failed");
+    const auto afterScale = clean();
+    auto pixel = [&](int x, int y) {
+        return afterScale.pixelColor(x * afterScale.width() / canvas.width(), y * afterScale.height() / canvas.height()).rgb();
+    };
+    require(pixel(int(relocated.x()) + 12, int(relocated.y())) == QColor(Qt::red).rgb() &&
+            pixel(int(relocated.x()) + 27, int(relocated.y())) == QColor(Qt::yellow).rgb(),
+            "Scaled image did not keep the edited pivot stationary");
+
+    Scene saved, reopened;
+    QTemporaryDir temp;
+    saved.clips.push_back(ClipSettings{});
+    saved.clips.back().path = temp.filePath("source.png");
+    saved.clips.back().transform = edited;
+    QString error;
+    auto project = temp.filePath("pivot.frameview");
+    require(saveScene(project, saved, error) && loadScene(project, reopened, error) &&
+            reopened.clips[0].transform == edited, "Project round-trip lost the pivot position or orientation");
+
+    QFile file(project);
+    require(file.open(QIODevice::ReadOnly), "Could not read test project");
+    const auto original = QJsonDocument::fromJson(file.readAll()).object();
+    for (const auto key : {"pivot", "pivotAnchor"}) {
+        auto doc = original;
+        auto clips = doc["clips"].toArray();
+        auto clip = clips[0].toObject();
+        auto placement = clip["transform"].toObject();
+        placement.insert(key, QJsonArray{0., 1.e300});
+        clip.insert("transform", placement);
+        clips.replace(0, clip); doc.insert("clips", clips);
+        require(!readSceneDocument(doc, project, reopened, error), "Extreme project pivot reached renderer geometry");
+    }
+
+    canvas.setMode(CompareMode::Tiles);
+    foreground.transform = {};
+    canvas.setSources({background, foreground});
+    canvas.setSelectedSource(0);
+    canvas.togglePivotEdit();
+    int writes = 0;
+    QObject::connect(&canvas, &VideoCanvas::sourceTransformChanged, [&](int, const ClipTransform &) { ++writes; });
+    leftDrag(canvas, {300, 145}, {320, 160});
+    require(!canvas.pivotEditing() && writes == 0, "Selecting a second clip during pivot edit moved it or its pivot");
+
 }
 
 void checkTooltip(ReviewWindow &window) {

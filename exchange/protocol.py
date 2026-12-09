@@ -8,7 +8,7 @@ from storage import Problem, PACKAGE_LIMIT
 
 LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26']
 CURRENT = '2026-07-28'
-INFO = {'name': 'frameviewer-exchange', 'version': '1.1'}
+INFO = {'name': 'frameviewer-exchange', 'version': '1.2'}
 CAPABILITIES = {'tools': {}, 'resources': {}}
 ROOT = Path(__file__).resolve().parent.parent
 PARTS = {
@@ -19,7 +19,8 @@ PARTS = {
 BASE_URI = 'frameviewer://review/'
 INSTRUCTIONS = (
     'Use get_review_kit or resources/list and resources/read for the complete .frameviewpkg wire format, '
-    'manifest schema, and ready-to-run Python client. Send to the IP the receiver sees from /v1/whoami on '
+    'manifest schema, and ready-to-run Python client. Call list_receivers, show the machines and online status, '
+    'and choose target_id by the recipient’s computer name. For unnamed legacy receivers use the observed IP on '
     'this server. Call submit_review then PUT the original package bytes to upload_path on this same '
     'HTTP origin with the same Bearer credential. An offline receiver collects the package later. '
     'A queued receipt confirms server storage; delivered confirms acceptance by the destination viewer. '
@@ -36,17 +37,24 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {'part': {'type': 'string', 'enum': list(PARTS),
                                                                 'default': 'format'}}, 'additionalProperties': False},
      'annotations': {'readOnlyHint': True, 'openWorldHint': False}},
+    {'name': 'list_receivers',
+     'description': 'List known review computers, including offline recipients. Show display_name, IP and online status. '
+                    'Use the selected receiver_id as target_id. A legacy receiver has a null ID and name; use its IP.',
+     'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+     'annotations': {'readOnlyHint': True, 'openWorldHint': False}},
     {'name': 'submit_review',
-     'description': ('Reserve a durable delivery addressed by target_ip. The package format and Python packer are '
+     'description': ('Reserve a durable delivery addressed by target_id from list_receivers or by legacy target_ip. The package format and Python packer are '
                      'available with get_review_kit. PUT raw .frameviewpkg bytes on this same server using upload_path, '
                      'Authorization: Bearer, Content-Length and application/octet-stream. Supply a stable UUID '
                      'request_id to retry. A queued or delivered receipt means the upload previously succeeded.'),
      'inputSchema': {'type': 'object', 'properties': {
+         'target_id': {'type': 'string', 'format': 'uuid', 'description': 'Stable receiver_id from list_receivers.'},
          'target_ip': {'type': 'string', 'description': 'IPv4 or IPv6 as observed by the exchange.'},
          'title': {'type': 'string', 'minLength': 1, 'maxLength': 256},
          'size_bytes': {'type': 'integer', 'minimum': 1, 'maximum': PACKAGE_LIMIT},
          'request_id': {'type': 'string', 'format': 'uuid'}},
-         'required': ['target_ip', 'title', 'size_bytes'], 'additionalProperties': False},
+         'required': ['title', 'size_bytes'], 'oneOf': [{'required': ['target_id']}, {'required': ['target_ip']}],
+         'additionalProperties': False},
      'annotations': {'openWorldHint': True}},
 ]
 
@@ -144,6 +152,10 @@ def handle(message, headers, spool, peer=None):
                 if set(args) - {'part'}:
                     raise Problem(400, 'Unknown kit argument.')
                 result = tool_text(kit(args.get('part', 'format')))
+            elif name == 'list_receivers':
+                if args:
+                    raise Problem(400, 'list_receivers takes no arguments.')
+                result = tool_text(json.dumps(spool.list_receivers(), ensure_ascii=False))
             elif name == 'submit_review':
                 result = tool_text(json.dumps(spool.reserve(args, peer=peer), ensure_ascii=False))
             else:

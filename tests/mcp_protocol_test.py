@@ -202,7 +202,9 @@ def check_pencil_modes(client, marks):
 
 
 def check_transforms(client):
-    identity = {"x_percent": 0, "y_percent": 0, "rotation_degrees": 0, "scale_percent": 100}
+    identity = {"x_percent": 0, "y_percent": 0, "rotation_degrees": 0, "scale_percent": 100,
+                "pivot_x_percent": 0, "pivot_y_percent": 0, "pivot_angle_degrees": 0,
+                "pivot_anchor_x_percent": 0, "pivot_anchor_y_percent": 0}
     pencil, center, _ = capture(client, 37)
     before = client.text("get_state")
     assert [clip["transform"] for clip in before["clips"]] == [identity, identity]
@@ -246,6 +248,13 @@ def check_transforms(client):
 
     client.text("set_transforms", clips=[{"index": 0, "x_percent": 0}, {"index": 1, "x_percent": 0}])
     capture(client, 37)
+    fields = {"pivot_x_percent": -25, "pivot_y_percent": 12.5, "pivot_angle_degrees": 45}
+    edited = client.text("set_transforms", clips=[{"index": 0, **fields}])
+    assert edited["clips"][0]["transform"] == dict(identity, pivot_anchor_x_percent=-25, pivot_anchor_y_percent=12.5, **fields)
+    # A pivot-only edit on a restored clip must not move any sampled video pixels.
+    _, after_pivot, _ = capture(client, 37)
+    check_color(after_pivot, center)
+    client.text("set_transforms", clips=[{"index": 0, **identity}])
 
 
 def check_tab_workflow(client, folder, original, project, legacy, marks):
@@ -357,6 +366,35 @@ def check_review_delivery(client, work, source_clip):
     assert restored != media and restored.read_bytes() == media.read_bytes()
 
 
+def check_still_review(client, work, movie):
+    tab = client.text("new_tab", activate=False)["tab_id"]
+    plate = work / "美术参考.png"
+    def chunk(tag, payload):
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload))
+    color = bytes((205, 41, 109))
+    plate.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                      chunk(b"IHDR", struct.pack(">2I5B", 16, 16, 8, 2, 0, 0, 0)) +
+                      chunk(b"IDAT", zlib.compress((b"\0" + color * 16) * 16)) + chunk(b"IEND", b""))
+    client.text("add_media", tab_id=tab, paths=[str(plate), str(movie)])
+    def verify(target):
+        for frame in (0, 38, 7):
+            result = client.call("capture_viewport", {"tab_id": target, "frame": frame, "max_width": 192})
+            assert not result.get("isError"), result
+            _, _, pixels = inspect_png(base64.b64decode(result["content"][1]["data"]))
+            check_color(pixels[0], tuple(color))
+            state = client.text("get_state", tab_id=target)
+            still, video = state["clips"]
+            assert still["still_image"] and still["frame_count"] == 1 and still["source_frame"] == 0
+            assert not video["still_image"] and video["source_frame"] == frame and state["fps"] == 60
+    verify(tab)
+    pkg = work / "picture-review.frameviewpkg"
+    client.text("save_project", tab_id=tab, path=str(pkg))
+    client.text("close_tab", tab_id=tab)
+    plate.unlink()
+    loaded = client.text("open_project", path=str(pkg))
+    verify(loaded["tab_id"])
+
+
 def run(player, media, work, native=False):
     ready = work / "http-ready.json"
     token = secrets.token_urlsafe(32)
@@ -394,11 +432,13 @@ def run(player, media, work, native=False):
         assert {"get_state", "add_media", "open_project", "set_compare", "set_transforms",
                 "seek_frame", "capture_viewport", "list_tabs", "new_tab", "switch_tab", "close_tab",
                 "remove_media", "reload_media", "save_project", "list_annotations", "rename_tab",
-                "add_text_annotation", "add_stroke_annotation", "submit_review", "send_review", "get_review_kit"} == names
+                "add_text_annotation", "add_stroke_annotation", "submit_review", "send_review", "list_receivers", "get_review_kit"} == names
         transform_schema = next(t["inputSchema"] for t in listing if t["name"] == "set_transforms")
         assert transform_schema["required"] == ["clips"]
         item = transform_schema["properties"]["clips"]["items"]
-        assert set(item["properties"]) == {"index", "x_percent", "y_percent", "rotation_degrees", "scale_percent"}
+        assert set(item["properties"]) == {"index", "x_percent", "y_percent", "rotation_degrees", "scale_percent",
+                                            "pivot_x_percent", "pivot_y_percent", "pivot_angle_degrees",
+                                            "pivot_anchor_x_percent", "pivot_anchor_y_percent"}
         schema = next(t["inputSchema"] for t in listing if t["name"] == "capture_viewport")
         pencil_option = schema["properties"]["grease_pencil"]
         assert pencil_option["type"] == "string" and pencil_option["default"] == "overlay"
@@ -456,6 +496,7 @@ def run(player, media, work, native=False):
         check_annotation_tools(client, work, inspect_png)
         check_review_delivery(client, work, media / "frame60.mp4")
         check_single_instance(client, player, env, work, app.pid)
+        check_still_review(client, work, media / "frame60.mp4")
     finally:
         app.kill()
         app.wait(timeout=10)

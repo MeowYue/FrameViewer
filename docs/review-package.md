@@ -11,10 +11,11 @@
 ```sh
 python3 frameviewer_review.py pack shot.frameview -o shot.frameviewpkg
 python3 frameviewer_review.py pack blocking.mp4 spline.mov --title "走路 · 第三版" --note "请看第 31 帧的手腕弧线" --fps 60 -o walk.frameviewpkg
-python3 frameviewer_review.py send walk.frameviewpkg --server 192.168.1.20 --target 192.168.1.42 --title "请看第 31 帧"
+python3 frameviewer_review.py receivers --server 192.168.1.20
+python3 frameviewer_review.py send walk.frameviewpkg --server 192.168.1.20 --target-id RECEIVER_UUID --title "请看第 31 帧"
 ```
 
-Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--fps` 可配置小数帧率。打包已有工程时沿用它的帧率、布局和标注。处理已经压缩的 MP4、MOV 等大文件时，可在 `pack` 命令后加 `--store`，直接分块拷贝并校验原片，跳过尝试再次压缩的时间。在终端交互发送时输入服务器 token，或通过环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN`、参数 `--token-file 私有文件路径` 提供。返回 JSON 中的 `review_id` 可用于核对服务器记录。相同包体和发送参数重试时可固定 `--request-id UUID`。Python 代码也可直接调用 `pack_review(inputs, output, title=..., fps=..., store=...)` 和 `send_review(package, server, target_ip, token, title=..., request_id=...)`。
+Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--fps` 可配置小数帧率。打包已有工程时沿用它的帧率、布局和标注。处理已经压缩的 MP4、MOV 等大文件时，可在 `pack` 命令后加 `--store`，直接分块拷贝并校验原片，跳过尝试再次压缩的时间。在终端交互发送时输入服务器 token，或通过环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN`、参数 `--token-file 私有文件路径` 提供。返回 JSON 中的 `review_id` 可用于核对服务器记录。相同包体和发送参数重试时可固定 `--request-id UUID`。Python 代码也可直接调用 `pack_review(inputs, output, title=..., fps=..., store=...)` 、`list_receivers(server, token)` 和 `send_review(package, server, token=token, target_id=receiver_uuid, request_id=...)`。旧版 IP 投递继续使用 `--target IP`。
 
 ## 文件布局
 
@@ -81,7 +82,7 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 | `offset` | 整数 0 | 入点所在的**绝对工程帧**，范围 ±100000000。相对时间线起点的 UI 偏移等于 `offset - timelineStart` |
 | `phaseSeconds` | 数值 0 | 入点源时间到首个工程采样时刻的小数秒差，范围 `0 ≤ phaseSeconds < 1/fps` |
 | `crop` | 四个非负整数，默认全 0 | 以原素材像素为单位，依次裁左、上、右、下 |
-| `transform` | 对象，默认恒等变换 | `x`、`y` 各默认 0，单位分别是整个视口宽、高的倍数，向右、向下为正，各限 ±10000。`rotation` 默认 0，绕裁后画面中心顺时针旋转，单位度。`scale` 默认 1，范围 0.01–100。例如 `x: 0.5` 平移半个视口，`scale: 0.8` 等于 Inspector 的 80% |
+| `transform` | 对象，默认恒等变换 | `x`、`y` 各默认 0，单位分别是整个视口宽、高的倍数，向右、向下为正，各限 ±10000。`rotation` 默认 0，绕轴心顺时针旋转，单位度。`scale` 默认 1，范围 0.01–100。例如 `x: 0.5` 平移半个视口，`scale: 0.8` 等于 Inspector 的 80%。可选的 `pivot` 和 `pivotAnchor` 都是二元数组，以裁后画面中心为原点，两轴单位均为裁后画面宽度。`pivot` 指旋转和缩放前的局部轴心，默认 `[0,0]`。`pivotAnchor` 指变换后的轴心（不含 `x/y` 平移），缺省时取 `pivot`。`pivotAngle` 为操纵轴相对于素材的顺时针角度，默认 0，仅改变操纵器方向 |
 
 ## 逐帧文字与笔划
 
@@ -123,16 +124,16 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 ## 交付协议
 
 - **播放器直连**　向目标播放器的 `/mcp` 调用 `submit_review`，传 `title`、准确的包文件字节数 `size_bytes`。再用播放器 token 向同一源的返回路径 PUT 包体。
-- **交换服务器**　向交换服务器的 `/mcp` 调用 `submit_review`，传 `target_ip`、`title`、`size_bytes`，可带幂等 UUID `request_id`。成功结果的 `content[0].text` 是 JSON，含 `review_id`、`method: "PUT"`、`upload_path`。向同一服务器的上传路径 PUT **原始二进制**，设置 `Authorization: Bearer …`、`Content-Type: application/octet-stream` 及 `Content-Length`。服务器存包，接收端按所连网络的 IP 领取并在完成本地校验、持久化后确认。
-- **直接调用发送端播放器 MCP**　使用 `send_review` 发送标签中的工程快照，指定 `server_ip`、`server_token`、`target_ip`，必要时加 `tab_id`。已在播放器配置同一服务器的 token 时可省略 `server_token`。
+- **交换服务器**　向交换服务器的 `/mcp` 调用 `submit_review`，先用 `list_receivers` 查询，再传 `target_id`、`title`、`size_bytes`。兼容旧客户端时也可用 `target_ip` 代替 `target_id`，可带幂等 UUID `request_id`。成功结果的 `content[0].text` 是 JSON，含 `review_id`、`method: "PUT"`、`upload_path`。向同一服务器的上传路径 PUT **原始二进制**，设置 `Authorization: Bearer …`、`Content-Type: application/octet-stream` 及 `Content-Length`。服务器存包，接收端按设备 ID 或旧版 IP 队列领取并在完成本地校验、持久化后确认。
+- **直接调用发送端播放器 MCP**　使用 `send_review` 发送标签中的工程快照，指定 `server_ip`、`server_token` 和选中的 `target_id`（或 `target_ip`），必要时加 `tab_id`。已在播放器配置同一服务器的 token 时可省略 `server_token`。
 
-服务器 IP 可写裸地址（默认 HTTP 端口 45782）、`IP:端口` 或显式 HTTP(S) 地址。示例中的 IP 须换成实际地址。目标 IP 应为交换服务器直接观察到的接收端地址。接收机可在配置连接后查看这个地址，或从接收机用服务器 token 请求 `GET /v1/whoami`。在共享 NAT 后需要为各接收机提供独立可路由地址，例如每台机器的 VPN 地址。服务端验证用的 token 只发给选定服务器，传输经可信局域网、加密 VPN 或 HTTPS。
+服务器 IP 可写裸地址（默认 HTTP 端口 45782）、`IP:端口` 或显式 HTTP(S) 地址。示例中的 IP 须换成实际地址。目标 IP 应为交换服务器直接观察到的接收端地址。接收机可在配置连接后查看这个地址，或从接收机用服务器 token 请求 `GET /v1/whoami`。旧版 IP 投递在共享 NAT 后需要为各接收机提供独立可路由地址，例如每台机器的 VPN 地址。服务端验证用的 token 只发给选定服务器，传输经可信局域网、加密 VPN 或 HTTPS。
 
 接收时，播放器先显示传输进度，完成清单、素材及工程校验后保存为未读条目。接收目录保留原包、可打开的工程和原片。打开条目后单独记录已读状态。
 
 ## 读取审阅者的现场批注
 
-iPhone / iPad 可以按指定桌面 IP 在交换服务器上只读镜像原包。领取不改变桌面的收件状态。手机在本地保存逐帧笔迹和原始文字，发回时把更新的工程和原片作为新的审阅包提交给制作端 IP。服务端以 UTC Unix 秒记录每次提交的 `submitted_at`。桌面与手机各自按本地时区显示。[镜像列表、分页及下载接口](https://github.com/MeowYue/FrameViewer/blob/codex/ios-review-mirror/exchange/README.md)
+iPhone / iPad 可以按指定桌面 IP 在交换服务器上只读镜像原包。领取不改变桌面的收件状态。手机在本地保存逐帧笔迹和原始文字，发回时把更新的工程和原片作为新的审阅包提交给制作端 IP。服务端以 UTC Unix 秒记录每次提交的 `submitted_at`。桌面与手机各自按本地时区显示。[镜像列表、分页及下载接口](https://github.com/MeowYue/FrameViewer/blob/main/exchange/README.md)
 
 收到“查看审阅结果”的要求时，制作端 Agent 应连接**审阅端播放器**的 MCP。使用审阅机「关于 → MCP 连接」中的局域网或 VPN URL（默认端口 `45781`），以及同一页的播放器访问令牌。交换服务器的 URL 和令牌用于离线投递，状态 `delivered` 仅表示审阅包已进入收件列表。
 

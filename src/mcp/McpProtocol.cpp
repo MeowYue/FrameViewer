@@ -43,7 +43,7 @@ const QString instructions = QStringLiteral(
     "project playback speeds, set_compare and set_transforms for layout, list_annotations for marked frames, and capture_viewport "
     "for the image and Grease Pencil text and stroke data. File paths belong to the connected viewer. "
     "For store-and-forward delivery, call send_review on the source viewer with the exchange server IP, "
-    "its bearer token and target IP. The server holds the package until the recipient confirms receipt. "
+    "its bearer token and target_id from list_receivers (or a legacy target_ip). The server holds the package until the recipient confirms receipt. "
     "To read live feedback after delivery, connect directly to the running reviewer's viewer using the LAN/VPN URL "
     "and viewer token from its About > MCP Connection. Once the reviewer opens the inbox item, list_tabs, "
     "list_annotations and capture_viewport on that endpoint include completed, unsaved marks. "
@@ -54,7 +54,7 @@ const QString instructions = QStringLiteral(
     "authenticated HTTP origin. Use the bearer credential in the Authorization header only.");
 
 QJsonObject tool(QString name, QString description, QJsonObject properties = {}, QJsonArray required = {}) {
-    if (name != "list_tabs" && name != "new_tab" && name != "submit_review" && name != "get_review_kit")
+    if (name != "list_receivers" && name != "list_tabs" && name != "new_tab" && name != "submit_review" && name != "get_review_kit")
         properties.insert(
             "tab_id",
             QJsonObject{
@@ -63,12 +63,14 @@ QJsonObject tool(QString name, QString description, QJsonObject properties = {},
                 {"description", "Tab identifier from list_tabs. Defaults to the visible tab for project operations."}});
     QJsonObject schema{{"type", "object"}, {"properties", properties}, {"additionalProperties", false}};
     if (!required.isEmpty()) schema.insert("required", required);
+    if (name == "send_review") schema.insert("oneOf", QJsonArray{
+        QJsonObject{{"required", QJsonArray{"target_id"}}}, QJsonObject{{"required", QJsonArray{"target_ip"}}}});
     return {{"name", name},
             {"description", description},
             {"inputSchema", schema},
             {"annotations",
-             QJsonObject{{"readOnlyHint", name == "get_state" || name == "list_tabs" || name == "list_annotations" || name == "get_review_kit"},
-                         {"openWorldHint", name == "send_review"}}}};
+             QJsonObject{{"readOnlyHint", name == "list_receivers" || name == "get_state" || name == "list_tabs" || name == "list_annotations" || name == "get_review_kit"},
+                         {"openWorldHint", name == "send_review" || name == "list_receivers"}}}};
 }
 
 QJsonArray tools() {
@@ -100,7 +102,12 @@ QJsonArray tools() {
                                   "Vertical offset from the clip's layout position, in percent of the full viewport "
                                   "height. Positive moves down.")},
         {"rotation_degrees",
-         numberField(-360, 360, "Clockwise degrees about the cropped image center. A full turn is stored as zero.")},
+         numberField(-360, 360, "Clockwise degrees about the clip pivot. A full turn is stored as zero.")},
+        {"pivot_x_percent", numberField(-1e6, 1e6, "Local horizontal pivot from cropped image center. Both pivot coordinates use percent of unscaled cropped display width; positive x is right. Moving the pivot alone preserves the image.")},
+        {"pivot_y_percent", numberField(-1e6, 1e6, "Local vertical pivot from cropped image center in percent of its width, positive down. For a combined edit the pivot is placed before rotating or scaling.")},
+        {"pivot_anchor_x_percent", numberField(-1e9, 1e9, "Placed pivot X relative to layout center before viewport translation, in percent of cropped display width. Omit anchor fields when moving a pivot interactively; copy both to reproduce get_state exactly.")},
+        {"pivot_anchor_y_percent", numberField(-1e9, 1e9, "Placed pivot Y, same units as pivot_anchor_x_percent. A supplied anchor overrides automatic compensation.")},
+        {"pivot_angle_degrees", numberField(-360, 360, "Clockwise manipulator orientation relative to clip rotation. Changing the axes alone keeps the image still.")},
         {"scale_percent", numberField(1, 10000, "Uniform scale. 100 is the original layout size.")}};
     const QJsonObject transformEdit{{"type", "object"},
                                     {"properties", transformFields},
@@ -126,17 +133,20 @@ QJsonArray tools() {
              "Save the python text as frameviewer_review.py. All three are also listed as MCP resources.",
              {{"part", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"format", "schema", "python"}},
                                    {"default", "format"}}}}),
+        tool("list_receivers", "List known computers on the review exchange with their display name, receiver_id, IP and online status. "
+             "Show the choices before sending to an ambiguous recipient. Omit server_ip and server_token to use the exchange configured in About.",
+             {{"server_ip", QJsonObject{{"type","string"}}}, {"server_token", QJsonObject{{"type","string"}}}}),
         tool("send_review",
              "Package a snapshot of this tab with its original media and send it to an exchange server. The target viewer "
              "can be offline. server_ip accepts a bare IP (default port 45782) or an explicit HTTP(S) IP origin. "
              "Use the exchange's server_token, or configure it in About and omit server_token for the same server. "
-             "target_ip is the recipient's routing IP. Use a stable request_id UUID when retrying the same snapshot. "
+             "Choose exactly one target_id from list_receivers or a legacy target_ip. Use a stable request_id UUID when retrying the same snapshot. "
              "Returns review_id and exchange status after upload. The tab's save path and edits are preserved.",
              {{"server_ip", QJsonObject{{"type","string"}}}, {"server_token", QJsonObject{{"type","string"}}},
-              {"target_ip", QJsonObject{{"type","string"}}}, {"title", QJsonObject{{"type","string"},{"maxLength",256}}},
+              {"target_id", QJsonObject{{"type","string"},{"format","uuid"}}}, {"target_ip", QJsonObject{{"type","string"}}}, {"title", QJsonObject{{"type","string"},{"maxLength",256}}},
               {"note", QJsonObject{{"type","string"},{"maxLength",4096},
                                    {"description","Optional project-wide plain text, up to 4096 UTF-16 code units. Overrides metadata.note only in the submitted snapshot. An empty string clears it."}}},
-              {"request_id", QJsonObject{{"type","string"},{"format","uuid"}}}}, {"server_ip","target_ip"}),
+              {"request_id", QJsonObject{{"type","string"},{"format","uuid"}}}}, {"server_ip"}),
         tool("submit_review",
              "Deliver a review directly to this viewer's inbox. For format, schema and a Python packer use get_review_kit. Save the project "
              "as a .frameviewpkg containing all original videos. Supply its exact file size in bytes and a title. "
@@ -189,7 +199,7 @@ QJsonArray tools() {
              "playback_speed.global is the project multiplier. playback_speed.ranges is a sorted array of "
              "{first, last, rate} with inclusive, nonoverlapping project frames. effective_playback_rate is global "
              "multiplied by the matching local rate, or global alone outside any range."),
-        tool("add_media", "Append local video files to the open review in the given order.",
+        tool("add_media", "Append local videos or still images to the open review in the given order. Still images are held on every project frame.",
              {{"paths", QJsonObject{{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"items", path}}}},
              {"paths"}),
         tool(

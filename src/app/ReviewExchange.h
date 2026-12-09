@@ -21,10 +21,11 @@ public:
     QUrl origin() const { return m_origin; }
     QByteArray token() const { return m_token; }
     QString targetIp() const { return m_ip; }
+    QString displayName() const { return m_name; }
     QString status() const { return m_status; }
     bool enabled() const { return m_enabled; }
     bool environmentConfigured() const { return m_environment; }
-    bool configure(bool enabled, const QString &address, const QByteArray &token, QString &error);
+    bool configure(bool enabled, const QString &address, const QByteArray &token, const QString &name, QString &error);
 
 signals:
     void statusChanged();
@@ -50,7 +51,8 @@ private:
     QString m_transfer;
     QUrl m_origin;
     QByteArray m_token;
-    QString m_ip, m_status;
+    QString m_ip, m_status, m_name, m_deviceId;
+    bool m_named = false;
     int m_backoff = 2000;
     quint64 m_generation = 0;
     bool m_enabled = false;

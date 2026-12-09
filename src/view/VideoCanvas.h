@@ -19,6 +19,7 @@ struct VideoFrame;
 
 enum class CompareMode { Single, Tiles, Wipe, Overlay };
 enum class ViewportTool { Scrub, Transform, Pencil };
+enum class TransformMode { Move, Rotate, Scale };
 enum class GraphicsBackend { Pending, OpenGL, Software };
 
 struct GraphicsInfo {
@@ -61,6 +62,15 @@ public:
     void setTool(ViewportTool tool);
     ViewportTool tool() const;
     void setSelectedSource(int projectIndex);
+    void setIsolatedSource(int projectIndex); // -1 restores the comparison, preserving cell layout.
+    int isolatedSource() const;
+    bool fitSelectedSource();
+    void setZoomKeyDown(bool held);
+    bool zoomKeyDown() const;
+    void setTransformMode(TransformMode mode);
+    TransformMode transformMode() const;
+    void togglePivotEdit();
+    bool pivotEditing() const;
     void setSourceTransform(int projectIndex, const ClipTransform &transform);
     void setMode(CompareMode mode);
     void setMix(double mix);

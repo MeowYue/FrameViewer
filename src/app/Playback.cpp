@@ -74,9 +74,17 @@ bool ReviewWindow::updateMetadata() {
         const int l = qBound(0, c.crop.left(), next.width - 1), t = qBound(0, c.crop.top(), next.height - 1);
         c.crop = {l, t, qBound(0, c.crop.right(), next.width - l - 1),
                   qBound(0, c.crop.bottom(), next.height - t - 1)};
-        if (i == 0 && m_followRate && isValidProjectRate(next.fps)) {
-            m_scene.fps = next.fps;
-            m_followRate = false;
+    }
+    if (m_followRate) {
+        // Preserve import order even when a later source opens first.
+        for (const auto &s : m_sources) {
+            if (!s.info.error.isEmpty() || s.info.stillImage) continue;
+            if (s.info.ready && isValidProjectRate(s.info.fps)) {
+                m_scene.fps = s.info.fps;
+                m_followRate = false;
+                changed = true;
+            }
+            break;
         }
     }
     if (changed) {
@@ -89,6 +97,9 @@ bool ReviewWindow::updateMetadata() {
     return changed;
 }
 QVector<int> ReviewWindow::visibleIndices() const {
+    return m_isolatedSource >= 0 ? QVector<int>{m_isolatedSource} : layoutIndices();
+}
+QVector<int> ReviewWindow::layoutIndices() const {
     QVector<int> ids;
     if (m_sources.empty())
         return ids;
@@ -100,6 +111,8 @@ QVector<int> ReviewWindow::visibleIndices() const {
         if (m_scene.mode >= 2 && m_sources.size() > 1)
             ids.append(m_scene.reference);
     }
+    if (m_isolatedSource >= 0 && !ids.contains(m_isolatedSource))
+        return {m_isolatedSource};
     return ids;
 }
 bool ReviewWindow::present() {
@@ -115,13 +128,19 @@ bool ReviewWindow::present() {
     }
     std::vector<CanvasSource> frames;
     bool ready = true, loading = false;
-    const auto visible = visibleIndices();
+    const auto visible = layoutIndices();
     frames.reserve(visible.size());
     for (int i : visible) {
         auto &s = m_sources[i];
         const auto &c = m_scene.clips[i];
-        int frame = displayFrame(i, m_scene.frame);
         CanvasSource entry;
+        if (m_isolatedSource >= 0 && m_isolatedSource != i) {
+            // Keep the tile geometry stable without waiting for hidden sources to decode.
+            entry.projectIndex = i;
+            frames.push_back(std::move(entry));
+            continue;
+        }
+        int frame = displayFrame(i, m_scene.frame);
         entry.label = sourceTag(i) + "   " + QFileInfo(c.path).completeBaseName();
         entry.projectIndex = i;
         entry.sourceFrame = frame;
@@ -166,6 +185,10 @@ bool ReviewWindow::present() {
         return false;
     }
     m_canvas->setSources(std::move(frames), m_scene.frame, m_direction);
+    if (m_fitPending) {
+        m_fitPending = false;
+        m_canvas->fitSelectedSource();
+    }
     m_presented = m_scene.frame;
     if (m_annotationFrame != m_presented) {
         m_annotationFrame = m_presented;
@@ -277,6 +300,10 @@ void ReviewWindow::updateCacheDisplay() {
         const auto &s = m_sources[i];
         if (!s.info.ready)
             continue;
+        if (s.info.stillImage) {
+            if (s.media->cachedFrames()) lanes[i].append({m_first, m_last});
+            continue;
+        }
         const auto &c = m_scene.clips[i];
         const auto origin = clipStartSeconds(i);
         if (!std::isfinite(origin))
@@ -353,7 +380,7 @@ void ReviewWindow::stopAudio() {
         m_player->pause();
 }
 void ReviewWindow::syncAudio(bool force) {
-    int i = m_scene.primary;
+    int i = m_isolatedSource >= 0 ? m_isolatedSource : m_scene.primary;
     if (m_direction != 1 || !m_scene.sound || !source(i) || !m_sources[i].info.hasAudio || m_renderDirty ||
         m_scene.frame < m_scene.clips[i].offset || m_scene.frame > endFrame(i) ||
         !std::isfinite(clipStartSeconds(i))) {

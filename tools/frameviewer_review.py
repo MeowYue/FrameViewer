@@ -131,12 +131,12 @@ def _write_asset(out, path, stamp, store):
 
 
 def pack_review(inputs, output, *, title=None, note=None, fps=None, store=False):
-    """Pack one .frameview or an ordered sequence of movies. Return the output Path."""
+    """Pack one .frameview or an ordered sequence of videos or still images. Return the output Path."""
     if isinstance(inputs, (str, os.PathLike)):
         inputs = [inputs]
     paths = [Path(item).absolute() for item in inputs]
     if not paths:
-        raise ValueError("Provide a project or at least one movie.")
+        raise ValueError("Provide a project or at least one media file.")
     project = paths[0] if paths[0].suffix.lower() == ".frameview" else None
     if project is not None:
         if len(paths) != 1 or fps is not None:
@@ -148,7 +148,7 @@ def pack_review(inputs, output, *, title=None, note=None, fps=None, store=False)
         base = project.parent
     else:
         if any(p.suffix.lower() in (".frameview", ".frameviewpkg") for p in paths):
-            raise ValueError("Supply movies or a single .frameview scene. Use send for an existing package.")
+            raise ValueError("Supply media files or a single .frameview scene. Use send for an existing package.")
         rate = 24.0 if fps is None else float(fps)
         if not math.isfinite(rate) or not .001 <= rate <= 1000:
             raise ValueError("Project fps must be between 0.001 and 1000.")
@@ -244,7 +244,7 @@ def _server_origin(value):
     return url.scheme, host, port
 
 
-def _request(origin, method, path, token, body, length, media_type, protocol=False):
+def _request(origin, method, path, token, body, length, media_type, protocol=False, limit=65536):
     scheme, host, port = origin
     connection = (http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection)(
         host, port, timeout=60, blocksize=BLOCK)
@@ -258,26 +258,53 @@ def _request(origin, method, path, token, body, length, media_type, protocol=Fal
         if not 200 <= response.status < 300:
             raise ValueError(f"Exchange returned HTTP {response.status} for {method} {path}.")
         # Negotiation, reservations and receipts contain only small JSON records.
-        data = response.read(65537)
-        if len(data) > 65536:
+        data = response.read(limit + 1)
+        if len(data) > limit:
             raise ValueError("Exchange JSON response too large.")
         return json.loads(data) if data else None
     finally:
         connection.close()
 
 
-def send_review(package, server, target_ip, token, *, title=None, request_id=None):
-    """Submit an existing package. Return its review_id. A UUID can identify a retry."""
-    origin = _server_origin(server)
-    if "%" in target_ip:
-        raise ValueError("Use a routable target IP without an interface suffix.")
-    address = ipaddress.ip_address(target_ip)
-    address = getattr(address, "ipv4_mapped", None) or address
-    if address.is_multicast or address.is_unspecified or str(address) == "255.255.255.255":
-        raise ValueError("Use the unicast IP of the receiving machine.")
-    target = str(address)
+def _validate_token(token):
     if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,1024}", token):
         raise ValueError("Use a printable exchange token of 1 to 1024 characters.")
+
+
+def list_receivers(server, token):
+    """Return known desktop receivers, including offline and unnamed legacy machines."""
+    _validate_token(token)
+    data = _request(_server_origin(server), "GET", "/v1/receivers", token, None, 0, "application/json",
+                    limit=8 * 1024 * 1024)
+    if not isinstance(data, dict) or not isinstance(data.get("receivers"), list):
+        raise ValueError("The exchange did not return a receiver directory.")
+    return data["receivers"]
+
+
+def send_review(package, server, target_ip=None, token=None, *, title=None, request_id=None,
+                target_id=None, target_name=None):
+    """Send by stable receiver ID, unique computer name, or legacy IP. Return the review_id."""
+    origin = _server_origin(server)
+    _validate_token(token)
+    if sum(x is not None for x in (target_ip, target_id, target_name)) != 1:
+        raise ValueError("Choose exactly one target ID, computer name or IP.")
+    if target_name is not None:
+        key_name = unicodedata.normalize("NFC", target_name.strip()).casefold()
+        matches = [r for r in list_receivers(server, token) if r.get("receiver_id") and
+                   r.get("display_name", "").casefold() == key_name]
+        if len(matches) != 1:
+            raise ValueError("No unique receiver matches that name. Run receivers and choose --target-id.")
+        target_id = matches[0]["receiver_id"]
+    if target_id is not None:
+        target_fields = {"target_id": str(uuid.UUID(target_id))}
+    else:
+        if "%" in target_ip:
+            raise ValueError("Use a routable target IP without an interface suffix.")
+        address = ipaddress.ip_address(target_ip)
+        address = getattr(address, "ipv4_mapped", None) or address
+        if address.is_multicast or address.is_unspecified or str(address) == "255.255.255.255":
+            raise ValueError("Use the unicast IP of the receiving machine.")
+        target_fields = {"target_ip": str(address)}
     path = Path(package)
     title = path.stem if title is None else title.strip()
     if not title or len(title.encode("utf-16-le")) > 512:
@@ -301,7 +328,7 @@ def send_review(package, server, target_ip, token, *, title=None, request_id=Non
         rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
         reply = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                      "params": {"name": "submit_review", "arguments": {
-                         "target_ip": target, "title": title, "size_bytes": size, "request_id": key}}})
+                         **target_fields, "title": title, "size_bytes": size, "request_id": key}}})
         if not isinstance(reply, dict) or "error" in reply or reply.get("result", {}).get("isError"):
             raise ValueError("The exchange rejected the review reservation.")
         result = json.loads(reply["result"]["content"][0]["text"])
@@ -319,19 +346,24 @@ def send_review(package, server, target_ip, token, *, title=None, request_id=Non
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    pack = actions.add_parser("pack", help="Pack an existing project or one or more movies")
+    pack = actions.add_parser("pack", help="Pack an existing project or one or more videos or still images")
     pack.add_argument("inputs", nargs="+", metavar="INPUT")
     pack.add_argument("-o", "--output", required=True, metavar="FILE.frameviewpkg")
     pack.add_argument("--title", help="Project tab name")
     pack.add_argument("--note", help="Global review note, preserved as plain text in the project")
-    pack.add_argument("--fps", type=float, help="Project frame rate for movies (default 24)")
-    pack.add_argument("--store", action="store_true", help="Store original blocks directly to speed up packaging compressed movies")
+    pack.add_argument("--fps", type=float, help="Project frame rate for media (default 24)")
+    pack.add_argument("--store", action="store_true", help="Store original blocks directly to speed up packaging compressed media")
     send = actions.add_parser("send", help="Send a package through a FrameViewer exchange")
     send.add_argument("package", metavar="FILE.frameviewpkg")
-    send.add_argument("--server", required=True, help="Exchange IP[:port] or HTTP(S) origin")
-    send.add_argument("--target", required=True, help="Recipient IP as seen by the exchange")
+    receivers = actions.add_parser("receivers", help="List review computers on the exchange, including offline ones")
+    for command in (receivers, send):
+        command.add_argument("--server", required=True, help="Exchange IP[:port] or HTTP(S) origin")
+        command.add_argument("--token-file", type=Path, help="Read exchange token from a private file")
+    target = send.add_mutually_exclusive_group(required=True)
+    target.add_argument("--target", help="Legacy recipient IP as seen by the exchange")
+    target.add_argument("--target-id", help="Stable receiver_id from the receivers command")
+    target.add_argument("--target-name", help="Exact, unique computer display name (case-insensitive)")
     send.add_argument("--title", help="Inbox item name (default: package filename stem)")
-    send.add_argument("--token-file", type=Path, help="Read exchange token from a private file")
     send.add_argument("--request-id", help="Stable UUID for retrying this upload")
     args = parser.parse_args()
     try:
@@ -344,8 +376,12 @@ def main():
                 if args.token_file or not sys.stdin.isatty():
                     raise ValueError("Provide FRAMEVIEWER_EXCHANGE_TOKEN or --token-file.")
                 token = getpass.getpass("Exchange token: ")
+            if args.action == "receivers":
+                print(json.dumps({"receivers": list_receivers(args.server, token)}, ensure_ascii=True))
+                return
             review_id = send_review(args.package, args.server, args.target, token,
-                                    title=args.title, request_id=args.request_id)
+                                    title=args.title, request_id=args.request_id,
+                                    target_id=args.target_id, target_name=args.target_name)
             print(json.dumps({"review_id": review_id}))
     except (OSError, ValueError, KeyError, IndexError, TypeError, http.client.HTTPException) as exc:
         parser.exit(1, f"frameviewer_review: {exc}\n")

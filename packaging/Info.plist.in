@@ -21,10 +21,10 @@
             <key>LSItemContentTypes</key><array><string>local.frameviewer.scene</string><string>local.frameviewer.review-package</string></array>
         </dict>
         <dict>
-            <key>CFBundleTypeName</key><string>视频</string>
+            <key>CFBundleTypeName</key><string>视频和图片</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key><array><string>public.movie</string><string>public.video</string></array>
+            <key>LSItemContentTypes</key><array><string>public.movie</string><string>public.video</string><string>public.image</string></array>
         </dict>
     </array>
     <key>UTExportedTypeDeclarations</key><array><dict>

@@ -24,15 +24,15 @@ function render(data) {
     let status = states[review.status] || review.status;
     if (['delivered', 'queued'].includes(review.status) && !review.has_blob) status += '（原包缺失）';
     const submitted = new Date(review.submitted_at * 1000).toLocaleString('zh-CN');
-    for (const value of [review.title,review.target_ip,submitted,bytes(review.size_bytes),status]) {
+    for (const value of [review.title,review.display_name ? review.display_name + ' · ' + review.target_ip : review.target_ip,submitted,bytes(review.size_bytes),status]) {
       row.append(node('td', value));
     }
     row.lastChild.className = review.status === 'rejected' ? 'state warn' : 'state';
     return row;
   }));
   el('receivers').replaceChildren(...data.receivers.map(peer => {
-    const item = node('li',peer.ip);
-    item.append(node('small','最近连接 ' + new Date(peer.seen * 1000).toLocaleString('zh-CN')));
+    const item = node('li', (peer.display_name || '未命名接收端') + ' · ' + peer.ip);
+    item.append(node('small',(peer.online ? '在线' : '离线') + ' · 最近连接 ' + new Date(peer.seen * 1000).toLocaleString('zh-CN')));
     return item;
   }));
   el('no-reviews').hidden = !!data.reviews.length;

@@ -29,6 +29,10 @@ def manifest(package):
 
 
 def run(player, work):
+    # Agents may copy just the skill folder from GitHub without the repository or a ZIP.
+    skill = ROOT / "skills/frameviewer-publish-review"
+    assert (skill / "scripts/frameviewer_review.py").read_bytes() == (ROOT / "tools/frameviewer_review.py").read_bytes(), (
+        "Refresh the standalone copy using scripts/package-publish-skill.py --sync-client")
     video = work / "重复素材.y4m"
     # The first 1 MiB is stored raw; the remaining half frame is highly compressible.
     video.write_bytes(b"YUV4MPEG2 W1024 H1024 F60:1 Ip A1:1 C420jpeg\nFRAME\n"

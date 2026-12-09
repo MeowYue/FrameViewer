@@ -1,18 +1,42 @@
 # FrameViewer
 
-用于动画、镜头和版本对比的逐帧播放器。桌面端支持 macOS 和 Windows，iPhone 可从交换服务器镜像桌面收件列表，并在手机上批注、发回工程。首次构建请参阅 [Windows x64 构建](#windows-x64-构建)、[macOS 构建](#macos-构建) 或 [iOS 审阅](#ios-审阅)。
+用于动画、镜头和版本对比的桌面逐帧播放器。支持 macOS 和 Windows。首次构建见 [Windows x64 构建](#windows-x64-构建) 和 [macOS 构建](#macos-构建)。
 
-打包后，Windows 运行 `dist/FrameViewer-win64/FrameViewer.exe`，Mac 双击 `dist/FrameViewer.app`。将要对比的视频一起拖入画布，选择「并排」，即可在同一条工程时间线上逐帧审阅。
+## 下载 0.10.0
+
+| 我想做什么 | 下载 |
+| --- | --- |
+| 在 Mac 上审片 | [macOS · Apple Silicon](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-macos-arm64.zip) |
+| 在 Windows 上审片 | [Windows x64 播放器](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-windows-x64.zip) |
+| 在内网部署交换服务器 | [Windows x64 服务端，内含 Python 运行时](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-exchange-windows-x64.zip) |
+| 在没有播放器的制作机上打包、投递 | [Python 小客户端](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-review-client-python.zip) |
+| 让 Codex 查询审阅机并发送成片 | [独立发布技能 ZIP](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/frameviewer-publish-review.zip) · [技能源码目录](skills/frameviewer-publish-review/) |
+
+完整解压后，Mac 打开 `FrameViewer.app`，Windows 运行 `FrameViewer.exe`。把视频和参考图一起拖入画布，选择「并排」即可逐帧对比。[发行说明与校验值](https://github.com/MeowYue/FrameViewer/releases/tag/v0.10.0) · [连接服务器与发布审阅](#交换服务器与离线审阅)
+
+## 画布快捷键
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 逐帧看动作 | `A` 进入逐帧工具，左右拖动每 8 个逻辑像素步进一帧 |
+| 只看一项素材 | 在右侧素材列表选中它，点「独显」。再点一次恢复原有对比布局 |
+| 将选中素材撑满可用画布 | 按 `F` 居中并等比适屏。焦点在素材列表或画布都有效。用画笔时可在列表选素材，画布仍保持画笔模式 |
+| 浏览画布 | 按住 `Ctrl` 或空格，用左键拖动平移。按住 `Z`，左键左右拖动，围绕起拖位置缩放。双击画布恢复适应并居中 |
+| 移动、旋转或缩放素材 | 用 `V` 切到变换工具，`W` 移动、`E` 旋转、`R` 等比缩放。也可在 Inspector 输入数值 |
+| 改变旋转或缩放中心 | 在变换工具下按 `D`，拖动枢轴中心或旋转环，再按 `D` 确定。编辑枢轴时画面保持原位。自定义枢轴随工程保存，请用 0.10.0 或更新的桌面端打开 |
+| 画、擦、撤销本帧批注 | 按 `B` 进入画笔。Inspector 可选画线、文字或橡皮擦。橡皮擦点击整笔擦除，`⌘Z` / `Ctrl+Z` 撤销本帧上一步添加或擦除 |
+| 播放或全屏 | 轻按空格播放或暂停，`F11` 切换窗口全屏 |
+
+独显、适屏和浏览画布只影响当前标签的监看视图，保存的素材排布保持原样。使用变换工具调整素材则会写入工程。
 
 ## 审阅操作
 
-- **导入与对比**　把视频从 Finder 或资源管理器拖到视口，松手即追加到当前工程。可一次拖入多段。在单画面模式拖入一段会直接切到新素材。并排模式按右侧素材列表的顺序从左到右、逐行排列。两路默认左右并排，四路为 2 × 2，末行不足时居中。单画面显示主素材。擦除与叠化可任选两路，拖动擦除线中央的手柄或调节混合比例。监看倍率支持适应、50%、100%、200%。100% 时每个源像素占用一个屏幕物理像素，使用中键或 Option / Alt 加左键拖动可同步平移。
+- **导入与对比**　把视频或图片从 Finder 或资源管理器拖到视口，松手即追加到当前工程。可一次拖入多段。在单画面模式拖入一段会直接切到新素材。并排模式按右侧素材列表的顺序从左到右、逐行排列。两路默认左右并排，四路为 2 × 2，末行不足时居中。单画面显示主素材。擦除与叠化可任选两路，拖动擦除线中央的手柄或调节混合比例。监看倍率支持适应、50%、100%、200%。100% 时每个源像素占用一个屏幕物理像素，使用中键或 Option / Alt 加左键拖动可同步平移。
+- **静态参考图**　可导入 PNG、JPEG、BMP、TIFF、WebP 和 TGA 等图片。图片从工程首帧保持到末帧，保留透明通道，逐帧移动时复用同一张缓存。仅有静态图片的新工程显示一帧。加入视频后，图片随工程时间线延展，公共播放区间由视频决定。图片原件也可随审阅包发送。
 - **视口逐帧（A）**　默认使用逐帧工具。在画面上按住左键左右拖动，每走 8 个逻辑像素移动一个工程帧。向右前进，向左后退，灵敏度与片长、窗口大小和显示缩放无关。下方时间线仍可按全段比例大范围定位。左右方向键前后一步，Shift 加方向键移动十帧。J / K / L 分别倒放、暂停、正放。时间线支持滚轮逐帧、⌘ / Ctrl 加滚轮缩放，双击恢复全长。
-- **平移画布**　按住空格，再用鼠标左键拖动即可平移整个画布，松开空格返回当前工具。在适应和固定倍率下均可使用，双击视口恢复适应并居中。轻按空格播放或暂停。
 - **Grease Pencil（B）**　按 B，用左键在当前工程帧上画线或点一下做标记。Inspector 的标注工具可选「画线」「文字」或「橡皮擦」。选橡皮擦后，点击当前帧的一笔或一条文字将整项擦除。用视口工具栏的撤销按钮或 ⌘Z / Ctrl+Z，逐次撤销本帧的添加和擦除。「批注」轨上的紫色标记可以直接点选跳帧。Ghosting 可分别设置前后帧数量和淡化方式，残影只供参考。批注覆盖整个对比画布，并随画布一同平移。
-- **工程帧率与录屏**　点击左下角「工程帧」可切换到工程时间，输入帧号或时、分、秒和毫秒都能跳转。第 0 帧对应 00:00:00.000，之前的帧显示负时间。每步经过的工程时间是 1 秒除以工程帧率。倍速改变播放头移动的速度，同一工程帧的时间读数始终相同。新工程默认采用首条素材的帧率，播放栏也可选其他素材的帧率，或输入小数（如 58.73）和分数（如 30000/1001）。每步按同一工程时刻和每路素材的显示时间戳取帧。以 60 fps 工程审阅 24 fps 动画和可变帧率录屏时，动画的一张画面可能保持两到三步，录屏则在其下一张画面的时间戳到达时更新。
+- **工程帧率与录屏**　点击左下角「工程帧」可切换到工程时间，输入帧号或时、分、秒和毫秒都能跳转。第 0 帧对应 00:00:00.000，之前的帧显示负时间。每步经过的工程时间是 1 秒除以工程帧率。倍速改变播放头移动的速度，同一工程帧的时间读数始终相同。新工程默认采用第一条视频的帧率，播放栏也可选其他素材的帧率，或输入小数（如 58.73）和分数（如 30000/1001）。每步按同一工程时刻和每路素材的显示时间戳取帧。以 60 fps 工程审阅 24 fps 动画和可变帧率录屏时，动画的一张画面可能保持两到三步，录屏则在其下一张画面的时间戳到达时更新。
 - **审阅倍速**　点击工程帧号旁的「1×」即可在播放中调整全局速度。在时间线底部的倍速轨拖选，或按住 Shift 在时间线上拖选，再右键选「倍速」。色条覆盖原来的工程帧，右键色条可以改速或移除。每帧最多属于一个局部区间，实际速度是全局与局部的乘积。例如全局 2×、局部 0.25× 时，该段以 0.5× 播放。逐帧和批注沿用原工程帧号。保存带倍速的工程或审阅包时会使用 v4 工程格式，收件方需使用支持倍速的播放器。
-- **单素材变换（V）**　点击画面选中一路，拖动画面移动，拖角点等比缩放，拖圆点绕画面中心旋转。并排画面可以移出原来的格子，自由排成上下或左右布局。画面重叠时，可先从右侧列表选中要操作的素材。在擦除或叠化中点选当前对比的任意一路会同步切换素材设置，并保留两路原有的合成顺序。「重置变换」恢复所选素材的初始排布，按 A 回到逐帧。
 - **Offset 与首帧保持**　「距起点 Offset」以工程帧为单位。例如时间线从 −10 开始，Offset 设为 6，素材从工程帧 −4 起播放。此前显示裁剪后的入点帧并静音。切换到「起始工程帧」可直接输入绝对帧号。公共播放区间取各素材实际播放段的交集。
 - **对齐**　要对齐某个动作，先把播放头停在参考动作上，选中另一路素材，输入对应的源帧号，点击「对齐到播放头」。混合帧率对齐保留不足一个工程帧的时间差。`[` / `]` 可将选中素材向前或向后移动一个工程帧。
 - **素材检查器**　监看工具栏最右侧的侧栏按钮可收起或展开 Inspector。在「画面变换」里输入 X/Y 位置（按视口宽、高的百分比）、旋转角度和缩放百分比。按住数值上下拖动可连续增减，每 6 个逻辑像素调整一个步长。入点、出点、Offset、裁剪和播放头帧号都支持。
@@ -31,43 +55,43 @@
 
 ## 交换服务器与离线审阅
 
-从 0.7 开始，服务器长期保留已送达的原包，桌面和手机可以按任意顺序领取。升级时复用原数据目录，旧版已经删除的原包需要重新提交。提交时间取自服务器最初接受这一条提交的时刻。新包可以携带多行工程备注：桌面右键工程标签编辑，悬停查看；MCP 的 `send_review` 可传 `note`，Python 客户端的 `pack` 可传 `--note`。
+### 连接与选择接收电脑
 
-FrameViewer 0.6 支持按局域网或 VPN 的唯一 IP 投递。发送成功后可以关闭发送端，接收端下次上线时会自动领取。原片和工程内容校验成功后，播放器才确认送达并在审阅列表亮起红点。
+1. **启动交换服务器。** 在可信内网或 VPN 上选一台地址稳定的机器，解压服务端包。Windows 运行 `Start-Exchange.cmd`。从源码启动可用 `python3 exchange/server.py --data-dir ./review-store`。默认端口为 `45782`，首次启动会在数据目录生成 `exchange.token`。升级时保留这个数据目录。
+2. **在每台审阅机登记。** 打开「关于 FrameViewer → 审阅交换服务器」，填服务器 IP 和共享 Token，勾选接收并应用。接收名称默认取电脑名，可以改成「家里工作站」或「公司剪辑机」等。要启用设备发现，交换服务器和接收端都需升级到 0.10.0。
+3. **在制作端选目标。** 连同一台服务器，用 MCP 的 `list_receivers` 或 Python 小客户端的 `receivers` 查询。目录包含已登记的在线和离线电脑。超过 30 秒未轮询会显示离线。选定一台后以 `receiver_id` 投递，即使改名或更换 IP 也可找到它。重名时用设备 ID 区分。旧版接收端只显示 IP，仍可按 IP 投递。
+4. **打开审阅。** 服务器收到工程与原片后会返回 `review_id`，接收端离线也能先投递。审阅机下次连接时会自动领取，完成校验后右上角「审阅列表」亮起红点。提交时间采用服务器时间。制作端可以随包写备注，审阅端将鼠标悬停在工程标签上就能看到。
 
-制作端 Agent 可以同时配置两条连接。投递给离线审阅者时，使用**交换服务器地址**（默认端口 `45782`）和**服务器令牌**。需要看审阅反馈时，使用**审阅端播放器地址**（默认 `http://审阅机IP:45781/mcp`）和**播放器访问令牌**。后两项从审阅机的「关于 → MCP 连接」复制，选择制作机可达的局域网或 VPN 地址。首次通过私密渠道配置后，可以反复使用同一条直连。
+同一服务器的登记、查询和投递共用服务器 Token。通过私密渠道交付令牌。服务器状态页在 `http://服务器IP:45782/`，登录后可查看队列、接收端和投递状态。已送达的包会继续保留。[服务端操作说明](exchange/README.md) · [Windows 部署手册](packaging/exchange-windows/DEPLOY-CODEX.md)
 
-审阅者从右上角的审阅列表打开工程并批注后，制作端 Agent 直连该播放器，调用 `list_tabs` 找出正在看的 `active_tab_id`，再用 `list_annotations` 列出有批注的工程帧。对目标标签和帧调用 `capture_viewport`，默认返回带笔迹的画面、文字原文和笔划坐标。`grease_pencil: "separate"` 可取干净画面与同一份结构化批注。直连能读到刚完成、尚未保存的修改。取帧会暂停所读取标签的播放。此时交换服务器可以离线。
+### 让 Codex 发布审阅
 
-| 角色 | 使用方式 |
-| --- | --- |
-| 交换服务器 | 在一台可直连、地址稳定的机器上解压交换服务包，或克隆本仓库。运行下方命令，在 `http://服务器IP:45782/` 输入服务器令牌可查看队列、接收端和投递状态。首次启动在指定数据目录生成 `exchange.token`。服务也支持原生 HTTPS。[服务器操作说明](exchange/README.md) |
-| 接收端播放器 | 在「关于 FrameViewer → 审阅交换服务器」填写服务器地址、服务器令牌，勾选接收并应用。将界面显示的「本机收件 IP」提供给发送方。该地址来自接收机连接服务器的实际网络接口。 |
-| 有播放器的发送端 | Agent 调用播放器 MCP 的 `send_review`，传 `server_ip`、`server_token`、`target_ip`，可选 `tab_id` 和标题。播放器直接把该标签的工程快照与原片打包上传。已在「关于」保存同一服务器的令牌时，可以省略 `server_token`。 |
-| 无播放器的发送端 | 用下方 Python 客户端从一份工程或若干视频快速打包，再调用 `send`。服务器令牌可在交互提示中输入，或使用环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN`。Python 3.9 及以上均可使用标准库运行。 |
+下载[发布技能 ZIP](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/frameviewer-publish-review.zip)，将里面的 `frameviewer-publish-review` 文件夹放到制作机的 Codex 技能目录。macOS 默认是 `~/.codex/skills/`，Windows 默认是 `%USERPROFILE%\.codex\skills\`。技能随附 Python 客户端，使用系统 Python 3.9 或更高版本即可运行。[仓库中的独立技能目录](skills/frameviewer-publish-review/)可直接复制到同一技能目录安装。从源码构建技能包使用 `python3 scripts/package-publish-skill.py`。
 
-Windows x64 部署包内置运行时。解压整个 `FrameViewer-exchange-windows-x64.zip`，打开根目录的 `Start-Exchange.cmd` 即可启动。交给其他 Codex 部署时，让它从同目录的 `DEPLOY-CODEX.md` 开始。根目录的 `Review-Client.cmd` 支持同样的 `pack` 和 `send` 命令。[Windows 部署手册](packaging/exchange-windows/DEPLOY-CODEX.md) · [Windows 服务端构建](https://github.com/MeowYue/FrameViewer/actions/workflows/exchange-windows.yml)
+- 「看看这台服务器上有哪些审阅电脑」会列出电脑名和在线状态。
+- 「把做完的动画发给我审阅」会在多台可能的电脑之间询问目标。选定后，Codex 打包工程与原片，投递并给出回执。服务器回执表示包已收到，审阅者可能稍后才会打开。
 
-从源码或跨平台包启动服务时，保留 `review-store` 目录作为队列和令牌的持久存储。示例地址应换成自己局域网或 VPN 的地址。
+### 从 Python 或 MCP 发布
 
-```sh
-python3 exchange/server.py --data-dir ./review-store
-```
-
-用 Python 从两段原片制作审阅包并向目标 IP 投递，已有工程也可以作为 `pack` 的输入。Windows 可用 `py -3` 代替 `python3`。
+Python 小客户端可把已有的 `.frameview` 工程连同原片打包，也可用多个视频和图片创建对比工程。以下命令在仓库根目录运行；使用独立下载包时按包内脚本位置调整。Windows 可用 `py -3` 代替 `python3`。令牌可在终端提示中输入，或通过环境变量 `FRAMEVIEWER_EXCHANGE_TOKEN` 或 `--token-file` 提供。
 
 ```sh
-python3 tools/frameviewer_review.py pack take-A.mp4 take-B.mp4 --fps 60 --store -o compare.frameviewpkg
-python3 tools/frameviewer_review.py send compare.frameviewpkg --server 192.168.1.10 --target 192.168.1.25
+python3 tools/frameviewer_review.py receivers --server 192.168.1.10
+python3 tools/frameviewer_review.py pack take-A.mp4 take-B.mp4 --fps 60 --note "请看起步时的重心" -o compare.frameviewpkg
+python3 tools/frameviewer_review.py send compare.frameviewpkg --server 192.168.1.10 --target-id RECEIVER_UUID
 ```
 
-Agent 可以在桌面端或交换服务器的 MCP 中直接调用 `get_review_kit`。参数 `part` 取 `format` 得到逐字节格式及例子，取 `schema` 得到清单、工程和标注的 JSON Schema，取 `python` 得到可直接保存运行的完整脚本。这三份内容也可通过 `resources/list` 发现并通过 `resources/read` 读取。[包体规范](docs/review-package.md) · [JSON Schema](docs/review-package.schema.json) · [Python 客户端](tools/frameviewer_review.py)
+将 `RECEIVER_UUID` 换为目录内选定电脑的 `receiver_id`。旧接收端可将 `--target-id RECEIVER_UUID` 换为 `--target 接收端IP`。Windows 服务端包也附有 `Review-Client.cmd`，可直接运行相同的 `pack`、`receivers`、`send` 子命令。
 
-## iOS 审阅
+在已打开工程的制作端播放器上，可用 MCP 的 `send_review` 将当前工程快照与原片一起发送，包括尚未保存的修改。传入 `server_ip`、`target_id` 和服务器凭据，可选 `tab_id`、`note`。已配置同一台交换服务器时可以复用已存令牌。自建客户端可以通过桌面端或交换服务器 MCP 的 `get_review_kit` 获取包体规范、JSON Schema 和单文件 Python 实现，对应的 `part` 为 `format`、`schema` 和 `python`。[包体规范](docs/review-package.md) · [JSON Schema](docs/review-package.schema.json) · [Python 客户端](tools/frameviewer_review.py)
 
-1. 在 Xcode 27.2 打开 iOS 工程，选择 `FrameViewerMobile` scheme 和 iPhone Duo 模拟器，展开内屏运行。应用面向 iOS 17 或更新版本的 iPhone。真机运行时，在 Signing & Capabilities 中选择开发团队和可用的 Bundle Identifier。[iOS 工程](ios/FrameViewerMobile.xcodeproj)
-2. 首次打开时，填写 **0.7 或更新版本的交换服务器**地址、令牌和目标桌面审阅机 IP，点「连接服务器」。该 IP 可从桌面「关于 → 审阅交换服务器」复制。连接成功就会看到这台审阅机的稿件列表。点稿件即可审片。下次启动直接进入列表，离线时也能重看这条连接下已下载的稿件。[镜像接口与保留规则](exchange/README.md)
-3. 在展开内屏的横向布局中，左侧画布和时间线用于对比与逐帧定位，右侧工具可给当前帧加画笔或文字批注。点「发回」核对制作端收件 IP。交换服务器收到含原片、工程备注和新批注的工程包后返回新的审阅 ID。制作端打开这份包，即可在桌面或通过播放器 MCP 查看画面与批注。[iPhone 操作与端到端测试](ios/README.md)
+### 直接读取未保存的批注
+
+审阅者从审阅列表打开工程并批注后，制作端 Agent 可直连这台播放器的 MCP，地址和播放器访问令牌在审阅机的「关于 → MCP 连接」里。默认地址为 `http://审阅机IP:45781/mcp`。用 `list_tabs` 找出对应标签、`list_annotations` 查找有批注的帧，随后用 `capture_viewport` 读取画面、文字原文和笔划坐标。传 `grease_pencil: "separate"` 可取干净画面与结构化批注。读取会暂停该标签的播放。这条连接在交换服务器离线时仍可使用。
+
+## iOS 版本已暂停
+
+0.10.0 仅发布桌面播放器、交换服务器、小客户端及 Codex 技能。保留 [iOS 源码与旧版使用说明](ios/README.md)，本阶段不再更新或发布 iOS App。
 
 ## 让 Codex 查看对比画面
 
@@ -91,21 +115,21 @@ codex mcp add frameviewer --url http://127.0.0.1:45781/mcp --bearer-token-env-va
 | `get_state` | 读取工程帧率、播放头、已提交的工程帧、各素材路径、对应源帧号和 Inspector 中的 Transform 值。素材 `ready` 表示可以开始审阅，`index_complete` 表示总帧数已确认，尚待确认的 `source_frame` 为 `null`。`playback_speed` 包含全局倍速和全部局部区间，`effective_playback_rate` 是播放头所在帧的实际倍速。 |
 | `open_project` | 按绝对路径打开工程，保留当前工程。传 `tab_id` 可在指定标签中打开，目标中有未保存修改时会提示先保存。 |
 | `save_project` | 首次保存提供新的绝对路径。选 `.frameview` 保存工程，选 `.frameviewpkg` 一起保存原始视频。已保存的标签改名后省略 `path` 会使用同目录的新文件名。 |
-| `add_media` | 按给定顺序追加本机视频。 |
+| `add_media` | 按给定顺序追加本机视频或图片。 |
 | `remove_media`、`reload_media` | 用 `index` 移除单项，源文件保留。若在原路径重新出片，可用 `reload_media` 清除该素材旧帧并重读，沿用排布与批注。移除后可在返回结果中核对新的素材编号。 |
 | `list_annotations` | 列出有标注的工程帧、各帧笔数和文字条数。 |
 | `add_text_annotation`、`add_stroke_annotation` | 给指定工程帧添加文字或笔划。输入截图的 `image_width`、`image_height`；文字用左上角 `x`、`y`、`text` 原文和 `font_size` 字号，笔划用平铺的像素坐标数组 `points` 和线宽。两者均可指定颜色。 |
-| `send_review` | 将当前或指定标签的快照连同原片投递到交换服务器。 |
+| `list_receivers`、`send_review` | 查询接收电脑，再将指定工程的快照和原片按设备 ID 或 IP 投递到交换服务器。 |
 | `get_review_kit` | 获取格式规范、JSON Schema 或单文件 Python 客户端。 |
 | `submit_review` | 分配接收 ID 和上传路径，用于发送含原始素材的审阅包。 |
 | `set_compare` | 选择单画面、并排、擦除或叠化。可指定从 0 开始的主素材和参考素材编号，以及 0 至 1 的混合比例。 |
-| `set_transforms` | 从 0.3.3 起可按素材编号设置位置、旋转角和等比缩放，一次可调整多个素材。 |
+| `set_transforms` | 按素材编号设置位置、旋转、等比缩放与枢轴，一次可调整多个素材。 |
 | `seek_frame` | 暂停并定位到指定工程帧，等待可见素材就绪。 |
 | `capture_viewport` | 暂停并读取当前或指定工程帧，返回一段 JSON 文本和一张视口 PNG。文本包含倍速设置及所取帧的实际倍速。画面保留素材排布、变换和裁切，默认最大宽度 1280 像素，可调至 2048。 |
 
 例如可以说「把新版 playblast 放在后台新标签，停在第 45 帧，给我看一张带批注的图。我看完旧版再切过去」。AI 可以为每个版本保存独立工程。
 
-可以直接对 Codex 说「把 B 调到原来大小的 80%，顺时针转 10 度，给我看第 60 帧」。`set_transforms` 使用 Inspector 的绝对值。每项用 `index` 指定素材，`x_percent` 和 `y_percent` 分别表示相对默认排布位置偏移了整个视口宽、高的百分之几，向右和向下为正。`rotation_degrees` 绕裁切后的画面中心顺时针旋转，`scale_percent` 为 100 时采用默认大小。每项至少写一个要调整的字段。调用会返回每个素材的 `transform`，可用 `get_state` 随时读回。
+可以直接对 Codex 说「把 B 调到原来大小的 80%，顺时针转 10 度，给我看第 60 帧」。`set_transforms` 使用 Inspector 的绝对值。每项用 `index` 指定素材，`x_percent` 和 `y_percent` 分别表示相对默认排布位置偏移了整个视口宽、高的百分之几，向右和向下为正。`rotation_degrees` 按所设枢轴顺时针旋转，默认枢轴位于裁切后的画面中心，`scale_percent` 为 100 时采用默认大小。`pivot_x_percent` 和 `pivot_y_percent` 以裁后画面中心为原点，两轴均以画面宽度的百分比计量。`pivot_angle_degrees` 控制操纵器的朝向。使用自定义枢轴的工程应在新版桌面端打开，旧播放器会忽略这些字段。每项至少写一个要调整的字段。调用会返回每个素材的 `transform`，可用 `get_state` 随时读回。
 
 例如，A 和 B 使用默认的左右双画面排布时，以下 `set_transforms` 参数会一次将 A 放到右侧、B 放到左侧。把两个 `x_percent` 都设为 0 即可恢复。每个编号在同一批里最多出现一次，所有条目通过校验后才会应用。
 

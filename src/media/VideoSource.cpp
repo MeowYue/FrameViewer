@@ -184,7 +184,12 @@ public:
         format->interrupt_callback = {[](void *opaque) {
             return static_cast<std::atomic_bool *>(opaque)->load() ? 1 : 0;
         }, &stop};
-        const int openResult = avformat_open_input(&format, file.constData(), nullptr, nullptr);
+        // A selected path is always literal, even when the artist named it
+        // "render_%04d.tga" or neighboring numbered images exist on disk.
+        AVDictionary *options = nullptr;
+        av_dict_set(&options, "pattern_type", "none", 0);
+        const int openResult = avformat_open_input(&format, file.constData(), nullptr, &options);
+        av_dict_free(&options);
         if (openResult == AVERROR(ENOENT))
             throw MissingMedia{};
         check(openResult, "打开视频失败");
@@ -230,6 +235,13 @@ public:
         for (unsigned i = 0; i < format->nb_streams; ++i)
             info.hasAudio |= format->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
         return info;
+    }
+
+    bool imageContainer() const
+    {
+        const QByteArrayView name(format->iformat->name);
+        return name == "image2" || name == "image2pipe" || name.endsWith("_pipe") ||
+               name == "gif" || name == "apng" || name == "webp";
     }
 
     QJsonObject mediaDetails(bool havePicture) const
@@ -368,7 +380,7 @@ public:
         case AV_PIX_FMT_YUVJ420P:
         case AV_PIX_FMT_YUV420P: image->layout = PixelLayout::Yuv420p; planes = 3; break;
         case AV_PIX_FMT_NV12: image->layout = PixelLayout::Nv12; planes = 2; break;
-        case AV_PIX_FMT_RGBA: image->layout = PixelLayout::Rgba; planes = 1; break;
+        case AV_PIX_FMT_RGBA: image->layout = PixelLayout::Rgba; image->hasAlpha = true; planes = 1; break;
         }
         if (planes && std::all_of(frame->linesize, frame->linesize + planes, [](int s) { return s > 0; })) {
             copyFrameCachePlanes(*frame, planes, *image);
@@ -386,6 +398,8 @@ public:
         sws_setColorspaceDetails(scaler, table, image->fullRange, table, 1, 0, 1 << 16, 1 << 16);
         // swscale SIMD writers may access aligned padding at the end of a row.
         image->layout = PixelLayout::Rgba;
+        if (const auto *desc = av_pix_fmt_desc_get(AVPixelFormat(frame->format)))
+            image->hasAlpha = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         image->stride[0] = (w * 4 + 63) & ~63;
         image->bytes = qint64(frameCacheBufferSize(size_t(image->stride[0]) * h + 64));
         auto buffer = allocateFrameCacheBuffer(size_t(image->bytes));
@@ -405,7 +419,6 @@ public:
     AVPacket *packet = nullptr;
     AVFrame *frame = nullptr;
 
-private:
     void close()
     {
         av_frame_free(&frame);
@@ -417,6 +430,7 @@ private:
         stream = nullptr;
     }
 
+private:
     QByteArray file;
     std::atomic_bool &stop;
     AVCodecContext *context = nullptr;
@@ -573,7 +587,10 @@ struct VideoSource::Impl {
 
     ~Impl()
     {
-        stopped = true;
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+        }
         changed.notify_all();
         worker.join();
     }
@@ -622,6 +639,15 @@ struct VideoSource::Impl {
             meta.frameCount = int(reader.stream->nb_frames);
         else
             meta.frameCount = int(std::clamp(std::ceil(meta.durationSeconds * meta.fps), 1., double(INT_MAX)));
+        if (reader.imageContainer()) {
+            // Test the decoded content. Animated images keep normal timing, and
+            // a one-frame movie remains a movie with a real duration.
+            meta.stillImage = !reader.nextFrame();
+            if (!meta.stillImage) {
+                reader.open();
+                if (!reader.nextFrame()) throw std::runtime_error("无法重新定位图片首帧");
+            }
+        }
         meta.ready = true;
         std::lock_guard lock(mutex);
         meta.indexRevision = info.indexRevision + 1;
@@ -633,6 +659,13 @@ struct VideoSource::Impl {
         sparse.reset();
         appendKnown(0, first);
         put(0, std::move(picture));
+        if (info.stillImage) {
+            index = std::move(prefix);
+            info.frameCount = info.indexedFrames = 1;
+            info.indexComplete = true;
+            info.fps = info.durationSeconds = 0.;
+            details.insert("stillImage", true);
+        }
     }
 
     // This reader only indexes. The independent foreground reader can seek to a different
@@ -959,6 +992,24 @@ struct VideoSource::Impl {
     void indexAndServe(Reader &reader, bool fast)
     {
         begin(reader);
+        if (info.stillImage) {
+            // The project reuses ordinal zero regardless of playback time. Let
+            // FFmpeg release its buffers too. Reopen only if the cache evicts it.
+            reader.close();
+            std::unique_lock lock(mutex);
+            while (!stopped) {
+                changed.wait(lock, [this] { return stopped || nextJob() >= 0; });
+                if (stopped) break;
+                lock.unlock();
+                reader.open();
+                if (!reader.nextFrame()) throw std::runtime_error("无法重新读取静态图片");
+                auto image = reader.displayFrame(0);
+                reader.close();
+                lock.lock();
+                put(0, std::move(image));
+            }
+            return;
+        }
         scanningPackets = fast && packetIndexCandidate(reader);
         std::thread scanner([&, fast] {
             try { scan(fast); }

@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 
 
@@ -17,6 +18,7 @@ BLOCK = 1024 * 1024
 PACKAGE_LIMIT = 1024 ** 4
 RESERVATION_TTL = 24 * 3600
 MIRROR_PAGE_SIZE = 50
+ONLINE_SECONDS = 30
 
 
 class Problem(Exception):
@@ -46,6 +48,15 @@ def identifier(value):
         return result
     except (ValueError, AttributeError, TypeError):
         raise Problem(400, 'Expected a UUID in canonical hyphenated form.') from None
+
+
+def receiver_name(value):
+    if not isinstance(value, str):
+        raise Problem(400, 'Expected a receiver name.')
+    value = unicodedata.normalize('NFC', value.strip())
+    if not value or len(value.encode('utf-16-le')) > 320 or any(unicodedata.category(c) == 'Cc' for c in value):
+        raise Problem(400, 'Receiver names must be 1–160 UTF-16 code units without control characters.')
+    return value
 
 
 def exclusive_directory(path):
@@ -87,17 +98,21 @@ class Spool:
             );
             CREATE INDEX IF NOT EXISTS next_review ON reviews(target,state,updated,id);
             CREATE TABLE IF NOT EXISTS receivers (ip TEXT PRIMARY KEY, seen INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL, seen INTEGER NOT NULL
+            );
         """)
         with self.db:
             columns = {row['name'] for row in self.db.execute('PRAGMA table_info(reviews)')}
             for name, kind in [('has_blob', 'INTEGER NOT NULL DEFAULT 0'), ('source_ip', 'TEXT'),
-                               ('sort_order', 'INTEGER')]:
+                               ('sort_order', 'INTEGER'), ('receiver_id', 'TEXT')]:
                 if name not in columns:
                     self.db.execute(f'ALTER TABLE reviews ADD COLUMN {name} {kind}')
             self.db.execute('UPDATE reviews SET sort_order=rowid WHERE sort_order IS NULL')
             self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS review_order ON reviews(sort_order)')
             self.db.execute("""CREATE INDEX IF NOT EXISTS mirror_order ON reviews(target,created,sort_order)
                                WHERE has_blob=1 AND state IN ('queued','delivered')""")
+            self.db.execute('CREATE INDEX IF NOT EXISTS device_queue ON reviews(receiver_id,state,updated)')
         self.recover()
 
     def close(self):
@@ -150,9 +165,12 @@ class Spool:
             COALESCE(SUM(CASE WHEN has_blob=1 THEN size END),0) AS stored_bytes FROM reviews""").fetchone()
 
     def reserve(self, args, peer=None):
-        if set(args) - {'target_ip', 'title', 'size_bytes', 'request_id'}:
+        if set(args) - {'target_ip', 'target_id', 'title', 'size_bytes', 'request_id'}:
             raise Problem(400, 'Unknown reservation field.')
-        target = address(args.get('target_ip'))
+        if ('target_ip' in args) == ('target_id' in args):
+            raise Problem(400, 'Choose one target_id from list_receivers or one target_ip.')
+        device = identifier(args['target_id']) if 'target_id' in args else None
+        target = None if device else address(args['target_ip'])
         title = args.get('title')
         size = args.get('size_bytes')
         if not isinstance(title, str) or not title.strip() or len(title.encode('utf-16-le')) > 512:
@@ -166,17 +184,23 @@ class Spool:
             if key:
                 row = self.db.execute('SELECT * FROM reviews WHERE request_id=?', (key,)).fetchone()
                 if row:
-                    if (row['target'], row['title'], row['size']) != (target, title, size):
+                    if (row['receiver_id'] != device or (not device and row['target'] != target)
+                            or (row['title'], row['size']) != (title, size)):
                         raise Problem(409, 'This request_id already belongs to a different reservation.')
                     return self.reservation(row)
+            if device:
+                row = self.db.execute('SELECT ip FROM devices WHERE id=?', (device,)).fetchone()
+                if not row:
+                    raise Problem(404, 'Unknown target_id. List receivers on this exchange and choose again.')
+                target = row['ip']
             totals = self.usage()
             if totals['pending'] >= 4096 or totals['reserved_bytes'] + totals['stored_bytes'] + size > self.quota:
                 raise Problem(507, 'Exchange storage or pending review limit reached.')
             now = int(time.time())
             review_id = str(uuid.uuid4())
-            self.db.execute("""INSERT INTO reviews (id,request_id,target,title,size,state,created,updated,source_ip,sort_order)
-                               SELECT ?,?,?,?,?,'reserved',?,?,?,COALESCE(MAX(sort_order),0)+1 FROM reviews""",
-                            (review_id, key, target, title, size, now, now, peer))
+            self.db.execute("""INSERT INTO reviews (id,request_id,target,title,size,state,created,updated,source_ip,receiver_id,sort_order)
+                               SELECT ?,?,?,?,?,'reserved',?,?,?,?,COALESCE(MAX(sort_order),0)+1 FROM reviews""",
+                            (review_id, key, target, title, size, now, now, peer, device))
             return self.reservation({'id': review_id, 'state': 'reserved'})
 
     def upload(self, review_id, size, source, ready):
@@ -242,16 +266,32 @@ class Spool:
                                     ('queued' if published else 'reserved', published, review_id))
                     part.unlink(missing_ok=True)
 
-    def heartbeat(self, peer):
-        self.db.execute("""INSERT INTO receivers VALUES (?,?) ON CONFLICT(ip)
-            DO UPDATE SET seen=excluded.seen""", (peer, int(time.time())))
+    def heartbeat(self, peer, device=None, name=None):
+        if device is not None:
+            self.db.execute("""INSERT INTO devices (id,name,ip,seen) VALUES (?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET name=excluded.name,ip=excluded.ip,seen=excluded.seen""",
+                            (device, name, peer, int(time.time())))
+        else:
+            self.db.execute("""INSERT INTO receivers (ip,seen) VALUES (?,?) ON CONFLICT(ip)
+                DO UPDATE SET seen=excluded.seen""", (peer, int(time.time())))
 
-    def next_review(self, peer):
+    def list_receivers(self):
+        # Preserve named devices for offline delivery. IP-only legacy peers expire after a week.
+        now = int(time.time())
+        with self.lock:
+            peers = self.db.execute("""SELECT id AS receiver_id,name AS display_name,ip,seen FROM devices
+                UNION ALL SELECT NULL,NULL,ip,seen FROM receivers r WHERE seen >= ?
+                AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.ip=r.ip AND d.seen>=r.seen)
+                ORDER BY seen DESC,display_name,receiver_id,ip""", (now - 7 * 86400,)).fetchall()
+            return {'receivers': [{**dict(r), 'online': r['seen'] >= now - ONLINE_SECONDS} for r in peers]}
+
+    def next_review(self, peer, device=None, name=None):
         with self.lock, self.db:
-            self.heartbeat(peer)
+            self.heartbeat(peer, device, name)
             row = self.db.execute("""SELECT id AS review_id,title,size AS size_bytes,created AS submitted_at,sha256
-                FROM reviews WHERE target=? AND state='queued' AND has_blob=1 ORDER BY updated,sort_order LIMIT 1""",
-                                  (peer,)).fetchone()
+                FROM reviews WHERE (receiver_id=? OR (receiver_id IS NULL AND target=?))
+                AND state='queued' AND has_blob=1 ORDER BY updated,sort_order LIMIT 1""",
+                                  (device, peer)).fetchone()
             return dict(row) if row else None
 
     def mirror(self, target, before=None):
@@ -284,16 +324,20 @@ class Spool:
             del item['sort_order']
         return {'reviews': reviews, 'next_cursor': cursor}
 
-    def targeted(self, peer, review_id):
-        row = self.db.execute('SELECT * FROM reviews WHERE id=? AND target=?', (review_id, peer)).fetchone()
+    def targeted(self, peer, review_id, device=None, mirror=False):
+        if mirror:
+            row = self.db.execute('SELECT * FROM reviews WHERE id=? AND target=?', (review_id, peer)).fetchone()
+        else:
+            row = self.db.execute("""SELECT * FROM reviews WHERE id=?
+                AND (receiver_id=? OR (receiver_id IS NULL AND target=?))""", (review_id, device, peer)).fetchone()
         if not row:
             raise Problem(404, 'Review unavailable for this receiver.')
         return row
 
     @contextlib.contextmanager
-    def download(self, peer, review_id, mirror=False):
+    def download(self, peer, review_id, mirror=False, device=None):
         with self.lock:
-            row = self.targeted(peer, review_id)
+            row = self.targeted(peer, review_id, device, mirror)
             if mirror and (not row['has_blob'] or row['state'] not in ('queued', 'delivered')):
                 raise Problem(404, 'Review package unavailable in this mirror.')
             if not mirror and row['state'] != 'queued':
@@ -317,9 +361,9 @@ class Spool:
             # On Windows a parallel GET can keep the file open until download() exits.
             pass
 
-    def finish(self, peer, review_id, state):
+    def finish(self, peer, review_id, state, device=None):
         with self.lock:
-            row = self.targeted(peer, review_id)
+            row = self.targeted(peer, review_id, device)
             if row['state'] not in ('queued', state):
                 raise Problem(409, 'Review cannot be acknowledged in its current state.')
             with self.db:
@@ -335,11 +379,11 @@ class Spool:
             counts = self.db.execute('SELECT state,count(*) AS n,sum(size) AS bytes FROM reviews GROUP BY state')
             overview = {r['state']: {'count': r['n'], 'bytes': r['bytes']} for r in counts}
             recent = self.db.execute("""SELECT id AS review_id,title,target AS target_ip,size AS size_bytes,
-                state AS status,created AS submitted_at,updated,has_blob FROM reviews
+                state AS status,created AS submitted_at,updated,has_blob,receiver_id,
+                (SELECT name FROM devices WHERE devices.id=reviews.receiver_id) AS display_name FROM reviews
                 ORDER BY updated DESC,sort_order DESC LIMIT 100""").fetchall()
-            peers = self.db.execute('SELECT ip,seen FROM receivers ORDER BY seen DESC LIMIT 100').fetchall()
             totals = self.usage()
             return {'states': overview, 'quota_bytes': self.quota, 'reserved_bytes': totals['reserved_bytes'],
                     'stored_bytes': totals['stored_bytes'], 'used_bytes': totals['stored_bytes'] + totals['reserved_bytes'],
                     'reviews': [dict(r) for r in recent],
-                    'receivers': [dict(r) for r in peers]}
+                    **self.list_receivers()}

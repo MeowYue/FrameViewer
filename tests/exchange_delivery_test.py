@@ -64,12 +64,14 @@ def player(executable, root, relay=None):
     ready = root / "ready.json"
     ready.unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRAMEVIEWER_")}
-    env.update(QT_QPA_PLATFORM="offscreen", FRAMEVIEWER_SOFTWARE_RENDER="1",
+    # Source builds can run headless; a deployed Mac bundle ships Cocoa.
+    env.update(QT_QPA_PLATFORM=env.get("QT_QPA_PLATFORM", "offscreen"), FRAMEVIEWER_SOFTWARE_RENDER="1",
                FRAMEVIEWER_PROFILE_DIR=str(root / "profile"), FRAMEVIEWER_INBOX_DIR=str(root / "inbox"),
                FRAMEVIEWER_LOG_DIR=str(root / "logs"), FRAMEVIEWER_MCP_BIND="127.0.0.1", FRAMEVIEWER_MCP_PORT="0",
                FRAMEVIEWER_MCP_TOKEN=token, FRAMEVIEWER_MCP_READY_FILE=str(ready))
     if relay:
-        env.update(FRAMEVIEWER_EXCHANGE_URL=f"http://127.0.0.1:{relay.port}", FRAMEVIEWER_EXCHANGE_TOKEN=relay.token)
+        env.update(FRAMEVIEWER_EXCHANGE_URL=f"http://127.0.0.1:{relay.port}", FRAMEVIEWER_EXCHANGE_TOKEN=relay.token,
+                   FRAMEVIEWER_EXCHANGE_NAME="分镜审阅 🐈")
     with process([executable], env) as app:
         wait_for(ready.is_file, "Player did not open its MCP port")
         server = json.loads(ready.read_bytes())
@@ -150,11 +152,19 @@ def run(executable, work):
         verify_kit(relay)
         port = relay.port
         addr = f"127.0.0.1:{port}"
+        with player(executable, work / "destination", relay) as recipient:
+            named = wait_for(lambda: [r for r in relay.text("list_receivers")["receivers"] if r["receiver_id"]],
+                             "Receiver did not register its name")[0]
+            assert named["display_name"] == "分镜审阅 🐈" and named["online"]
+            assert named["receiver_id"] == recipient.text("list_receivers")["receivers"][0]["receiver_id"]
+        listed = sender.text("list_receivers", server_ip=addr, server_token=token)["receivers"]
+        assert [r["receiver_id"] for r in listed] == [named["receiver_id"]]
+        assert sender.call("list_receivers", {"server_ip": addr, "server_token": "wrong"}).get("isError")
         sender.text("add_media", paths=[str(movie)])
         sender.text("rename_tab", name="镜头复核")
         tab = sender.text("get_state")["tab_id"]
         package_note = "请检查重心转换。\n第 16 帧 <hold> 🐈"
-        sender_args = {"server_ip": addr, "target_ip": "127.0.0.1", "tab_id": tab,
+        sender_args = {"server_ip": addr, "target_id": named["receiver_id"], "tab_id": tab,
                        "note": package_note, "request_id": str(uuid.uuid4())}
         assert sender.call("send_review", {**sender_args, "server_token": "incorrect"}).get("isError")
         for invalid in (12, "🐈" * 2048 + "x"):
@@ -176,18 +186,40 @@ def run(executable, work):
         subprocess.run([sys.executable, str(script), "send", str(package), "--server", addr, "--target", "192.0.2.33"],
                        cwd=work, env=dict(os.environ, FRAMEVIEWER_EXCHANGE_TOKEN=token),
                        check=True, stdout=subprocess.DEVNULL, timeout=25)
-        other, = set(statuses(relay)) - {review_id}
+        env = dict(os.environ, FRAMEVIEWER_EXCHANGE_TOKEN=token)
+        def cli(*args, check=True):
+            return subprocess.run([sys.executable, str(script), *args, "--server", addr], cwd=work,
+                                  env=env, check=check, capture_output=True, timeout=25)
+        choices = json.loads(cli("receivers").stdout)["receivers"]
+        assert [r["receiver_id"] for r in choices] == [named["receiver_id"]]
+        assert cli("send", str(package), "--target-name", "missing", check=False).returncode
+        assert json.loads(cli("send", str(package), "--target-name", named["display_name"],
+                              "--title", "另一份").stdout)["review_id"]
+        duplicate_id = str(uuid.uuid4())
+        code, _ = relay.request("GET", "/v1/whoami", None, {"Authorization": "Bearer " + token,
+            "FrameViewer-Receiver-Id": duplicate_id,
+            "FrameViewer-Receiver-Name": base64.b64encode(named["display_name"].encode()).decode()})
+        assert code == 200
+        ambiguous = cli("send", str(package), "--target-name", named["display_name"], check=False)
+        assert ambiguous.returncode and b"--target-id" in ambiguous.stderr
+        other = json.loads(cli("send", str(package), "--target-id", duplicate_id).stdout)["review_id"]
+        queued_before = statuses(relay)
     with ExitStack() as desktop:
         with exchange(work / "relay", token, port) as restarted:
-            assert statuses(restarted) == {review_id: "queued", other: "queued"}
-            code, queued = restarted.request("GET", "/v1/inbox/next", None, {"Authorization": "Bearer " + token})
+            assert statuses(restarted) == queued_before and all(s == "queued" for s in queued_before.values())
+            headers = {"Authorization": "Bearer " + token,
+                       "FrameViewer-Receiver-Id": named["receiver_id"],
+                       "FrameViewer-Receiver-Name": base64.b64encode(named["display_name"].encode()).decode()}
+            assert restarted.request("GET", "/v1/inbox/next", None, {"Authorization": "Bearer " + token})[0] == 204
+            code, queued = restarted.request("GET", "/v1/inbox/next", None, headers)
             assert code == 200 and queued["review_id"] == review_id and queued["submitted_at"] > 0
             receiver = desktop.enter_context(player(executable, work / "destination", restarted))
             wait_for(lambda: statuses(restarted).get(review_id) == "delivered", "Receiver did not confirm storage")
             assert statuses(restarted)[other] == "queued"
             idle = receiver.text("list_tabs")
             assert len(idle["tabs"]) == 1 and idle["tabs"][0]["clip_count"] == 0
-            receipt_file, = (work / "destination/inbox").glob("*/receipt.json")
+            receipt_file, = [p for p in (work / "destination/inbox").glob("*/receipt.json")
+                             if json.loads(p.read_bytes())["exchange_id"] == review_id]
             receipt = json.loads(receipt_file.read_bytes())
             assert receipt["exchange_id"] == review_id and receipt["unread"]
             assert receipt["submitted_at"] == queued["submitted_at"]

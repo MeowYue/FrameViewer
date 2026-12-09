@@ -45,11 +45,12 @@
 namespace fv {
 namespace {
 Q_LOGGING_CATEGORY(projectLog, "frameviewer.project")
-const QString videoFilter = "视频文件 (*.mov *.mp4 *.m4v *.mkv *.avi *.webm *.mpg *.mpeg *.m2ts *.mts *.ts "
-                            "*.mxf *.wmv *.flv *.ogv *.vob);;所有文件 (*)";
+const QString videoFilter = "视频和图片 (*.mov *.mp4 *.m4v *.mkv *.avi *.webm *.mpg *.mpeg *.m2ts *.mts *.ts "
+                            "*.mxf *.wmv *.flv *.ogv *.vob *.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.tga *.gif *.apng);;"
+                            "图片 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.tga *.gif *.apng);;所有文件 (*)";
 const QString sceneFilter = "FrameViewer 工程和审阅包 (*.frameview *.frameviewpkg)";
 const QString projectFilter = "工程文件 (*.frameview)";
-const QString packageFilter = "审阅包，含原始视频 (*.frameviewpkg)";
+const QString packageFilter = "审阅包，含原始素材 (*.frameviewpkg)";
 QSet<QString> exportingPackages;
 QString packageKey(const QString &path) {
     const QFileInfo file(path);
@@ -121,16 +122,44 @@ bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
         return true;
     }
     if ((object == window() && event->type() == QEvent::WindowDeactivate) ||
-        (object == this && event->type() == QEvent::Hide))
+        (object == this && event->type() == QEvent::Hide)) {
         m_canvas->releasePanKey();
+        m_canvas->setZoomKeyDown(false);
+    }
     if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress &&
         event->type() != QEvent::KeyRelease)
         return false;
     const auto *target = qobject_cast<QWidget *>(object);
+    auto *key = static_cast<QKeyEvent *>(event);
+    if (event->type() == QEvent::KeyRelease && key->key() == Qt::Key_Z && m_canvas->zoomKeyDown() && !key->isAutoRepeat()) {
+        m_canvas->setZoomKeyDown(false);
+        return true;
+    }
     if (!target || !isVisible() || target->window() != window() || qobject_cast<const QLineEdit *>(target) ||
         qobject_cast<const QPlainTextEdit *>(target) || qobject_cast<const QTextEdit *>(target))
         return false;
-    auto *key = static_cast<QKeyEvent *>(event);
+    if (key->key() == Qt::Key_Z && key->modifiers() == Qt::NoModifier) {
+        event->accept();
+        if (event->type() != QEvent::ShortcutOverride && !key->isAutoRepeat())
+            m_canvas->setZoomKeyDown(event->type() == QEvent::KeyPress);
+        return true;
+    }
+    if (key->modifiers() == Qt::NoModifier) {
+        const int k = key->key();
+        const bool transformKey = m_canvas->tool() == ViewportTool::Transform &&
+            (k == Qt::Key_W || k == Qt::Key_E || k == Qt::Key_R || k == Qt::Key_D);
+        if (k == Qt::Key_F || transformKey) {
+            event->accept();
+            if (event->type() == QEvent::KeyPress && !key->isAutoRepeat()) {
+                if (k == Qt::Key_F) fitSelection();
+                else if (k == Qt::Key_D) m_canvas->togglePivotEdit();
+                else m_canvas->setTransformMode(k == Qt::Key_W ? TransformMode::Move :
+                                                k == Qt::Key_E ? TransformMode::Rotate : TransformMode::Scale);
+                if (transformKey) syncTransformTools();
+            }
+            return true;
+        }
+    }
     if (key->key() != Qt::Key_Space || (key->modifiers() != Qt::NoModifier && !m_canvas->panKeyDown()))
         return false;
     // A tap toggles transport on release, once we know it wasn't a pan.
@@ -165,7 +194,7 @@ void ReviewWindow::handleFileDrag(QDropEvent *drop) {
     }
 }
 void ReviewWindow::openDialog() {
-    auto files = QFileDialog::getOpenFileNames(this, "导入视频", QSettings().value("lastFolder").toString(),
+    auto files = QFileDialog::getOpenFileNames(this, "导入素材", QSettings().value("lastFolder").toString(),
                                                videoFilter);
     if (!files.isEmpty())
         addMedia(files);
@@ -235,6 +264,10 @@ bool ReviewWindow::openProject(const QString &path, QString &error) {
     stopAudio();
     m_canvas->setSources({});
     m_sources.clear();
+    m_isolatedSource = -1;
+    m_fitPending = false;
+    m_canvas->setIsolatedSource(-1);
+    m_canvas->setZoom(0);
     ++m_reviewRevision;
     m_scene = std::move(scene);
     m_timeline->resetView();
@@ -404,6 +437,10 @@ void ReviewWindow::newProject() {
     stopAudio();
     m_canvas->setSources({});
     m_sources.clear();
+    m_isolatedSource = -1;
+    m_fitPending = false;
+    m_canvas->setIsolatedSource(-1);
+    m_canvas->setZoom(0);
     ++m_reviewRevision;
     m_scene = {};
     m_timeline->resetView();
@@ -470,11 +507,31 @@ void ReviewWindow::updateTitle() {
     else
         setWindowModified(m_dirty);
 }
+void ReviewWindow::setIsolation(int index) {
+    if ((index >= 0 && !source(index)) || index == m_isolatedSource) return;
+    m_isolatedSource = index;
+    m_fitPending = false;
+    m_canvas->setIsolatedSource(index);
+    updateEditor();
+    updateRange();
+    invalidate();
+    syncAudio(true);
+}
+void ReviewWindow::fitSelection() {
+    if (!source(editorIndex())) return;
+    if (m_renderDirty) m_fitPending = true;
+    else m_canvas->fitSelectedSource();
+}
 void ReviewWindow::select(int index) {
     if (!source(index) || editorIndex() == index)
         return;
+    m_fitPending = false;
+    if (m_isolatedSource >= 0) {
+        setIsolation(index);
+        return;
+    }
     // Editing either member of a wipe or overlay keeps the two comparison roles in place.
-    if (m_canvas->tool() == ViewportTool::Transform && m_scene.mode >= int(CompareMode::Wipe) &&
+    if (m_canvas->tool() != ViewportTool::Scrub && m_scene.mode >= int(CompareMode::Wipe) &&
         (index == m_scene.primary || index == m_scene.reference)) {
         m_editReference = index == m_scene.reference && index != m_scene.primary;
         updateEditor();
@@ -502,7 +559,6 @@ void ReviewWindow::setTool(ViewportTool tool) {
     updatePencilUndo();
     if (m_canvas->isVisible())
         m_canvas->setFocus(Qt::ShortcutFocusReason);
-    m_editReference = false;
     updateEditor();
     updateRange();
 }
@@ -536,6 +592,11 @@ bool ReviewWindow::removeClip(int index) {
     stopAudio();
     m_sources.erase(m_sources.begin() + index);
     m_scene.clips.removeAt(index);
+    if (index <= m_isolatedSource) {
+        m_isolatedSource = index == m_isolatedSource ? -1 : m_isolatedSource - 1;
+        m_canvas->setIsolatedSource(m_isolatedSource);
+    }
+    m_fitPending = false;
     if (index < m_scene.primary)
         --m_scene.primary;
     else if (index == m_scene.primary)
@@ -617,10 +678,10 @@ void ReviewWindow::rebuildList() {
         labels->addWidget(name);
         auto *meta = new QLabel;
         meta->setProperty("role", "mono");
-        meta->setText(s.info.ready ? QString("%1 × %2   ·   %3 fps")
+        meta->setText(s.info.ready ? QString("%1 × %2   ·   %3")
                                          .arg(s.info.width)
                                          .arg(s.info.height)
-                                         .arg(fpsText(s.info.fps))
+                                         .arg(s.info.stillImage ? QStringLiteral("静态图片") : fpsText(s.info.fps) + " fps")
                       : s.info.error.isEmpty() ? "正在建立帧索引…"
                                                : "素材不可用");
         labels->addWidget(meta);
@@ -673,6 +734,7 @@ int ReviewWindow::endFrame(int index) const {
 int ReviewWindow::sourceFrame(int index, int frame) const {
     const auto &s = m_sources[index];
     const auto &c = m_scene.clips[index];
+    if (s.info.stillImage) return 0;
     if (!s.info.ready || frame < c.offset || frame > endFrame(index))
         return -1;
     const double seconds = sourceSeconds(index, frame);
@@ -690,6 +752,10 @@ int ReviewWindow::displayFrame(int index, int frame) const {
     return sourceFrame(index, frame);
 }
 void ReviewWindow::updateSourceFrameLabel(int index) {
+    if (m_sources[index].info.stillImage) {
+        m_srcFrame->setText("静态图片   ·   全时间线保持");
+        return;
+    }
     const int frame = displayFrame(index, m_scene.frame);
     if (frame < 0 && !m_sources[index].info.indexComplete && m_scene.frame >= m_scene.clips[index].offset &&
         m_scene.frame <= endFrame(index))
@@ -709,7 +775,7 @@ void ReviewWindow::updateRange(bool clamp) {
     for (int i = 0; i < int(m_sources.size()); ++i) {
         auto &s = m_sources[i];
         int start = m_scene.clips[i].offset, end = endFrame(i);
-        if (s.info.ready) {
+        if (s.info.ready && !s.info.stillImage) {
             m_first = std::min(m_first, start);
             m_last = std::max(m_last, end);
         }
@@ -717,6 +783,8 @@ void ReviewWindow::updateRange(bool clamp) {
             loading = true;
         lanes.append({start, end});
     }
+    for (int i = 0; i < int(m_sources.size()); ++i)
+        if (m_sources[i].info.stillImage) lanes[i] = {m_first, m_last};
     if (clamp && !loading)
         m_scene.frame = qBound(m_first, m_scene.frame, m_last);
     const auto [playFirst, playLast] = playbackRange();
@@ -740,6 +808,7 @@ std::pair<int, int> ReviewWindow::playbackRange() const {
     for (int i : visibleIndices()) {
         if (!m_sources[i].info.ready)
             return {0, -1};
+        if (m_sources[i].info.stillImage) continue;
         start = std::max(start, m_scene.clips[i].offset);
         end = std::min(end, endFrame(i));
     }
@@ -852,6 +921,7 @@ std::unique_ptr<VideoSource> ReviewWindow::openSource(const QString &path) {
     return std::make_unique<VideoSource>(path, m_cachePool->open(cacheProjectId(), path));
 }
 void ReviewWindow::setMode(CompareMode mode) {
+    if (m_isolatedSource >= 0) setIsolation(-1);
     if (int(mode) == m_scene.mode)
         return;
     if (m_editReference && mode < CompareMode::Wipe) {
@@ -870,13 +940,19 @@ void ReviewWindow::updateEditor() {
     m_list->setCurrentRow(index);
     bool exists = source(index) != nullptr;
     m_remove->setEnabled(exists);
+    m_isolate->setEnabled(exists);
+    m_isolate->setChecked(m_isolatedSource >= 0);
+    m_isolate->setText(m_isolatedSource >= 0 ? "退出独显" : "独显");
+    m_fitSource->setEnabled(exists);
+
     m_inspector->setVisible(exists);
     m_modes[m_scene.mode]->setChecked(true);
     m_canvas->setMode(CompareMode(m_scene.mode));
     m_canvas->setMix(m_scene.mix);
     m_canvas->setSelectedSource(exists ? index : -1);
+    syncTransformTools();
     bool pair = m_scene.mode >= 2 && m_sources.size() >= 2;
-    m_pairPanel->setVisible(pair);
+    m_pairPanel->setVisible(pair && m_isolatedSource < 0);
     m_reference->clear();
     if (pair)
         for (int i = 0; i < int(m_sources.size()); i++)
@@ -890,8 +966,8 @@ void ReviewWindow::updateEditor() {
     m_loop->setChecked(m_scene.loop);
     m_sound->setChecked(m_scene.sound);
     m_sound->setIcon(icon(m_scene.sound ? Glyph::Sound : Glyph::Mute));
-    bool hasAudio = exists && m_sources[m_scene.primary].info.hasAudio;
-    m_sound->setToolTip(hasAudio ? "播放主素材音频" : "主素材没有音轨");
+    bool hasAudio = exists && m_sources[m_isolatedSource >= 0 ? m_isolatedSource : m_scene.primary].info.hasAudio;
+    m_sound->setToolTip(hasAudio ? "播放当前监看的主素材音频" : "当前监看的主素材没有音轨");
     m_sound->setEnabled(hasAudio);
     m_loop->setEnabled(exists);
     m_play->setIcon(icon(m_direction ? Glyph::Pause : Glyph::Play, theme::white));
@@ -916,9 +992,11 @@ void ReviewWindow::updateEditor() {
     const auto &s = m_sources[index];
     const auto &c = m_scene.clips[index];
     m_sizing->setVisible(s.info.ready);
+    m_timingEdit->setVisible(!s.info.stillImage);
     m_errorPanel->setVisible(!s.info.error.isEmpty());
     m_error->setText(s.info.error);
-    m_spec->setText(s.info.ready ? QString(s.info.indexComplete ? "%1   ·   %2 帧   ·   %3 s" : "%1   ·   约 %2 帧   ·   %3 s")
+    m_spec->setText(s.info.stillImage ? QString("%1   ·   静态图片").arg(s.info.codec.toUpper())
+                 : s.info.ready ? QString(s.info.indexComplete ? "%1   ·   %2 帧   ·   %3 s" : "%1   ·   约 %2 帧   ·   %3 s")
                                        .arg(s.info.codec.toUpper())
                                        .arg(s.info.frameCount)
                                        .arg(s.info.durationSeconds, 0, 'f', 2)
@@ -968,7 +1046,7 @@ void ReviewWindow::editClip(int field) {
 }
 void ReviewWindow::setClipStart(int frame, bool preserveTimelineStart) {
     const int index = editorIndex();
-    if (!source(index) || !m_sources[index].info.ready)
+    if (!source(index) || !m_sources[index].info.ready || m_sources[index].info.stillImage)
         return;
     frame = qBound(-100000000, frame, 100000000);
     auto &clip = m_scene.clips[index];
@@ -990,7 +1068,7 @@ void ReviewWindow::nudgeClip(int frames) {
 }
 void ReviewWindow::trimAtPlayhead(bool inPoint) {
     const int index = editorIndex();
-    if (!source(index))
+    if (!source(index) || m_sources[index].info.stillImage)
         return;
     const int ordinal = sourceFrame(index, m_scene.frame);
     if (ordinal < 0) {

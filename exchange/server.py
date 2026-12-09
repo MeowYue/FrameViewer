@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the FrameViewer store-and-forward exchange with Python 3.9+."""
 import argparse
+import base64
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +20,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 import protocol
-from storage import BLOCK, Problem, Spool, address, identifier
+from storage import BLOCK, Problem, Spool, address, identifier, receiver_name
 
 
 def token_for(directory, token_file):
@@ -167,6 +168,19 @@ class Request(BaseHTTPRequestHandler):
 
     do_POST = do_GET = do_PUT = do_DELETE = serve
 
+    def receiver(self):
+        ids = self.headers.get_all('FrameViewer-Receiver-Id', [])
+        names = self.headers.get_all('FrameViewer-Receiver-Name', [])
+        if not ids and not names:
+            return None, None
+        if len(ids) != 1 or len(names) != 1 or len(names[0]) > 900:
+            raise Problem(400, 'Supply one receiver ID and name.')
+        try:
+            name = base64.b64decode(names[0], validate=True).decode('utf-8')
+        except (ValueError, UnicodeError):
+            raise Problem(400, 'Invalid encoded receiver name.') from None
+        return identifier(ids[0]), receiver_name(name)
+
     def route(self):
         path, separator, query = self.path.partition('?')
         if '#' in self.path or not path.startswith('/') or (separator and not path.startswith('/v1/mirror/')):
@@ -212,15 +226,19 @@ class Request(BaseHTTPRequestHandler):
             self.respond(*protocol.handle(payload, self.headers, spool, peer))
             return
         if path == '/v1/whoami' and self.command == 'GET':
+            device, name = self.receiver()
             with spool.lock, spool.db:
-                spool.heartbeat(peer)
-            self.respond(200, {'ip': peer})
+                spool.heartbeat(peer, device, name)
+            self.respond(200, {'ip': peer, 'receiver_id': device, 'display_name': name} if device else {'ip': peer})
+            return
+        if path == '/v1/receivers' and self.command == 'GET':
+            self.respond(200, spool.list_receivers())
             return
         if path == '/v1/status' and self.command == 'GET':
             self.respond(200, spool.status())
             return
         if path == '/v1/inbox/next' and self.command == 'GET':
-            review = spool.next_review(peer)
+            review = spool.next_review(peer, *self.receiver())
             self.respond(200 if review else 204, review)
             return
         parts = path.strip('/').split('/')
@@ -252,18 +270,18 @@ class Request(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ['v1', 'inbox']:
             review_id = identifier(parts[2])
             if parts[3] == 'package' and self.command == 'GET':
-                self.send_package(peer, review_id)
+                self.send_package(peer, review_id, device=self.receiver()[0])
                 return
             if parts[3] in ('ack', 'reject') and self.command == 'POST':
                 data = self.read_json(4096)
                 if not isinstance(data, dict):
                     raise Problem(400, 'Expected a JSON object.')
-                self.respond(200, spool.finish(peer, review_id, 'delivered' if parts[3] == 'ack' else 'rejected'))
+                self.respond(200, spool.finish(peer, review_id, 'delivered' if parts[3] == 'ack' else 'rejected', self.receiver()[0]))
                 return
         raise Problem(404, 'Unknown exchange route.')
 
-    def send_package(self, target, review_id, mirror=False):
-        with self.server.spool.download(target, review_id, mirror=mirror) as (file, size):
+    def send_package(self, target, review_id, mirror=False, device=None):
+        with self.server.spool.download(target, review_id, mirror=mirror, device=device) as (file, size):
             self.headers_for(200, 'application/octet-stream', size)
             shutil.copyfileobj(file, self.wfile, BLOCK)
 

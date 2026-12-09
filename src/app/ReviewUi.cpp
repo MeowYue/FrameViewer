@@ -289,7 +289,7 @@ void ReviewWindow::buildUi() {
     head->addSpacing(3);
     m_project = label("未命名工程", "muted");
     head->addWidget(m_project, 1);
-    auto *add = button("导入视频", Glyph::Plus, "添加视频到当前工程", "primary");
+    auto *add = button("导入素材", Glyph::Plus, "添加视频或图片到当前工程", "primary");
     head->addWidget(add);
     connect(add, &QPushButton::clicked, this, &ReviewWindow::openDialog);
     auto *save = button("保存工程", Glyph::Save);
@@ -315,7 +315,7 @@ void ReviewWindow::buildUi() {
     auto *mh = hbox(monitor, 14, 8, 3);
     auto *tools = new QButtonGroup(this);
     m_scrubTool = button("逐帧", Glyph::Scrub, "逐帧工具 (A) · 在画面上左右拖动，每 8 像素步进一帧", "mode");
-    m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · 点选素材，拖动平移，拖角点缩放，拖圆点旋转", "mode");
+    m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · W 移动，E 旋转，R 等比缩放，D 编辑或确定枢轴", "mode");
     m_pencilTool = button("画笔", Glyph::Pencil, "画笔工具 (B) · 在当前工程帧上绘制笔迹", "mode");
     m_scrubTool->setObjectName("scrubTool");
     m_transformTool->setObjectName("transformTool");
@@ -337,7 +337,7 @@ void ReviewWindow::buildUi() {
     mh->addStretch();
     auto *zoom = new QComboBox;
     zoom->setObjectName("zoom");
-    zoom->setToolTip("监看倍率 · 按住空格并拖动画布，双击视口恢复适应");
+    zoom->setToolTip("监看倍率 · F 适屏所选素材，按住 Z 拖动缩放，双击视口恢复适应");
     zoom->addItem("适应", 0.);
     zoom->addItem("50%", .5);
     zoom->addItem("100%", 1.);
@@ -356,7 +356,7 @@ void ReviewWindow::buildUi() {
         connect(b, &QPushButton::clicked, this, [this, i] { setMode(CompareMode(i)); });
     }
     mh->addSpacing(6);
-    auto *full = button("", Glyph::Expand, "全屏 / 退出全屏 (F)");
+    auto *full = button("", Glyph::Expand, "全屏 / 退出全屏 (F11)");
     mh->addWidget(full);
     connect(full, &QPushButton::clicked, this, [this] { window()->isFullScreen() ? window()->showNormal() : window()->showFullScreen(); });
     auto *inspectorToggle = button("", Glyph::Sidebar, "收起或展开素材检查器");
@@ -377,9 +377,9 @@ void ReviewWindow::buildUi() {
     big->setAlignment(Qt::AlignCenter);
     big->setPixmap(icon(Glyph::Film, theme::accent, 48).pixmap(48, 48));
     ev->addWidget(big);
-    ev->addWidget(label("将视频拖到这里", "emptyTitle"), 0, Qt::AlignHCenter);
+    ev->addWidget(label("将视频或图片拖到这里", "emptyTitle"), 0, Qt::AlignHCenter);
     ev->addWidget(label("多选文件即可在同一条时间线上对比", "muted"), 0, Qt::AlignHCenter);
-    auto *open = button("选择视频", Glyph::Open);
+    auto *open = button("选择素材", Glyph::Open);
     ev->addWidget(open, 0, Qt::AlignHCenter);
     connect(open, &QPushButton::clicked, this, &ReviewWindow::openDialog);
     m_stack->addWidget(empty);
@@ -387,9 +387,23 @@ void ReviewWindow::buildUi() {
     m_canvas->setObjectName("videoCanvas");
     m_stack->addWidget(m_canvas);
     connect(zoom, &QComboBox::currentIndexChanged, this,
-            [this, zoom](int i) { m_canvas->setZoom(zoom->itemData(i).toDouble()); });
+            [this, zoom](int i) {
+                if (i >= 0 && zoom->itemData(i).toDouble() >= 0)
+                    m_canvas->setZoom(zoom->itemData(i).toDouble());
+            });
     connect(m_canvas, &VideoCanvas::zoomChanged, zoom,
-            [zoom](double v) { zoom->setCurrentIndex(zoom->findData(v)); });
+            [zoom](double v) {
+                const QSignalBlocker block(zoom);
+                int i = zoom->findData(v);
+                if (v < 0 && i < 0) {
+                    zoom->addItem("自定义", v);
+                    i = zoom->count() - 1;
+                } else if (v >= 0) {
+                    int custom = zoom->findData(-1.);
+                    if (custom >= 0) zoom->removeItem(custom);
+                }
+                zoom->setCurrentIndex(i);
+            });
     connect(m_canvas, &VideoCanvas::scrubStarted, this, [this] {
         m_scrubStartFrame = m_scene.frame;
         // Let a queued move replace the playback target before presenting again.
@@ -609,6 +623,15 @@ void ReviewWindow::buildUi() {
     m_trackCount = label("0", "mono");
     sh->addWidget(m_trackCount);
     sh->addStretch();
+    m_isolate = button("独显", Glyph::Single, "只看选中素材，再点一次恢复原对比布局");
+    m_isolate->setObjectName("isolateSource");
+    m_isolate->setCheckable(true);
+    sh->addWidget(m_isolate);
+    connect(m_isolate, &QPushButton::clicked, this, [this](bool on) { setIsolation(on ? editorIndex() : -1); });
+    m_fitSource = button("", Glyph::Fit, "将选中素材完整适配画布 (F)");
+    m_fitSource->setObjectName("fitSource");
+    sh->addWidget(m_fitSource);
+    connect(m_fitSource, &QPushButton::clicked, this, &ReviewWindow::fitSelection);
     auto *smallAdd = button("", Glyph::Plus, "添加素材");
     sh->addWidget(smallAdd);
     connect(smallAdd, &QPushButton::clicked, this, &ReviewWindow::openDialog);
@@ -657,6 +680,10 @@ void ReviewWindow::buildUi() {
     fields->setContentsMargins(0, 0, 0, 0);
     fields->setSpacing(10);
     line(fields);
+    m_timingEdit = new QWidget;
+    auto *timing = new QVBoxLayout(m_timingEdit);
+    timing->setContentsMargins(0, 0, 0, 0);
+    fields->addWidget(m_timingEdit);
     auto *trim = new QGridLayout;
     trim->setVerticalSpacing(5);
     trim->addWidget(label("入点 · 素材帧", "muted"), 0, 0);
@@ -667,7 +694,7 @@ void ReviewWindow::buildUi() {
     m_out->setToolTip("O · 将当前素材帧设为出点");
     trim->addWidget(m_in, 1, 0);
     trim->addWidget(m_out, 1, 1);
-    fields->addLayout(trim);
+    timing->addLayout(trim);
     auto *off = new QHBoxLayout;
     m_offsetMode = new QComboBox;
     m_offsetMode->setObjectName("offsetMode");
@@ -678,7 +705,7 @@ void ReviewWindow::buildUi() {
     off->addStretch();
     m_offset = spin("clipOffset", -100000000, 100000000);
     off->addWidget(m_offset);
-    fields->addLayout(off);
+    timing->addLayout(off);
     connect(m_offsetMode, &QComboBox::currentIndexChanged, this, [this] { updateEditor(); });
     connect(m_offset, &QSpinBox::valueChanged, this, [this](int value) {
         if (m_updating)
@@ -694,7 +721,7 @@ void ReviewWindow::buildUi() {
     auto *align = button("对齐到播放头", Glyph::Link, "将左侧素材帧移动到当前工程帧");
     align->setObjectName("alignFrame");
     anchor->addWidget(align, 1);
-    fields->addLayout(anchor);
+    timing->addLayout(anchor);
     connect(align, &QPushButton::clicked, this, &ReviewWindow::applyAnchor);
     for (auto [w, i] : {std::pair{m_in, 0}, std::pair{m_out, 1}})
         connect(w, &QSpinBox::valueChanged, this, [this, i] {
@@ -710,6 +737,22 @@ void ReviewWindow::buildUi() {
     transformHeader->addWidget(m_resetTransform);
     fields->addLayout(transformHeader);
     connect(m_resetTransform, &QPushButton::clicked, this, [this] { applyTransform(editorIndex(), {}); });
+    m_manipulators = new QWidget;
+    auto *handles = hbox(m_manipulators, 0, 0, 3);
+    const QStringList names = {"移动 W", "旋转 E", "缩放 R", "枢轴 D"};
+    for (int i = 0; i < 4; ++i) {
+        auto *handle = m_transformHandles[i] = new QPushButton(names[i]);
+        handle->setProperty("role", "scope");
+        handle->setCheckable(true);
+        handle->setToolTip(i == 3 ? "移动或旋转枢轴；再按 D 确定" : names[i]);
+        handles->addWidget(handle);
+        connect(handle, &QPushButton::clicked, this, [this, i] {
+            if (i == 3) m_canvas->togglePivotEdit();
+            else m_canvas->setTransformMode(TransformMode(i));
+            syncTransformTools();
+        });
+    }
+    fields->addWidget(m_manipulators);
     auto *transformGrid = new QGridLayout;
     transformGrid->setSpacing(5);
     auto transformField = [this, transformGrid](int row, int col, const char *id, const QString &name,
@@ -747,7 +790,7 @@ void ReviewWindow::buildUi() {
                                   "相对于默认位置，占视口高度的百分比，向下为正",
                                   [](ClipTransform &t, double v) { t.translation.setY(v / 100.); });
     m_rotation = transformField(1, 0, "transformRotation", "旋转", "°", -360., 360., 1.,
-                                "绕裁剪后的画面中心旋转，顺时针为正",
+                                "绕所设枢轴旋转，顺时针为正",
                                 [](ClipTransform &t, double v) { t.rotation = std::fmod(v, 360.); });
     m_scale = transformField(1, 1, "transformScale", "缩放", "%", 100. * ClipTransform::minScale,
                              100. * ClipTransform::maxScale, 1., "相对于原有画面大小等比缩放",
@@ -970,6 +1013,12 @@ void ReviewWindow::syncPencilControls() {
     updatePencilUndo();
 }
 
+void ReviewWindow::syncTransformTools() {
+    m_manipulators->setVisible(m_canvas->tool() == ViewportTool::Transform);
+    for (int i = 0; i < 4; ++i)
+        m_transformHandles[i]->setChecked(m_canvas->pivotEditing() ? i == 3 : i == int(m_canvas->transformMode()));
+}
+
 void ReviewWindow::selectPencil() {
     if (m_pencilMarkType->currentIndex() == 2)
         m_pencilMarkType->setCurrentIndex(0);
@@ -1024,11 +1073,11 @@ void ReviewWindow::buildMenus() {
         close->setShortcuts(QKeySequence::Close);
     }
     m_fileMenu->addAction("打开工程…", QKeySequence("Ctrl+Shift+O"), this, &ReviewWindow::projectDialog);
-    m_fileMenu->addAction("导入视频…", QKeySequence::Open, this, &ReviewWindow::openDialog);
+    m_fileMenu->addAction("导入素材…", QKeySequence::Open, this, &ReviewWindow::openDialog);
     m_fileMenu->addSeparator();
     m_fileMenu->addAction("保存工程", QKeySequence::Save, this, [this] { saveDialog(); });
     m_fileMenu->addAction("工程另存为…", QKeySequence::SaveAs, this, [this] { saveDialog(true); });
-    m_fileMenu->addAction("另存为审阅包（含原始视频）…", this, [this] { saveDialog(true, true); });
+    m_fileMenu->addAction("另存为审阅包（含原始素材）…", this, [this] { saveDialog(true, true); });
     auto *play = makeMenu("播放");
     play->addAction("播放 / 暂停", QKeySequence(Qt::Key_Space), this,
                     [this] { setPlayback(m_direction ? 0 : 1); });
@@ -1076,7 +1125,8 @@ void ReviewWindow::buildMenus() {
         });
         view->addAction(modes[i], this, [this, i] { setMode(CompareMode(i)); });
     }
-    view->addAction("全屏", QKeySequence("F"), this,
+    view->addAction("所选素材适屏 (F)", this, &ReviewWindow::fitSelection);
+    view->addAction("全屏", QKeySequence("F11"), this,
                     [this] { window()->isFullScreen() ? window()->showNormal() : window()->showFullScreen(); });
     auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(esc, &QShortcut::activated, this, [this] {
@@ -1101,20 +1151,20 @@ void ReviewWindow::buildMenus() {
     help->addAction("操作说明", this, [this] {
         QMessageBox::information(
             this, "FrameViewer 操作说明",
-            "将视频一起拖入窗口，或使用「导入视频」。素材帧号从 0 开始。\n\n"
+            "将视频或图片拖入窗口，或使用「导入素材」。素材帧号从 0 开始。静态图片在整个时间线上保持。\n\n"
             "点击素材切换主画面。在擦除或叠化模式下，使用画面下方的菜单选择第二路素材。\n\n"
             "左右方向键每次移动一个工程帧，各路素材按同一时刻的显示时间戳取帧。"
             "播放栏可选择工程帧率，或输入 58.73、30000/1001 等自定义值。\n\n"
             "A 逐帧工具：在视口按住左键，每向左或向右拖动 8 像素移动一帧。\n"
-            "V 变换工具：点选并拖动素材，拖角点等比缩放，拖圆点旋转。画面重叠时可从右侧素材列表点选。"
+            "V 变换工具：W 移动，E 旋转，R 等比缩放。D 编辑枢轴，可移动和旋转，再按 D 确定。"
             "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"
-            "工具栏最右侧的按钮可收起或展开检查器。\n\n"
+            "任一工具下都可从右侧素材列表选中画面，点「独显」临时隐藏其他画面，F 将所选素材适配画布。\n\n"
             "B 画笔工具　在当前工程帧上拖动绘制。检查器可设置笔色、粗细和前后帧残影。"
             "在画布上按 ⌘Z / Ctrl+Z 撤销本帧上个标注。笔迹随工程保存。\n\n"
             "入点与出点均包含该素材帧。「距起点 Offset」指定从时间线起点到素材起播的工程帧数。起播前保持入点帧且静音。"
             "也可切到「起始工程帧」输入绝对帧号。指定素材帧后点击「对齐到播放头」，即可对"
             "齐两个动作。\n\n"
-            "轻按空格 播放或暂停　 按住空格并用左键拖动 平移整个画布\n"
+            "轻按空格 播放或暂停　 空格或 Ctrl 加左键拖动 平移画布　 按住 Z 拖动 缩放　 F11 全屏\n"
             "J / K / L 倒放、暂停、正放　 ← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
             "/ O 设素材入点或出点　 [ / ] 微调素材偏移\n"
             "时间线支持拖动定位、滚轮逐帧、⌘ / Ctrl + "

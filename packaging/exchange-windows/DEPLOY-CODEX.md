@@ -90,28 +90,28 @@ New-NetFirewallRule -Name $ruleName -DisplayName "FrameViewer Exchange $port" -D
 
 ## 4. 发送和收件验收
 
-1. 在可收件的 FrameViewer 上打开「关于 → 审阅交换服务器」，填服务器地址、服务器令牌，勾选接收并应用。复制显示的**本机收件 IP** 给发送端。这是服务器从 TCP 连接实际看到的源 IP。若两台机器经 NAT 共用一个源 IP，给它们配置服务器可见的独立 VPN 地址。记录目标 IP 后，在这台测试播放器暂时关闭交换收件并应用，保留当前工程。
+1. 在可收件的 FrameViewer 上打开「关于 → 审阅交换服务器」，填服务器地址、服务器令牌，勾选接收并应用。「接收端名称」默认使用电脑名，可自行编辑。在服务器首页核对该电脑的名称后，在这台测试播放器暂时关闭交换收件并应用，保留当前工程。
 2. 在发送端任选下面一种方式投递，记下 `review_id`。状态页应先显示这条审阅已经排队（`queued`）。
-3. 重新启用接收播放器的交换收件。打开其右上角审阅列表，看到新条目后检查工程能打开、视频能解码。在网页上按标题和目标 IP 找到这条记录，确认已变为「已送达」。需要按 ID 精确核对时，用交换令牌请求 `GET /v1/status`，在响应的 `reviews` 数组中检查对应 `review_id` 的 `status` 为 `delivered`。如果现场暂时没有接收机，交接时记录该 ID 和 `queued`，明确注明跨机送达待验。
+3. 重新启用接收播放器的交换收件。打开其右上角审阅列表，看到新条目后检查工程能打开、视频能解码。在网页上按标题和接收电脑 找到这条记录，确认已变为「已送达」。需要按 ID 精确核对时，用交换令牌请求 `GET /v1/status`，在响应的 `reviews` 数组中检查对应 `review_id` 的 `status` 为 `delivered`。如果现场暂时没有接收机，交接时记录该 ID 和 `queued`，明确注明跨机送达待验。
 
-4. 在手机镜像里选择同一服务器和桌面目标 IP，核对该条目的提交时间，再下载并打开。也可用交换令牌请求 `GET /v1/mirror/reviews?target_ip=<目标IP>` 查找对应 ID，通过 `GET /v1/mirror/<review_id>/package?target_ip=<目标IP>` 取包并核对列表内的 SHA-256。桌面签收后原包仍可获取。镜像只能读取经此服务器提交的审阅，持有服务器令牌的客户端可以选择任一收件 IP。
-5. 需要验收手机批注回传时，打开手机保存后的工程包并投递到制作机收件 IP。确认或修改由首次提交 TCP 来源地址预填的目标，代发机、代理和旧记录可能需要手动填写。收到新 `review_id` 后，在制作端开包检查批注。
+旧版 iOS 客户端已暂停维护。需要核对既有镜像时，可用交换令牌请求 `GET /v1/mirror/reviews?target_ip=<提交时的目标IP>` 查找对应 ID，通过 `GET /v1/mirror/<review_id>/package?target_ip=<提交时的目标IP>` 取包并核对列表内的 SHA-256。桌面签收后原包仍可获取。
 
-**播放器 MCP。** 让 Agent 在发送方播放器上调用 `send_review`。三个路由字段为服务器地址 `server_ip`、服务器令牌 `server_token`、接收机 IP `target_ip`。可在发送方的「关于 → 审阅交换服务器」预存同一地址的令牌，Agent 即可省略 `server_token`。例如工具参数可以是 `{"server_ip":"192.168.1.20:45782","target_ip":"192.168.1.35","title":"走路镜头复核"}`。可指定 `tab_id` 选择要发的标签。
+**播放器 MCP。** 让 Agent 在发送方播放器上调用 `list_receivers`，传服务器地址 `server_ip`、共享令牌 `server_token`。如果已在「关于 → 审阅交换服务器」保存连接，查询时两个参数均可省略。请用户从电脑名、IP 和在线状态里选定目标，再调用 `send_review`，把选中的 `receiver_id` 作为 `target_id` 传入，同一次发送携带 `server_ip`。对预存地址可省略 `server_token`。可指定 `tab_id` 选择要发的标签。离线电脑也可选，同名时按目录中的 ID 区分。旧版接收端可传 `target_ip` 代替 `target_id`。
 
 **无播放器的 Python 客户端。** 在有原始素材的 Windows 机器解压同一份部署包，设置 `$appDir` 为该机的解压目录，`$base` 为服务器地址。传工程会把所引用的原片一起打包，也可以直接传一段或多段视频。令牌由发送方终端隐藏输入，非交互环境用 `--token-file` 传私密文件路径。
 
 ```powershell
 $client = Join-Path $appDir 'Review-Client.cmd'
-$targetIp = '192.168.1.35'  # 换成播放器显示的本机收件 IP
+& $client receivers --server "$base"
+$targetId = Read-Host '填目录中选定机器的 receiver_id'
 $package = Join-Path $env:TEMP '镜头 A 验收.frameviewpkg'
 & $client pack 'D:\动画素材\镜头 A.mp4' -o "$package" --title '镜头 A 验收'
 if ($LASTEXITCODE -ne 0) { throw '打包失败' }
 $requestId = [guid]::NewGuid().ToString()
-& $client send "$package" --server "$base" --target $targetIp --request-id $requestId
+& $client send "$package" --server "$base" --target-id $targetId --request-id $requestId
 ```
 
-在同一包的一次投递中，重试使用相同 `$requestId` 和相同文件。直接连接交换服务器 MCP 时使用 `$base/mcp`，认证为 HTTP Bearer。工具 `get_review_kit` 的 `part` 可取 `format`、`schema`、`python`。工具 `submit_review` 接受目标 IP、标题和确切字节数，返回同源二进制上传路径。在解压根目录可查阅接口说明 `exchange/README.md`、完整包体规范 `docs/review-package.md` 和清单结构 `docs/review-package.schema.json`。
+在同一包的一次投递中，重试使用相同 `$requestId` 和相同文件。直接连接交换服务器 MCP 时使用 `$base/mcp`，认证为 HTTP Bearer。工具 `get_review_kit` 的 `part` 可取 `format`、`schema`、`python`。工具 `list_receivers` 列出已登记电脑，`submit_review` 接受目标 ID（或旧版目标 IP）、标题和确切字节数，返回同源二进制上传路径。在解压根目录可查阅接口说明 `exchange/README.md`、完整包体规范 `docs/review-package.md` 和清单结构 `docs/review-package.schema.json`。
 
 **交接给制作端 Agent。** 投递和查看反馈各自有一套连接信息。审阅者在播放器里打开已收工程后，从「关于 → MCP 连接」选择制作机可达的 LAN/VPN 地址，并私下分享该页的播放器访问令牌。制作端直连这个地址（默认端口 `45781`），用 `list_tabs`、`list_annotations` 和 `capture_viewport` 读取刚完成的批注和对应画面。记录两端连通性时，分别验证交换服务器的投递端口与审阅播放器的直连端口。
 

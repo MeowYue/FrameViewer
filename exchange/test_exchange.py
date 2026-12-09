@@ -1,4 +1,5 @@
 """Offline delivery, HTTP authorization, routing isolation and resumable queue tests."""
+import base64
 import hashlib
 import http.client
 import io
@@ -140,6 +141,46 @@ class ExchangeTest(unittest.TestCase):
         self.spool.quota = len(self.data)
         self.assertTrue(self.tool('submit_review', {'title': '满额', 'size_bytes': 1, 'target_ip': '127.0.0.1'})['isError'])
         self.assertEqual(self.req('GET', '/v1/mirror/' + review_id + '/package?target_ip=127.0.0.1'), (200, self.data))
+
+    def test_named_receiver_directory_and_routing(self):
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        def headers(device, name):
+            return {'FrameViewer-Receiver-Id': device,
+                    'FrameViewer-Receiver-Name': base64.b64encode(name.encode()).decode()}
+        def register(device, name):
+            return self.req('GET', '/v1/whoami', headers=headers(device, name))
+        self.assertEqual(self.req('GET', '/v1/receivers', authorized=False)[0], 401)
+        self.assertEqual(self.req('GET', '/v1/receivers')[1], {'receivers': []})
+        self.assertEqual(register(first, '审核 🐈')[1]['receiver_id'], first)
+        self.assertEqual(register(second, '审核 🐈')[0], 200)
+        self.assertEqual(register(first, '办公室')[1]['display_name'], '办公室')
+        self.assertEqual(register(first, 'invalid\rname')[0], 400)
+        self.assertEqual(register('bad ID', '审核')[0], 400)
+        self.assertEqual(self.req('GET', '/v1/whoami', headers={'FrameViewer-Receiver-Id': first})[0], 400)
+        with self.spool.lock, self.spool.db:
+            self.spool.db.execute("UPDATE devices SET seen=0 WHERE id=?", (first,))
+        self.stop()
+        self.start()
+        peers = self.req('GET', '/v1/receivers')[1]
+        self.assertEqual(peers, json.loads(self.tool('list_receivers', {})['content'][0]['text']))
+        self.assertEqual([(r['display_name'], r['online']) for r in peers['receivers']], [('审核 🐈', True), ('办公室', False)])
+        reservation = {'target_id': first, 'title': '校样', 'size_bytes': len(self.data), 'request_id': str(uuid.uuid4())}
+        for invalid in ({**reservation, 'target_ip': '127.0.0.1'}, {**reservation, 'target_id': str(uuid.uuid4())}):
+            self.assertTrue(self.tool('submit_review', invalid)['isError'])
+        receipt = json.loads(self.tool('submit_review', reservation)['content'][0]['text'])
+        self.assertEqual(self.put(receipt, self.data)[0], 201)
+        package = '/v1/inbox/' + receipt['review_id'] + '/package'
+        self.assertEqual(self.req('GET', '/v1/inbox/next', headers=headers(second, '审核 🐈'))[0], 204)
+        self.assertEqual(self.req('GET', '/v1/inbox/next')[0], 204)
+        self.assertEqual(self.req('GET', package, headers=headers(second, '审核 🐈'))[0], 404)
+        self.assertEqual(self.req('GET', package)[0], 404)
+        self.assertEqual(self.req('GET', package, headers=headers(first, '办公室')), (200, self.data))
+        # A move to another VPN IP still receives the same named queue and a retry never duplicates it.
+        self.assertEqual(self.spool.next_review('192.0.2.22', first, '新电脑名')['review_id'], receipt['review_id'])
+        self.assertEqual(self.spool.reserve(reservation)['review_id'], receipt['review_id'])
+        self.assertEqual(self.spool.finish('192.0.2.22', receipt['review_id'], 'delivered', first)['status'], 'delivered')
+        peer = next(p for p in self.spool.list_receivers()['receivers'] if p['receiver_id'] == first)
+        self.assertEqual((peer['display_name'], peer['ip']), ('新电脑名', '192.0.2.22'))
 
     def test_peer_isolation_and_credentials(self):
         key = str(uuid.uuid4())

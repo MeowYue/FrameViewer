@@ -27,6 +27,7 @@ struct VideoFrame {
     const std::uint8_t *data[3]{};
     int stride[3]{};
     bool fullRange = false;
+    bool hasAlpha = false;
     YuvMatrix matrix = YuvMatrix::Bt709;
     double pixelAspect = 1.0;
     int rotation = 0; // Clockwise degrees.
@@ -37,6 +38,7 @@ struct VideoFrame {
 struct VideoInfo {
     bool ready = false; // The first picture and media clock are available.
     bool indexComplete = false;
+    bool stillImage = false; // One picture from an image container, held across the project.
     int indexedFrames = 0; // Authoritative presentation-order prefix.
     bool fileMissing = false;
     quint64 indexRevision = 0;

@@ -121,8 +121,9 @@ QStringList mediaReport(const ReviewWindow &window, const QString &projectPath, 
                             info.indexComplete ? QString::number(info.frameCount - 1) + "（自动）" : "跟随素材末帧";
         lines << "" << "素材 " + sourceTag(i) + " · " + QFileInfo(clip.path).fileName() << "读取状态  " + status;
         if (!info.error.isEmpty()) lines << "错误详情  " + info.error;
-        lines << "源帧入点  " + QString::number(clip.in) + "    源帧出点  " + out
-              << "工程起播帧  " + QString::number(clip.offset) + "    相对时间线偏移  " + QString::number(clip.offset - firstFrame);
+        if (info.stillImage) lines << "素材类型  静态图片（覆盖整个工程时间线）";
+        else lines << "源帧入点  " + QString::number(clip.in) + "    源帧出点  " + out
+                   << "工程起播帧  " + QString::number(clip.offset) + "    相对时间线偏移  " + QString::number(clip.offset - firstFrame);
         if (metadata.isEmpty()) {
             lines << "媒体参数  " + (info.error.isEmpty() ? QStringLiteral("等待读取") : unavailable);
             continue;
@@ -141,7 +142,8 @@ QStringList mediaReport(const ReviewWindow &window, const QString &projectPath, 
         if (!brands.isEmpty()) lines << "兼容品牌  " + brands.join(", ");
         lines << "文件大小  " + field(metadata, "fileSizeBytes", " B")
               << "容器时长  " + duration(metadata) << "文件总码率  " + rate;
-        if (info.indexComplete) lines << "索引帧数  " + QString::number(info.frameCount) +
+        if (info.stillImage) lines << "索引帧数  1";
+        else if (info.indexComplete) lines << "索引帧数  " + QString::number(info.frameCount) +
                                  "    视频索引时长  " + QString::number(info.durationSeconds, 'g', 12) + " s";
         else if (info.ready) lines << QString("已确认源帧数  %1    暂估总帧数  %2").arg(info.indexedFrames).arg(info.frameCount);
         const auto tracks = metadata["streams"].toArray();

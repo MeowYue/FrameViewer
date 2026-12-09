@@ -116,6 +116,17 @@
           "maximum": 10000,
           "default": 0
         },
+        "pivot": {
+          "type": "array", "items": {"type": "number", "minimum": -10000, "maximum": 10000}, "minItems": 2, "maxItems": 2,
+          "default": [0, 0], "description": "Local pivot [x,y] from cropped image center. Both axes use unscaled display image widths."
+        },
+        "pivotAnchor": {
+          "type": "array", "items": {"type": "number", "minimum": -10000000, "maximum": 10000000}, "minItems": 2, "maxItems": 2,
+          "description": "Placed pivot relative to layout center, before viewport translation, in the same units. Defaults to pivot."
+        },
+        "pivotAngle": {
+          "type": "number", "default": 0, "description": "Manipulator orientation clockwise relative to image rotation."
+        },
         "rotation": {
           "type": "number",
           "default": 0

@@ -66,6 +66,9 @@ int main(int argc, char **argv) {
     auto *dialog = window.findChild<QDialog *>("aboutDialog");
     if (!dialog || !dialog->isVisible()) return 1;
     auto *address = dialog->findChild<QLineEdit *>("exchangeAddress");
+    auto *name = dialog->findChild<QLineEdit *>("exchangeDisplayName");
+    if (!name || name->text().isEmpty() || name->text() != exchange.displayName()) return 1;
+    name->setText("审阅工作站");
     auto *token = dialog->findChild<QLineEdit *>("exchangeToken");
     auto *enabled = dialog->findChild<QCheckBox *>("exchangeEnabled");
     auto *apply = dialog->findChild<QPushButton *>("applyExchange");
@@ -75,7 +78,7 @@ int main(int argc, char **argv) {
     token->setText("synthetic-test-credential");
     enabled->setChecked(true);
     apply->click();
-    if (!exchange.enabled() || exchange.origin().toString() != "http://127.0.0.1:45782") return 1;
+    if (!exchange.enabled() || exchange.displayName() != "审阅工作站" || exchange.origin().toString() != "http://127.0.0.1:45782") return 1;
     enabled->setChecked(false);
     apply->click();
     QFile config(settingsDir.filePath("review-exchange.json"));

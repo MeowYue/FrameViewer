@@ -281,6 +281,14 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
     const QDir directory = QFileInfo(path).absoluteDir();
     QJsonArray clips;
     for (const auto &clip : scene.clips) {
+        const auto &t = clip.transform;
+        QJsonObject placement{{"x", t.translation.x()}, {"y", t.translation.y()},
+                              {"rotation", t.rotation}, {"scale", t.scale}};
+        if (!t.pivot.isNull() || !t.pivotAnchor.isNull() || t.pivotAngle != 0.) {
+            placement.insert("pivot", QJsonArray{t.pivot.x(), t.pivot.y()});
+            placement.insert("pivotAnchor", QJsonArray{t.pivotAnchor.x(), t.pivotAnchor.y()});
+            placement.insert("pivotAngle", t.pivotAngle);
+        }
         clips.append(QJsonObject{
             {"path", directory.relativeFilePath(clip.path)},
             {"in", clip.in},
@@ -288,10 +296,7 @@ bool saveScene(const QString &path, const Scene &scene, QString &error) {
             {"offset", clip.offset},
             {"phaseSeconds", clip.phaseSeconds},
             {"crop", QJsonArray{clip.crop.left(), clip.crop.top(), clip.crop.right(), clip.crop.bottom()}},
-            {"transform", QJsonObject{{"x", clip.transform.translation.x()},
-                                      {"y", clip.transform.translation.y()},
-                                      {"rotation", clip.transform.rotation},
-                                      {"scale", clip.transform.scale}}}});
+            {"transform", placement}});
     }
     const bool withAnnotations = !scene.annotations.frames.isEmpty() || !scene.annotations.referenceSize.isEmpty() ||
                                  scene.annotations.settings != PencilSettings{};
@@ -395,6 +400,19 @@ bool readSceneDocument(const QJsonObject &object, const QString &path, Scene &sc
         c.transform.rotation = std::fmod(transform["rotation"].toDouble(), 360.0);
         c.transform.scale = qBound(ClipTransform::minScale, transform["scale"].toDouble(1.0),
                                    ClipTransform::maxScale);
+        auto readPoint = [&](const QString &key, QPointF fallback, double bound, QPointF &point) {
+            if (!transform.contains(key)) { point = fallback; return true; }
+            const auto pair = transform.value(key).toArray();
+            if (pair.size() != 2 || !pair[0].isDouble() || !pair[1].isDouble()) return false;
+            point = {pair[0].toDouble(), pair[1].toDouble()};
+            return ClipTransform::validPoint(point, bound);
+        };
+        if (!readPoint("pivot", {}, ClipTransform::maxPivot, c.transform.pivot) ||
+            !readPoint("pivotAnchor", c.transform.pivot, ClipTransform::maxAnchor, c.transform.pivotAnchor)) {
+            error = QStringLiteral("素材变换轴心必须是范围内的两个坐标。");
+            return false;
+        }
+        c.transform.pivotAngle = std::remainder(transform["pivotAngle"].toDouble(), 360.);
         result.clips.push_back(c);
     }
     result.fps = object["fps"].toDouble(24);

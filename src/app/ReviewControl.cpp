@@ -38,7 +38,10 @@ std::optional<int> integer(const QJsonValue &value) {
 
 QJsonObject transformState(const ClipTransform &t) {
     return {{"x_percent", t.translation.x() * 100.}, {"y_percent", t.translation.y() * 100.},
-            {"rotation_degrees", t.rotation}, {"scale_percent", t.scale * 100.}};
+            {"rotation_degrees", t.rotation}, {"scale_percent", t.scale * 100.},
+            {"pivot_x_percent", t.pivot.x() * 100.}, {"pivot_y_percent", t.pivot.y() * 100.},
+            {"pivot_angle_degrees", t.pivotAngle}, {"pivot_anchor_x_percent", t.pivotAnchor.x() * 100.},
+            {"pivot_anchor_y_percent", t.pivotAnchor.y() * 100.}};
 }
 
 QString stageTransforms(const QJsonObject &args, const Scene &scene, QMap<int, ClipTransform> &updates) {
@@ -55,6 +58,8 @@ QString stageTransforms(const QJsonObject &args, const Scene &scene, QMap<int, C
             return QStringLiteral("Specify at least one transform field for clip %1.").arg(*index);
 
         auto t = scene.clips[*index].transform;
+        auto pivot = t.pivot;
+        std::optional<double> anchorX, anchorY;
         for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
             const auto key = it.key();
             const double value = it.value().toDouble(std::numeric_limits<double>::quiet_NaN());
@@ -64,12 +69,29 @@ QString stageTransforms(const QJsonObject &args, const Scene &scene, QMap<int, C
                 t.translation.setY(value / 100.);
             else if (key == "rotation_degrees" && value >= -360. && value <= 360.)
                 t.rotation = std::fmod(value, 360.);
+            else if (key == "pivot_x_percent" && value >= -1.e6 && value <= 1.e6)
+                pivot.setX(value / 100.);
+            else if (key == "pivot_y_percent" && value >= -1.e6 && value <= 1.e6)
+                pivot.setY(value / 100.);
+            else if (key == "pivot_anchor_x_percent" && value >= -1.e9 && value <= 1.e9)
+                anchorX = value / 100.;
+            else if (key == "pivot_anchor_y_percent" && value >= -1.e9 && value <= 1.e9)
+                anchorY = value / 100.;
+            else if (key == "pivot_angle_degrees" && value >= -360. && value <= 360.)
+                t.pivotAngle = std::remainder(value, 360.);
             else if (key == "scale_percent" && value >= 100. * ClipTransform::minScale &&
                      value <= 100. * ClipTransform::maxScale)
                 t.scale = value / 100.;
             else
                 return QStringLiteral("Unknown transform field or invalid numeric range for '%1' on clip %2.").arg(key).arg(*index);
         }
+        // First relocate the pivot on the pre-edit image, then apply the
+        // requested rotation and scale about it, independent of JSON key order.
+        auto original = scene.clips[*index].transform;
+        if (!original.repositionPivot(pivot))
+            return QStringLiteral("The relocated pivot exceeds the supported coordinate range on clip %1.").arg(*index);
+        t.pivot = pivot;
+        t.pivotAnchor = {anchorX.value_or(original.pivotAnchor.x()), anchorY.value_or(original.pivotAnchor.y())};
         updates.insert(*index, t);
     }
     return {};
@@ -96,7 +118,7 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
         const int shown = v.m_annotationFrame ? v.displayFrame(i, *v.m_annotationFrame) : -1;
         clips.append(QJsonObject{{"index", i}, {"path", sc.clips[i].path}, {"ready", info.ready},
             {"error", info.error}, {"fps", info.fps}, {"frame_count", info.frameCount},
-            {"index_complete", info.indexComplete},
+            {"index_complete", info.indexComplete}, {"still_image", info.stillImage},
             {"transform", transformState(sc.clips[i].transform)},
             {"source_frame", shown >= 0 ? QJsonValue(shown) : QJsonValue::Null}});
     }
@@ -107,12 +129,17 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
         {"dirty", v.m_dirty}, {"fps", sc.fps}, {"frame", sc.frame},
         {"presented_frame", v.m_annotationFrame ? QJsonValue(*v.m_annotationFrame) : QJsonValue::Null},
         {"first_frame", v.m_first}, {"last_frame", v.m_last}, {"playing", v.m_direction},
+        {"isolated_clip", v.m_isolatedSource >= 0 ? QJsonValue(v.m_isolatedSource) : QJsonValue(QJsonValue::Null)},
         {"mode", modes.at(sc.mode)}, {"primary", sc.primary}, {"reference", sc.reference},
         {"mix", sc.mix}, {"clips", clips}};
 }
 
 void ReviewControl::dispatch(QObject &request, const QString &tool, const QJsonObject &arguments, Reply reply) {
     auto reject = [&](const QString &error) { reply(failure(error)); };
+    if (tool == "list_receivers") {
+        listExchangeReceivers(request, arguments, std::move(reply));
+        return;
+    }
     if (tool == "list_tabs") {
         reply(success(tabList()));
         return;
@@ -235,12 +262,12 @@ void ReviewControl::dispatch(QObject &request, const QString &tool, const QJsonO
         v.replaceMedia(*index, path);
     } else if (tool == "add_media") {
         const auto paths = args["paths"].toArray();
-        if (paths.isEmpty() || paths.size() > 64) { reject("Supply 1 to 64 video paths."); return; }
+        if (paths.isEmpty() || paths.size() > 64) { reject("Supply 1 to 64 video or image paths."); return; }
         QStringList files;
         for (const auto &item : paths) {
             const auto path = item.toString();
             if (!validFile(path) || isProjectFile(path)) {
-                reject("Expected a readable absolute video file path: " + path);
+                reject("Expected a readable absolute video or image file path: " + path);
                 return;
             }
             files << path;
@@ -268,6 +295,7 @@ void ReviewControl::dispatch(QObject &request, const QString &tool, const QJsonO
             return;
         }
         v.setPlayback(0);
+        if (v.m_isolatedSource >= 0) v.setIsolation(-1);
         if (v.m_scene.mode != mode || v.m_scene.primary != *primary || v.m_scene.reference != *reference || v.m_scene.mix != mix) {
             v.m_scene.mode = mode;
             v.m_scene.primary = *primary;
