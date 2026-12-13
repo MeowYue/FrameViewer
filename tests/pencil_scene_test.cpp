@@ -188,7 +188,7 @@ private slots:
 
     void textAndMixedPaintOrder() {
         Scene source, loaded;
-        const PencilText note{QColor(12, 40, 230, 190), 20.5, {-1.25, 12.75}, QStringLiteral("抬手\n<hold> & ↗")};
+        const PencilText note{QColor(12, 40, 230, 190), 20.5, {-1.25, 12.75}, QStringLiteral("抬手\n<hold> & ↗"), -26.75};
         const PencilStroke stroke{Qt::red, 2.5, {{1, 2}, {3, 4}}};
         source.annotations.referenceSize = QSizeF(640, 480);
         source.annotations.frames[-2] = {note, stroke, note};
@@ -213,6 +213,7 @@ private slots:
             QCOMPARE(restored.fontSize, note.fontSize);
             QCOMPARE(restored.position, note.position);
             QCOMPARE(restored.text, note.text);
+            QCOMPARE(restored.rotation, note.rotation);
         }
     }
 

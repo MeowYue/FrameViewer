@@ -3,6 +3,7 @@
 #include "ReviewWindow.h"
 #include "ProjectTabs.h"
 #include "ReviewPackage.h"
+#include "Timeline.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -112,6 +113,7 @@ QJsonObject ReviewControl::tabList() const {
 
 QJsonObject ReviewControl::state(const ReviewWindow &v) const {
     const auto &sc = v.scene();
+    const auto focus = v.m_timeline->focusRange();
     QJsonArray clips;
     for (int i = 0; i < sc.clips.size(); ++i) {
         const auto &info = v.m_sources[i].info;
@@ -129,6 +131,7 @@ QJsonObject ReviewControl::state(const ReviewWindow &v) const {
         {"dirty", v.m_dirty}, {"fps", sc.fps}, {"frame", sc.frame},
         {"presented_frame", v.m_annotationFrame ? QJsonValue(*v.m_annotationFrame) : QJsonValue::Null},
         {"first_frame", v.m_first}, {"last_frame", v.m_last}, {"playing", v.m_direction},
+        {"focus_range", QJsonObject{{"first", focus.first}, {"last", focus.last}}},
         {"isolated_clip", v.m_isolatedSource >= 0 ? QJsonValue(v.m_isolatedSource) : QJsonValue(QJsonValue::Null)},
         {"mode", modes.at(sc.mode)}, {"primary", sc.primary}, {"reference", sc.reference},
         {"mix", sc.mix}, {"clips", clips}};

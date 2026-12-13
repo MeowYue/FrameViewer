@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QScopedValueRollback>
 #include <QSettings>
 #include <QShortcut>
@@ -116,6 +117,39 @@ protected:
         painter.drawControl(QStyle::CE_PushButton, option);
     }
 };
+// Stack the caption below the icon so every cell fits the same narrow column.
+class InspectorToolButton final : public QPushButton {
+  public:
+    InspectorToolButton(Glyph glyph, const QString &name)
+        : QPushButton(iconFor(glyph, theme::ink), name), m_selected(iconFor(glyph, theme::accent)) {
+        setProperty("role", "inspectorTool");
+        setCheckable(true);
+        setAccessibleName(name);
+        setFocusPolicy(Qt::TabFocus);
+        setCursor(Qt::PointingHandCursor);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+    QSize sizeHint() const override {
+        return {fontMetrics().horizontalAdvance(text()) + 10, fontMetrics().height() + symbolSize + 14};
+    }
+    QSize minimumSizeHint() const override { return sizeHint(); }
+  protected:
+    void paintEvent(QPaintEvent *) override {
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.text.clear();
+        option.icon = {};
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_PushButton, option);
+        (isChecked() ? m_selected : icon()).paint(&painter, 0, 6, width(), symbolSize);
+        painter.setPen(isChecked() ? theme::accent : theme::ink);
+        painter.drawText(rect().adjusted(0, symbolSize + 8, 0, -6), Qt::AlignCenter, text());
+    }
+  private:
+    static constexpr int symbolSize = 20;
+    static QIcon iconFor(Glyph glyph, QColor color) { return fv::icon(glyph, color, symbolSize); }
+    QIcon m_selected;
+};
 QPushButton *button(const QString &name, Glyph glyph, const QString &tip = {}, const QString &role = {}) {
     const auto symbol = icon(glyph, role == "primary" || role == "play" ? theme::white : theme::ink);
     auto *b = role == "mode" ? new MonitorButton(symbol, name) : new QPushButton(symbol, name);
@@ -194,6 +228,39 @@ void ReviewWindow::syncTimeDisplay() {
     m_frame->setToolTip(time ? "时:分:秒.毫秒 · 工程帧 0 为零，输入时间跳转到最近一帧"
                              : "当前工程帧号 · 输入可跳转，左右方向键按工程帧率步进");
     m_range->setText("/  " + (time ? ProjectFrameBox::timeText(m_last, m_scene.fps) : QString::number(m_last)));
+    if (!m_focusFirst) return; // The transport is built before the footer.
+    for (auto *field : {m_focusFirst, m_focusLast}) {
+        const QSignalBlocker block(field);
+        field->setEnabled(m_first < m_last);
+        field->setRange(m_first, m_last);
+        static_cast<ProjectFrameBox *>(field)->setDisplay(time, m_scene.fps);
+        if (!time) {
+            const auto digits = std::max(QString::number(m_first).size(), QString::number(m_last).size());
+            field->setFixedWidth(qMax(66, field->fontMetrics().horizontalAdvance(QString(digits, '8')) + 18));
+        }
+    }
+    syncFocusControls();
+}
+
+void ReviewWindow::syncFocusControls() {
+    const auto view = m_timeline->focusRange();
+    const bool active = view.first != m_first || view.last != m_last;
+    for (auto *field : {m_focusFirst, m_focusLast}) {
+        const QSignalBlocker block(field);
+        const int value = field == m_focusFirst ? view.first : view.last;
+        if (value != field->value()) field->setValue(value);
+    }
+    m_resetFocus->setEnabled(active);
+    m_scope->setText(m_scene.overlapOnly ? "公共区间" : active ? "Focus" : "全段");
+    m_scope->setToolTip(active ? "在 Focus 内播放 · 可进一步限制为可见素材的公共区间"
+                               : "在工程全段和可见素材的公共区间之间切换");
+    const auto [first, last] = playbackRange();
+    m_timeline->setPlaybackRange(m_scene.overlapOnly, first, last);
+}
+
+void ReviewWindow::seekInFocus(int frame) {
+    const auto view = m_timeline->focusRange();
+    seek(std::clamp(frame, view.first, view.last));
 }
 
 void ReviewWindow::syncPlaybackSpeedControls() {
@@ -217,6 +284,14 @@ void ReviewWindow::showRangeSpeedMenu(int first, int last, QPoint globalPos) {
     connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
     menu->addSection(first == last ? QString("工程帧 %1").arg(first)
                                    : QString("工程帧 %1 – %2").arg(first).arg(last));
+    auto *focus = menu->addAction("设为 Focus 范围", this, [this, first, last] {
+        m_timeline->clearSpeedSelection();
+        m_timeline->setFocusRange(first, last);
+    });
+    focus->setObjectName("focusSelection");
+    if (m_resetFocus->isEnabled())
+        menu->addAction("恢复完整时间线", m_resetFocus, &QPushButton::click);
+    menu->addSeparator();
     auto firstIntersection = [first](auto &ranges) {
         return std::lower_bound(ranges.begin(), ranges.end(), first,
                                 [](const SpeedRange &range, int frame) { return range.last < frame; });
@@ -315,8 +390,8 @@ void ReviewWindow::buildUi() {
     auto *mh = hbox(monitor, 14, 8, 3);
     auto *tools = new QButtonGroup(this);
     m_scrubTool = button("逐帧", Glyph::Scrub, "逐帧工具 (A) · 在画面上左右拖动，每 8 像素步进一帧", "mode");
-    m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · W 移动，E 旋转，R 等比缩放，D 编辑或确定枢轴", "mode");
-    m_pencilTool = button("画笔", Glyph::Pencil, "画笔工具 (B) · 在当前工程帧上绘制笔迹", "mode");
+    m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · 点选素材或当前帧的标注，Shift 加选标注\nW 移动，E 旋转 · 素材还可用 R 缩放，D 调整枢轴", "mode");
+    m_pencilTool = button("画笔", Glyph::Pencil, "画笔工具 (B) · 在检查器中选择画线、文字、橡皮擦或框选", "mode");
     m_scrubTool->setObjectName("scrubTool");
     m_transformTool->setObjectName("transformTool");
     m_pencilTool->setObjectName("pencilTool");
@@ -411,7 +486,8 @@ void ReviewWindow::buildUi() {
             schedule();
     });
     connect(m_canvas, &VideoCanvas::scrubOffsetChanged, this, [this](int offset) {
-        int next = int(qBound(qint64(m_first), qint64(m_scrubStartFrame) + offset, qint64(m_last)));
+        const auto view = m_timeline->focusRange();
+        int next = int(qBound(qint64(view.first), qint64(m_scrubStartFrame) + offset, qint64(view.last)));
         if (next != m_scene.frame)
             seek(next);
     });
@@ -543,14 +619,14 @@ void ReviewWindow::buildUi() {
     connect(m_reverse, &QPushButton::clicked, this, [this] { setPlayback(m_direction < 0 ? 0 : -1); });
     auto *prev = button("", Glyph::Back, "上一帧 (←)");
     tr->addWidget(prev);
-    connect(prev, &QPushButton::clicked, this, [this] { seek(m_scene.frame - 1); });
+    connect(prev, &QPushButton::clicked, this, [this] { seekInFocus(m_scene.frame - 1); });
     m_play = button("", Glyph::Play, "播放 / 暂停 (空格)", "play");
     m_play->setFixedSize(36, 29);
     tr->addWidget(m_play);
     connect(m_play, &QPushButton::clicked, this, [this] { setPlayback(m_direction ? 0 : 1); });
     auto *next = button("", Glyph::Forward, "下一帧 (→)");
     tr->addWidget(next);
-    connect(next, &QPushButton::clicked, this, [this] { seek(m_scene.frame + 1); });
+    connect(next, &QPushButton::clicked, this, [this] { seekInFocus(m_scene.frame + 1); });
     m_loop = button("", Glyph::Loop, "循环播放");
     m_loop->setCheckable(true);
     tr->addWidget(m_loop);
@@ -592,7 +668,7 @@ void ReviewWindow::buildUi() {
     work->addWidget(transport);
     m_timeline = new Timeline;
     work->addWidget(m_timeline);
-    connect(m_timeline, &Timeline::scrubbed, this, &ReviewWindow::seek);
+    connect(m_timeline, &Timeline::scrubbed, this, &ReviewWindow::seekInFocus);
     connect(m_timeline, &Timeline::laneSelected, this, &ReviewWindow::select);
     connect(m_timeline, &Timeline::speedMenuRequested, this, &ReviewWindow::showRangeSpeedMenu);
 
@@ -638,14 +714,17 @@ void ReviewWindow::buildUi() {
     m_remove = button("", Glyph::Remove, "移除选中的素材");
     sh->addWidget(m_remove);
     connect(m_remove, &QPushButton::clicked, this, &ReviewWindow::removeSelected);
-    side->addWidget(sourceHeader);
+    auto *sources = new QVBoxLayout;
+    sources->setSpacing(0);
+    sources->addWidget(sourceHeader);
     m_list = new QListWidget;
     m_list->setObjectName("sources");
     m_list->setSelectionMode(QAbstractItemView::SingleSelection);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_list->setMinimumHeight(62);
-    m_list->setMaximumHeight(185);
-    side->addWidget(m_list);
+    m_list->setMinimumHeight(45);
+    sources->addWidget(m_list);
+    side->addLayout(sources);
+    connect(m_list, &QListWidget::itemClicked, m_canvas, &VideoCanvas::clearAnnotationSelection);
     connect(m_list, &QListWidget::currentRowChanged, this, [this](int idx) {
         if (!m_updating)
             select(idx);
@@ -829,8 +908,46 @@ void ReviewWindow::buildUi() {
     scroll->setWidget(m_inspector);
     m_inspectorPages = new QStackedWidget;
     m_inspectorPages->addWidget(scroll);
-    m_inspectorPages->addWidget(buildPencilInspector());
+    auto *pencilPage = buildPencilInspector();
+    m_inspectorPages->addWidget(pencilPage);
+    auto *markTools = new QWidget;
+    markTools->setObjectName("markTransformInspector");
+    auto *markLayout = new QVBoxLayout(markTools);
+    markLayout->setContentsMargins(14, 14, 14, 14);
+    markLayout->setSpacing(9);
+    auto *markTitle = label({}, "heading");
+    markLayout->addWidget(markTitle);
+    auto *markActions = new QHBoxLayout;
+    for (int i = 0; i < 2; ++i) {
+        auto *handle = m_markHandles[i] = new QPushButton(names[i]);
+        handle->setCheckable(true);
+        handle->setCursor(Qt::PointingHandCursor);
+        connect(handle, &QPushButton::clicked, this, [this, i] {
+            m_canvas->setTransformMode(i == 0 ? TransformMode::Move : TransformMode::Rotate);
+            syncTransformTools();
+            m_canvas->setFocus(Qt::ShortcutFocusReason);
+        });
+        markActions->addWidget(handle);
+    }
+    markLayout->addLayout(markActions);
+    auto *markHint = label("按住 Shift 点选可增加或移除标注。\n多选时，标注绕选区中心旋转。", "muted");
+    markHint->setWordWrap(true);
+    markLayout->addWidget(markHint);
+    auto *deselectMarks = new QPushButton("取消选择  Esc");
+    connect(deselectMarks, &QPushButton::clicked, m_canvas, &VideoCanvas::clearAnnotationSelection);
+    markLayout->addWidget(deselectMarks);
+    markLayout->addStretch();
+    m_inspectorPages->addWidget(markTools);
+    connect(m_canvas, &VideoCanvas::annotationSelectionChanged, this, [this, markTitle](int count) {
+        markTitle->setText(QString("标注变换 · 已选 %1 项").arg(count));
+        syncTransformTools();
+    });
     side->addWidget(m_inspectorPages, 1);
+    // The drawing tools stay at the top regardless of how many clips are loaded.
+    connect(m_inspectorPages, &QStackedWidget::currentChanged, side, [this, side, pencilPage] {
+        side->setDirection(m_inspectorPages->currentWidget() == pencilPage
+                           ? QBoxLayout::BottomToTop : QBoxLayout::TopToBottom);
+    });
     line(outer);
     auto *footer = new QWidget;
     footer->setObjectName("footer");
@@ -838,6 +955,7 @@ void ReviewWindow::buildUi() {
     auto *dot = label("●", "accent");
     foot->addWidget(dot);
     m_status = label("就绪", "muted");
+    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     foot->addWidget(m_status, 1);
     m_cache = label({}, "mono");
     m_cache->setObjectName("cacheUsage");
@@ -850,6 +968,61 @@ void ReviewWindow::buildUi() {
     cacheSettings->setCursor(Qt::PointingHandCursor);
     foot->addWidget(cacheSettings);
     connect(cacheSettings, &QPushButton::clicked, this, &ReviewWindow::showCacheSettings);
+    auto *divider = new QFrame;
+    divider->setObjectName("rule");
+    divider->setFixedSize(1, 16);
+    foot->addWidget(divider);
+    auto *focusLabel = label("Focus", "muted");
+    focusLabel->setToolTip("时间线显示和播放范围，包含起止帧。Shift 加左键选段后，也可右键设为 Focus。");
+    foot->addWidget(focusLabel);
+    auto *focusRange = new QHBoxLayout;
+    focusRange->setSpacing(4);
+    foot->addLayout(focusRange);
+    auto focusField = [this, focusRange](bool first) {
+        auto *field = new DragSpinBox<ProjectFrameBox>;
+        field->setObjectName(first ? "focusFirst" : "focusLast");
+        field->setAccessibleName(first ? "Focus 起点" : "Focus 终点");
+        field->setToolTip(field->accessibleName() + " · 跟随左下角切换工程帧或工程时间");
+        field->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        field->setKeyboardTracking(false);
+        field->setAlignment(Qt::AlignCenter);
+        connect(field, &QSpinBox::valueChanged, this, [this, first](int value) {
+            const auto range = m_timeline->focusRange();
+            if (first) m_timeline->setFocusRange(value, std::max(value, range.last));
+            else m_timeline->setFocusRange(std::min(value, range.first), value);
+        });
+        focusRange->addWidget(field);
+        return field;
+    };
+    m_focusFirst = focusField(true);
+    focusRange->addWidget(label("–", "muted"));
+    m_focusLast = focusField(false);
+    m_resetFocus = new QPushButton("全长");
+    m_resetFocus->setObjectName("resetFocus");
+    m_resetFocus->setProperty("role", "scope");
+    m_resetFocus->setToolTip("恢复完整时间线 · 也可双击时间轴");
+    m_resetFocus->setCursor(Qt::PointingHandCursor);
+    foot->addWidget(m_resetFocus);
+    connect(m_resetFocus, &QPushButton::clicked, this, [this] { m_timeline->setFocusRange(m_first, m_last); });
+    connect(m_timeline, &Timeline::focusRangeChanged, this, [this](Lane previous, Lane current, bool panning) {
+        // Panning must not seek now or change the loop on the next playback tick.
+        if (panning && m_direction && !m_playbackBeforePan)
+            m_playbackBeforePan.emplace(previous.first, previous.last);
+        if (!panning || (m_playbackBeforePan && *m_playbackBeforePan == std::pair{current.first, current.last}))
+            m_playbackBeforePan.reset();
+        syncFocusControls();
+        if (panning) return;
+        const auto [first, last] = playbackRange();
+        if (m_direction && (m_scene.frame < first || m_scene.frame > last)) {
+            if (first > last) setPlayback(0);
+            else {
+                m_audioNeedsSeek = true;
+                setPosition(m_direction > 0 ? first : last);
+                m_next = m_clock.nsecsElapsed() / 1.e6 + 1000. /
+                    (m_scene.fps * m_scene.playbackSpeed.effectiveAt(m_scene.frame));
+            }
+        }
+    });
     outer->addWidget(footer);
     for (auto *field : root->findChildren<QAbstractSpinBox *>()) {
         const auto tip = field->toolTip();
@@ -863,23 +1036,60 @@ void ReviewWindow::buildUi() {
 }
 
 QWidget *ReviewWindow::buildPencilInspector() {
+    auto *panel = new QWidget;
+    panel->setObjectName("pencilInspector");
+    auto *page = new QVBoxLayout(panel);
+    page->setContentsMargins(0, 0, 0, 0);
+    page->setSpacing(0);
+
+    // Keep the tool grid pinned while the tool settings and ghost controls scroll.
+    auto *header = new QVBoxLayout;
+    header->setContentsMargins(14, 12, 14, 10);
+    header->setSpacing(8);
+    header->addWidget(label("标注 · Grease Pencil", "heading"));
+    auto *grid = new QGridLayout;
+    grid->setSpacing(5);
+    constexpr int columns = 4;
+    for (int column = 0; column < columns; ++column)
+        grid->setColumnStretch(column, 1);
+    constexpr struct {
+        PencilTool tool;
+        Glyph glyph;
+        const char *id, *name, *tip;
+    } tools[] = {
+        {PencilTool::Draw, Glyph::Pencil, "pencilDraw", "画线", "在当前帧拖动画线，单击画点"},
+        {PencilTool::Text, Glyph::Text, "pencilText", "文字", "点击画面放置文字标注"},
+        {PencilTool::Eraser, Glyph::Eraser, "pencilEraser", "橡皮擦", "点击本帧的笔迹或文字，整项擦除"},
+        {PencilTool::Marquee, Glyph::Marquee, "pencilMarquee", "框选", "拖框选中碰到的所有标注，按住 Shift 可加选"},
+    };
+    m_pencilTools = new QButtonGroup(panel);
+    int cell = 0;
+    for (const auto &tool : tools) {
+        auto *item = new InspectorToolButton(tool.glyph, tool.name);
+        item->setObjectName(tool.id);
+        item->setToolTip(tool.tip);
+        m_pencilTools->addButton(item, int(tool.tool));
+        grid->addWidget(item, cell / columns, cell % columns);
+        ++cell;
+    }
+    header->addLayout(grid);
+    page->addLayout(header);
+    line(page);
+
     auto *scroll = new QScrollArea;
+    // Leave room for the current tool's actions even in a short multi-clip window.
+    scroll->setMinimumHeight(130);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto *panel = new QWidget;
-    panel->setObjectName("pencilInspector");
-    auto *layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(14, 14, 14, 14);
+    page->addWidget(scroll, 1);
+    auto *settingsPanel = new QWidget;
+    auto *layout = new QVBoxLayout(settingsPanel);
+    layout->setContentsMargins(14, 10, 14, 14);
     layout->setSpacing(9);
-    layout->addWidget(label("标注 · Grease Pencil", "heading"));
-    m_pencilMarkType = new QComboBox;
-    m_pencilMarkType->setObjectName("pencilMarkType");
-    m_pencilMarkType->setAccessibleName("标注工具");
-    m_pencilMarkType->addItems({"画线", "文字", "橡皮擦"});
-    m_pencilMarkType->setToolTip("选橡皮擦后，点击当前帧的笔迹或文字可整项擦除");
-    layout->addWidget(m_pencilMarkType);
-    auto *brush = new QGridLayout;
+    auto *brushPanel = new QWidget;
+    auto *brush = new QGridLayout(brushPanel);
+    brush->setContentsMargins(0, 0, 0, 0);
     brush->addWidget(label("颜色", "muted"), 0, 0);
     auto *sizeLabel = label("粗细", "muted");
     brush->addWidget(sizeLabel, 0, 1);
@@ -899,6 +1109,7 @@ QWidget *ReviewWindow::buildPencilInspector() {
     m_pencilWidth->setKeyboardTracking(false);
     m_pencilWidth->setAlignment(Qt::AlignRight);
     auto *sizes = new QStackedWidget;
+    sizes->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     sizes->addWidget(m_pencilWidth);
     m_fontSize = new DragSpinBox<QDoubleSpinBox>;
     m_fontSize->setObjectName("pencilFontSize");
@@ -911,17 +1122,50 @@ QWidget *ReviewWindow::buildPencilInspector() {
     m_fontSize->setAlignment(Qt::AlignRight);
     sizes->addWidget(m_fontSize);
     brush->addWidget(sizes, 1, 1);
-    connect(m_pencilMarkType, &QComboBox::currentIndexChanged, this, [this, sizes, sizeLabel](int index) {
-        sizes->setCurrentIndex(index == 1 ? 1 : 0);
-        sizeLabel->setText(index == 1 ? "字号" : "粗细");
-        m_pencilColor->setEnabled(index != 2);
-        sizes->setEnabled(index != 2);
-        m_canvas->setPencilTextMode(index == 1);
-        m_canvas->setPencilEraserMode(index == 2);
-    });
     brush->setColumnStretch(0, 1);
     brush->setColumnStretch(1, 1);
-    layout->addLayout(brush);
+    layout->addWidget(brushPanel);
+
+    auto *eraseHint = label("点击本帧的笔迹或文字，整项擦除。", "muted");
+    eraseHint->setWordWrap(true);
+    layout->addWidget(eraseHint);
+    auto *selectionPanel = new QWidget;
+    auto *selection = new QVBoxLayout(selectionPanel);
+    selection->setContentsMargins(0, 0, 0, 0);
+    selection->setSpacing(7);
+    auto *actions = new QHBoxLayout;
+    auto *count = label("已选 0 项");
+    count->setObjectName("pencilSelectionCount");
+    actions->addWidget(count, 1);
+    auto *transform = button("变换选区", Glyph::Select, "切换到变换工具 (V)，保留选中的标注");
+    transform->setObjectName("pencilTransformSelection");
+    transform->setEnabled(false);
+    actions->addWidget(transform);
+    selection->addLayout(actions);
+    auto *hint = label("拖框触碰笔迹或文字即可选中。\nShift 加选 · Esc 取消 · W 移动 · E 旋转", "muted");
+    hint->setWordWrap(true);
+    selection->addWidget(hint);
+    layout->addWidget(selectionPanel);
+    connect(m_canvas, &VideoCanvas::annotationSelectionChanged, this, [count, transform](int n) {
+        count->setText(QString("已选 %1 项").arg(n));
+        transform->setEnabled(n > 0);
+    });
+    connect(transform, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Transform); });
+    connect(m_pencilTools, &QButtonGroup::idToggled, this,
+            [this, sizes, sizeLabel, brushPanel, eraseHint, selectionPanel, scroll](int id, bool checked) {
+        if (!checked) return;
+        const auto tool = PencilTool(id);
+        m_canvas->setPencilTool(tool);
+        const bool text = tool == PencilTool::Text;
+        sizes->setCurrentIndex(text ? 1 : 0);
+        sizeLabel->setText(text ? "字号" : "粗细");
+        brushPanel->setVisible(text || tool == PencilTool::Draw);
+        eraseHint->setVisible(tool == PencilTool::Eraser);
+        selectionPanel->setVisible(tool == PencilTool::Marquee);
+        scroll->verticalScrollBar()->setValue(0);
+    });
+    m_pencilTools->button(int(m_canvas->pencilTool()))->setChecked(true);
+
     m_pencilUndo = new QPushButton("撤销本帧标注操作");
     m_pencilUndo->setObjectName("pencilUndo");
     m_pencilUndo->setToolTip(m_viewportPencilUndo->toolTip());
@@ -958,7 +1202,7 @@ QWidget *ReviewWindow::buildPencilInspector() {
     ghost->setColumnStretch(1, 1);
     layout->addWidget(options);
     layout->addStretch();
-    scroll->setWidget(panel);
+    scroll->setWidget(settingsPanel);
 
     auto change = [this](auto member, auto value) {
         auto &settings = m_scene.annotations.settings;
@@ -990,7 +1234,7 @@ QWidget *ReviewWindow::buildPencilInspector() {
             [change](int count) { change(&PencilSettings::after, count); });
     connect(m_ghostStyle, &QComboBox::currentIndexChanged, this,
             [change](int i) { change(&PencilSettings::fade, i == 0); });
-    return scroll;
+    return panel;
 }
 
 void ReviewWindow::syncPencilControls() {
@@ -1014,14 +1258,18 @@ void ReviewWindow::syncPencilControls() {
 }
 
 void ReviewWindow::syncTransformTools() {
+    const bool marks = m_canvas->hasAnnotationSelection();
+    m_inspectorPages->setCurrentIndex(m_canvas->tool() == ViewportTool::Pencil ? 1 : marks ? 2 : 0);
+    for (int i = 0; i < 2; ++i)
+        m_markHandles[i]->setChecked(i == int(m_canvas->transformMode()));
     m_manipulators->setVisible(m_canvas->tool() == ViewportTool::Transform);
     for (int i = 0; i < 4; ++i)
         m_transformHandles[i]->setChecked(m_canvas->pivotEditing() ? i == 3 : i == int(m_canvas->transformMode()));
 }
 
 void ReviewWindow::selectPencil() {
-    if (m_pencilMarkType->currentIndex() == 2)
-        m_pencilMarkType->setCurrentIndex(0);
+    if (m_canvas->pencilTool() == PencilTool::Eraser || m_canvas->pencilTool() == PencilTool::Marquee)
+        m_pencilTools->button(int(PencilTool::Draw))->setChecked(true);
     setTool(ViewportTool::Pencil);
 }
 
@@ -1087,14 +1335,14 @@ void ReviewWindow::buildMenus() {
     auto step = [this](int distance) {
         if (auto *s = qobject_cast<QAbstractSpinBox *>(QApplication::focusWidget()))
             s->clearFocus();
-        seek(m_scene.frame + distance);
+        seekInFocus(m_scene.frame + distance);
     };
     play->addAction("上一帧", QKeySequence(Qt::Key_Left), this, [step] { step(-1); });
     play->addAction("下一帧", QKeySequence(Qt::Key_Right), this, [step] { step(1); });
     play->addAction("后退十帧", QKeySequence("Shift+Left"), this, [step] { step(-10); });
     play->addAction("前进十帧", QKeySequence("Shift+Right"), this, [step] { step(10); });
-    play->addAction("跳到起点", QKeySequence(Qt::Key_Home), this, [this] { seek(m_first); });
-    play->addAction("跳到终点", QKeySequence(Qt::Key_End), this, [this] { seek(m_last); });
+    play->addAction("跳到起点", QKeySequence(Qt::Key_Home), this, [this] { seek(m_timeline->focusRange().first); });
+    play->addAction("跳到终点", QKeySequence(Qt::Key_End), this, [this] { seek(m_timeline->focusRange().last); });
     play->addSeparator();
     m_overlapAction = play->addAction("仅播放当前视图的公共区间");
     m_overlapAction->setCheckable(true);
@@ -1130,7 +1378,9 @@ void ReviewWindow::buildMenus() {
                     [this] { window()->isFullScreen() ? window()->showNormal() : window()->showFullScreen(); });
     auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(esc, &QShortcut::activated, this, [this] {
-        if (window()->isFullScreen())
+        if (m_canvas->hasAnnotationSelection() || m_canvas->marqueeActive())
+            m_canvas->clearAnnotationSelection();
+        else if (window()->isFullScreen())
             window()->showNormal();
         else
             setPlayback(0);
@@ -1159,7 +1409,10 @@ void ReviewWindow::buildMenus() {
             "V 变换工具：W 移动，E 旋转，R 等比缩放。D 编辑枢轴，可移动和旋转，再按 D 确定。"
             "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"
             "任一工具下都可从右侧素材列表选中画面，点「独显」临时隐藏其他画面，F 将所选素材适配画布。\n\n"
-            "B 画笔工具　在当前工程帧上拖动绘制。检查器可设置笔色、粗细和前后帧残影。"
+            "变换工具下可点选本帧笔迹和文字，Shift 加选或取消，W 移动，E 绕选区中心旋转。Esc 取消选择。\n\n"
+            "B 画笔工具　在检查器顶部切换画线、文字、橡皮擦和框选。拖框碰到本帧的笔迹或文字就会选中整项。"
+            "按住 Shift 加选，Esc 取消。按 V 或点「变换选区」可一起移动和旋转。"
+            "检查器可设置笔色、粗细和前后帧残影。"
             "在画布上按 ⌘Z / Ctrl+Z 撤销本帧上个标注。笔迹随工程保存。\n\n"
             "入点与出点均包含该素材帧。「距起点 Offset」指定从时间线起点到素材起播的工程帧数。起播前保持入点帧且静音。"
             "也可切到「起始工程帧」输入绝对帧号。指定素材帧后点击「对齐到播放头」，即可对"
@@ -1167,8 +1420,10 @@ void ReviewWindow::buildMenus() {
             "轻按空格 播放或暂停　 空格或 Ctrl 加左键拖动 平移画布　 按住 Z 拖动 缩放　 F11 全屏\n"
             "J / K / L 倒放、暂停、正放　 ← / → 逐帧　 Shift + ← / → 十帧　 1–4 切换视图\nI "
             "/ O 设素材入点或出点　 [ / ] 微调素材偏移\n"
-            "时间线支持拖动定位、滚轮逐帧、⌘ / Ctrl + "
-            "滚轮缩放；双击显示全长。在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置局部倍速。"
+            "右下角 Focus 编辑时间线的显示和播放范围。按住 Shift 左键拖选，右键可设为 Focus 或调整局部倍速。"
+            "双指滑动只平移时间线，捏合缩放。播放中平移会保留本轮播放范围。"
+            "按住 Alt（Mac 上为 Option），中键拖动平移，右键拖动缩放。双击恢复全长。"
+            "鼠标滚轮逐帧，⌘ / Ctrl 加滚轮缩放。"
             "右键已有色条可修改或移除。工程帧号旁的全局倍速与局部倍速相乘。\n\n"
             "播放头旁的「全段」可切换为公共区间。监看倍率 100% 对应原始像素，Alt "
             "/ Option + 拖动可平移。");

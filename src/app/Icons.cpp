@@ -48,6 +48,26 @@ QIcon icon(Glyph kind, QColor color, int size) {
         poly({{4, 20}, {5, 15}, {16, 4}, {20, 8}, {9, 19}, {4, 20}}, false);
         line(13, 7, 17, 11);
         break;
+    case Glyph::Text:
+        poly({{4, 8}, {4, 5}, {20, 5}, {20, 8}}, false);
+        line(12, 5, 12, 19);
+        line(8, 19, 16, 19);
+        break;
+    case Glyph::Eraser:
+        poly({{3, 14}, {14, 3}, {21, 10}, {11, 20}, {9, 20}, {3, 14}}, false);
+        line(8, 9, 15, 16);
+        line(11, 20, 21, 20);
+        break;
+    case Glyph::Marquee:
+        poly({{7, 4}, {4, 4}, {4, 7}}, false);
+        poly({{17, 4}, {20, 4}, {20, 7}}, false);
+        poly({{4, 17}, {4, 20}, {7, 20}}, false);
+        poly({{20, 17}, {20, 20}, {17, 20}}, false);
+        line(4, 11, 4, 13);
+        line(20, 11, 20, 13);
+        line(11, 4, 13, 4);
+        line(11, 20, 13, 20);
+        break;
     case Glyph::Undo: {
         poly({{9, 4}, {4, 9}, {9, 14}}, false);
         QPainterPath path(QPointF(4, 9));

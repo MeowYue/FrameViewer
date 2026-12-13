@@ -198,6 +198,11 @@
           "type": "number",
           "exclusiveMinimum": 0
         },
+        "rotation_degrees": {
+          "type": "number",
+          "default": 0,
+          "description": "Clockwise rotation around the text origin [x, y], in degrees."
+        },
         "text": {
           "type": "string",
           "minLength": 1,

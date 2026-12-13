@@ -9,6 +9,9 @@
 #include <QJsonArray>
 #include <QTimer>
 #include <QMouseEvent>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSpinBox>
 #include <QTemporaryDir>
@@ -16,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <utility>
 
 using namespace fv;
 namespace {
@@ -53,11 +57,53 @@ void seek(ReviewWindow &w, int frame) {
     check(QTest::qWaitFor([&] { return w.presentedFrame() == frame; }, 15000),
           "project frame never presented");
 }
+void checkPencilTools(ReviewWindow &w, VideoCanvas &canvas) {
+    check(!w.findChild<QComboBox *>("pencilMarkType"), "Pencil tool dropdown still present");
+    const std::pair<QPushButton *, PencilTool> tools[] = {
+        {field<QPushButton>(w, "pencilDraw"), PencilTool::Draw},
+        {field<QPushButton>(w, "pencilText"), PencilTool::Text},
+        {field<QPushButton>(w, "pencilEraser"), PencilTool::Eraser},
+        {field<QPushButton>(w, "pencilMarquee"), PencilTool::Marquee},
+    };
+    check(tools[0].first->isChecked(), "Pencil should start in draw mode");
+    QApplication::processEvents();
+    const auto *sidebar = field<QWidget>(w, "sidebar");
+    QRect previous;
+    for (const auto &[button, mode] : tools) {
+        check(button->isVisible() && !button->icon().isNull() && !button->toolTip().isEmpty() &&
+                  !button->accessibleName().isEmpty(), "Missing pencil tool icon or description");
+        const QRect tile(button->mapTo(sidebar, QPoint()), button->size());
+        check(sidebar->rect().contains(tile) && (previous.isNull() ||
+              (tile.top() == previous.top() && tile.left() > previous.right())),
+              "Pencil tool row is clipped or overlapping");
+        previous = tile;
+        button->click();
+        check(canvas.pencilTool() == mode, "Inspector button selected the wrong tool");
+        for (const auto &[candidate, other] : tools)
+            check(candidate->isChecked() == (other == mode), "Pencil tools are not mutually exclusive");
+    }
+    const auto normal = w.size();
+    w.resize(805, 495);
+    QApplication::processEvents();
+    const auto *inspector = field<QWidget>(w, "pencilInspector");
+    auto *settings = inspector->findChild<QScrollArea *>();
+    const auto *marquee = tools[3].first;
+    const auto top = marquee->mapTo(sidebar, QPoint());
+    check(settings && top.y() < 65 && sidebar->rect().contains(QRect(top, marquee->size())),
+          "Tools should stay at the top of a compact Inspector");
+    auto *scroll = settings->verticalScrollBar();
+    scroll->setValue(scroll->maximum());
+    check(marquee->mapTo(sidebar, QPoint()) == top, "Scrolling the settings moved the tool grid");
+    w.resize(normal);
+    QApplication::processEvents();
+    QTest::keyClick(w.windowHandle(), Qt::Key_B);
+    check(canvas.pencilTool() == PencilTool::Draw && tools[0].first->isChecked() && !w.isDirty(),
+          "Returning from marquee to draw changed the project or left stale tool state");
+}
 void checkTextAndRemoteDrawing(ReviewWindow &w, VideoCanvas &canvas, const QString &project) {
     canvas.setFocus();
     QTest::keyClick(w.windowHandle(), Qt::Key_B);
-    auto &mode = *field<QComboBox>(w, "pencilMarkType");
-    mode.setCurrentIndex(1);
+    field<QPushButton>(w, "pencilText")->click();
     auto &font = *field<QDoubleSpinBox>(w, "pencilFontSize");
     font.setValue(22);
     auto &ghost = *field<QAbstractButton>(w, "pencilGhosting");
@@ -136,16 +182,16 @@ void checkEraseUndoAndTimeline(ReviewWindow &w, VideoCanvas &canvas, const QStri
     QApplication::setActiveWindow(&w);
     canvas.setFocus();
     auto &timeline = *field<Timeline>(w, "timeline");
-    auto &tool = *field<QComboBox>(w, "pencilMarkType");
+    auto &draw = *field<QPushButton>(w, "pencilDraw");
+    auto &eraser = *field<QPushButton>(w, "pencilEraser");
     auto &undo = *field<QAbstractButton>(w, "viewportPencilUndo");
-    const int eraser = tool.findText("橡皮擦");
-    check(eraser >= 0 && tool.isVisible(), "eraser is missing from the Pencil Inspector");
+    check(eraser.isVisible(), "eraser is missing from the Pencil Inspector");
     constexpr int frame = 16;
     const QPoint marker(qRound(35. + frame * (timeline.width() - 51.) / w.lastFrame()), timeline.height() - 29);
     seek(w, frame + 1);
     const QColor emptyMarker = sample(timeline, marker);
     seek(w, frame);
-    tool.setCurrentIndex(0);
+    draw.click();
     const QPoint center(canvas.width() / 2, canvas.height() / 2);
     stroke(canvas, center - QPoint(65, 0), center + QPoint(65, 0));
     stroke(canvas, center - QPoint(0, 32), center + QPoint(0, 32));
@@ -155,8 +201,8 @@ void checkEraseUndoAndTimeline(ReviewWindow &w, VideoCanvas &canvas, const QStri
     check(sample(timeline, marker) != emptyMarker, "annotated frame was missing its timeline mark");
 
     QTest::keyClick(w.windowHandle(), Qt::Key_E);
-    check(canvas.tool() == ViewportTool::Pencil && tool.currentIndex() == 0, "E changed the annotation tool");
-    tool.setCurrentIndex(eraser);
+    check(canvas.tool() == ViewportTool::Pencil && draw.isChecked(), "E changed the annotation tool");
+    eraser.click();
     stroke(canvas, center, center);
     check(w.scene().annotations.frames.value(frame).size() == 2 &&
           !w.scene().annotations.frames.contains(frame + 1), "eraser changed a neighboring ghost frame");
@@ -195,8 +241,8 @@ void checkEraseUndoAndTimeline(ReviewWindow &w, VideoCanvas &canvas, const QStri
     const int textFrame = 8;
     seek(w, textFrame);
     QTest::keyClick(w.windowHandle(), Qt::Key_B);
-    check(canvas.tool() == ViewportTool::Pencil && tool.currentIndex() == 0, "B did not return to drawing");
-    tool.setCurrentIndex(eraser);
+    check(canvas.tool() == ViewportTool::Pencil && draw.isChecked(), "B did not return to drawing");
+    eraser.click();
     const auto text = std::get<PencilText>(w.scene().annotations.frames.value(textFrame).first());
     const auto imagePoint = canvas.referenceToImage(canvas.size()).map(text.position + QPointF(14, 9));
     stroke(canvas, imagePoint.toPoint(), imagePoint.toPoint());
@@ -229,6 +275,7 @@ void run(const QString &fixture, const QString &dir) {
     cv.setFocus();
     QTest::keyClick(w.windowHandle(), Qt::Key_B);
     check(cv.tool() == ViewportTool::Pencil, "B did not select Pencil");
+    checkPencilTools(w, cv);
     auto &width = *field<QDoubleSpinBox>(w, "pencilWidth");
     width.setValue(12);
     auto &ghost = *field<QAbstractButton>(w, "pencilGhosting");

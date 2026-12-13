@@ -19,6 +19,7 @@ struct VideoFrame;
 
 enum class CompareMode { Single, Tiles, Wipe, Overlay };
 enum class ViewportTool { Scrub, Transform, Pencil };
+enum class PencilTool { Draw, Text, Eraser, Marquee };
 enum class TransformMode { Move, Rotate, Scale };
 enum class GraphicsBackend { Pending, OpenGL, Software };
 
@@ -51,12 +52,15 @@ public:
     bool awaitingVideoPresentation() const;
     void setAnnotations(const Annotations &annotations);
     void setAnnotationFrame(std::optional<int> frame);
-    void setPencilTextMode(bool textMode);
-    void setPencilEraserMode(bool eraserMode);
+    void setPencilTool(PencilTool tool);
+    PencilTool pencilTool() const;
+    bool marqueeActive() const;
     QSizeF pencilReferenceSize() const;
     QTransform referenceToImage(QSize imageSize) const;
     bool gestureActive() const;
     bool pencilGestureActive() const;
+    bool hasAnnotationSelection() const;
+    void clearAnnotationSelection();
     QImage captureFrame(bool drawPencil);
     QJsonObject pencilMetadata(QSize imageSize, bool includeStrokes) const;
     void setTool(ViewportTool tool);
@@ -92,6 +96,8 @@ signals:
     void textPlaced(int frame, const QSizeF &referenceSize, const QPointF &position);
     void strokeFinished(int frame, const QSizeF &referenceSize, const PencilStroke &stroke);
     void annotationEraseRequested(int frame, int index);
+    void annotationSelectionChanged(int count);
+    void annotationsTransformed(int frame, const QVector<int> &indices, const PencilMarks &replacements);
     void sourcePicked(int projectIndex);
     void sourceTransformChanged(int projectIndex, const ClipTransform &transform);
     void mixChanged(double mix);
@@ -112,6 +118,10 @@ private:
     std::unique_ptr<Impl> d;
     void drawRaster(QPainter &p);
     void cancelGesture();
+    void setAnnotationSelection(QVector<int> indices);
+    void commitMarquee();
+    bool beginAnnotationTransform(QPointF point, bool toggle);
+    void commitAnnotationTransform();
     void updateGesture(QPointF point);
     void updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifiers);
     void updateMixFromMouse(double x);

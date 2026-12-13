@@ -123,9 +123,11 @@ QJsonObject pencilMarksJson(const PencilMarks &marks) {
                                        {"points", points}});
         } else {
             const auto &note = std::get<PencilText>(marks[index]);
-            texts.append(QJsonObject{{"index", index}, {"color", note.color.name(QColor::HexArgb)},
-                                     {"x", note.position.x()}, {"y", note.position.y()},
-                                     {"font_size", note.fontSize}, {"text", note.text}});
+            QJsonObject text{{"index", index}, {"color", note.color.name(QColor::HexArgb)},
+                             {"x", note.position.x()}, {"y", note.position.y()},
+                             {"font_size", note.fontSize}, {"text", note.text}};
+            if (note.rotation != 0.) text.insert("rotation_degrees", note.rotation);
+            texts.append(text);
         }
     }
     QJsonObject result{{"strokes", strokes}};
@@ -205,7 +207,10 @@ bool readMarks(const QJsonObject &item, PencilMarks &marks) {
                 if (!color.isValid() || !json["x"].isDouble() || !json["y"].isDouble() ||
                     !(fontSize > 0) || value.trimmed().isEmpty() ||
                     value.size() > PencilSettings::maxTextLength) return false;
-                marks.append(PencilText{color, fontSize, {json["x"].toDouble(), json["y"].toDouble()}, value});
+                const auto rotation = json["rotation_degrees"];
+                if (!rotation.isUndefined() && !rotation.isDouble()) return false;
+                marks.append(PencilText{color, fontSize, {json["x"].toDouble(), json["y"].toDouble()}, value,
+                                        std::fmod(rotation.toDouble(), 360.)});
                 ++text;
                 continue;
             }

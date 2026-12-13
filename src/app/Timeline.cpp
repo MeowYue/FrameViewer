@@ -5,12 +5,16 @@
 #include <QFontDatabase>
 #include <QHelpEvent>
 #include <QMouseEvent>
+#include <QNativeGestureEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QToolTip>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace fv {
 namespace {
@@ -19,6 +23,23 @@ constexpr int annotationHeight = 13, speedHeight = 16;
 constexpr int markerRadius = 2;
 constexpr QColor cachedColor{53, 125, 102};
 constexpr QColor annotationColor = theme::tracks[3].ink;
+bool isWheelStep(const QWheelEvent &event) {
+    // Trackpad scrolls can start vertically or end with angle-only momentum.
+    if (event.phase() != Qt::NoScrollPhase || event.source() != Qt::MouseEventNotSynthesized ||
+        event.deviceType() == QInputDevice::DeviceType::TouchPad)
+        return false;
+    const int angle = event.angleDelta().y();
+    if (!angle || angle % QWheelEvent::DefaultDeltasPerStep != 0)
+        return false;
+#ifdef Q_OS_WIN
+    // Qt can deliver precision touchpad scrolling as legacy mouse wheel messages.
+    INPUT_MESSAGE_SOURCE source{};
+    if (GetCurrentInputMessageSource(&source) && source.deviceType == IMDT_TOUCHPAD)
+        return false;
+#endif
+    // Cocoa also supplies an estimated pixel delta for ordinary wheel detents.
+    return true;
+}
 auto firstReadyAtOrAfter(const QVector<Lane> &ranges, int frame) {
     return std::lower_bound(ranges.cbegin(), ranges.cend(), frame,
                             [](const Lane &range, int at) { return range.last < at; });
@@ -40,10 +61,11 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent) {
     setCursor(Qt::CrossCursor);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setAccessibleName("工程时间轴");
-    setToolTip(QStringLiteral("拖动定位 · 滚轮逐帧 · ⌘ / Ctrl + 滚轮缩放 · 双击恢复全长\n"
+    setToolTip(QStringLiteral("拖动定位 · 鼠标滚轮逐帧 · ⌘ / Ctrl + 滚轮缩放 · 双击恢复全长\n"
+                              "双指滑动只平移时间线，捏合缩放。按住 Alt（Mac 上为 Option），中键平移，右键左右拖动缩放\n"
                               "素材轨底部的绿色短线表示帧已缓存，可立即查看\n"
                               "点击批注轨上的紫色标记，定位到有批注的工程帧\n"
-                              "在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置局部倍速"));
+                              "在底部倍速栏拖选帧，或按住 Shift 拖选，右键设置 Focus 范围或局部倍速"));
     setAccessibleDescription(toolTip());
 }
 QVector<int> Timeline::displayedLanes() const {
@@ -56,8 +78,8 @@ QVector<int> Timeline::displayedLanes() const {
 }
 void Timeline::setExtent(int first, int last, QVector<Lane> lanes, int selected) {
     if (first != m_first || last != m_last) {
-        const double extent = qMax(1., double(last) - first);
-        const bool fitted = m_left <= m_first && m_left + m_span >= m_last;
+        const double extent = double(last) - first;
+        const bool fitted = focusRange() == Lane{m_first, m_last};
         m_span = fitted ? extent : qMin(m_span, extent);
         m_left = fitted ? first : std::clamp(m_left, double(first), qMax(double(first), last - m_span));
         if (m_selection) {
@@ -81,11 +103,56 @@ void Timeline::setExtent(int first, int last, QVector<Lane> lanes, int selected)
     update();
 }
 void Timeline::resetView() {
+    stopNavigation();
     m_left = m_first;
-    m_span = qMax(1., double(m_last) - m_first);
+    m_span = double(m_last) - m_first;
     m_ready.clear();
     m_annotationFrames.clear();
     clearSpeedSelection();
+}
+Lane Timeline::focusRange() const {
+    // Round the span once so the duration cannot change during a pan.
+    const int span = qRound(m_span);
+    const int first = std::clamp(qRound(m_left), m_first, m_last - span);
+    return {first, first + span};
+}
+void Timeline::setFocusRange(int first, int last) {
+    first = std::clamp(first, m_first, m_last);
+    last = std::clamp(last, first, m_last);
+    setView(first, double(last) - first);
+}
+double Timeline::panWidth() const {
+    return qMax(1, width() - margin - right);
+}
+void Timeline::setView(double left, double span, bool panning) {
+    const auto previous = focusRange();
+    m_span = std::clamp(span, 0., double(m_last) - m_first);
+    m_left = std::clamp(left, double(m_first), qMax(double(m_first), m_last - m_span));
+    const auto next = focusRange();
+    if (next == previous) return;
+    update();
+    emit focusRangeChanged(previous, next, panning);
+}
+void Timeline::panBy(double dx, double left, double span) {
+    setView(left - dx * qMax(1., span) / panWidth(), span, true);
+}
+void Timeline::zoomAt(double x, double factor, double left, double span) {
+    const double ratio = std::clamp((x - margin) / panWidth(), 0., 1.);
+    // The end frames are inclusive. A one-frame view must still be able to zoom out.
+    const double next = std::clamp((span + 1.) * factor - 1., 0., double(m_last) - m_first);
+    setView(left + (span - next) * ratio, next);
+}
+void Timeline::dragView(double x) {
+    const auto dx = x - m_pressX;
+    if (m_navigation == Qt::RightButton)
+        zoomAt(m_pressX, std::exp2(-dx / 180.), m_pressLeft, m_pressSpan);
+    else
+        panBy(dx, m_pressLeft, m_pressSpan);
+}
+void Timeline::stopNavigation() {
+    m_navigation = Qt::NoButton;
+    m_selecting = false;
+    setCursor(Qt::CrossCursor);
 }
 void Timeline::setReadyRanges(QVector<QVector<Lane>> ranges) {
     if (ranges == m_ready)
@@ -105,28 +172,23 @@ void Timeline::setAnnotationFrames(QVector<int> frames) {
                  annotationHeight));
 }
 int Timeline::frameForX(double x) const {
-    const double frame = m_left + (x - margin) * m_span / qMax(1, width() - margin - right);
-    return qRound(qBound(double(m_first), frame, double(m_last)));
+    const auto [first, last] = focusRange();
+    const double ratio = std::clamp((x - margin) / panWidth(), 0., 1.);
+    return first + qRound(ratio * (last - first));
 }
 double Timeline::xForFrame(double f) const {
-    return margin + (f - m_left) / m_span * qMax(1, width() - margin - right);
+    const auto [first, last] = focusRange();
+    const double span = qMax(1, last - first);
+    return margin + (f - first + (last == first ? .5 : 0.)) / span * panWidth();
 }
 void Timeline::setFrame(int frame) {
     if (m_frame == frame)
         return;
-    const double previousLeft = m_left;
-    const int previousFrame = m_frame;
-    m_frame = frame;
-    if (frame < m_left)
-        m_left = frame;
-    if (frame > m_left + m_span)
-        m_left = frame - m_span;
-    if (m_left != previousLeft) {
-        update();
-    } else {
-        for (int position : {previousFrame, frame})
+    const auto view = focusRange();
+    for (int position : {m_frame, frame})
+        if (position >= view.first && position <= view.last)
             update(QRect(qRound(xForFrame(position)) - 5, 13, 11, height() - 13));
-    }
+    m_frame = frame;
 }
 int Timeline::annotationLaneTop() const {
     return ruler + qBound(2, int(m_lanes.size()), 4) * row + 2;
@@ -145,8 +207,9 @@ std::optional<int> Timeline::annotationAt(const QPointF &pos) const {
                                        [this](int frame, double x) { return xForFrame(frame) < x; });
     std::optional<int> hit;
     double distance = markerRadius + 1.;
+    const auto view = focusRange();
     const auto consider = [&](int frame) {
-        if (frame < m_left || frame > m_left + m_span || frame < m_first || frame > m_last)
+        if (frame < view.first || frame > view.last)
             return;
         const double offset = std::abs(pos.x() - qRound(xForFrame(frame)));
         if (offset <= distance) {
@@ -210,16 +273,20 @@ void Timeline::paintEvent(QPaintEvent *event) {
     f.setStyleHint(QFont::Monospace);
     f.setPixelSize(10);
     p.setFont(f);
-    double approx = m_span * 68. / qMax(1, width() - margin - right);
+    const auto view = focusRange();
+    const auto clampedX = [&](int frame, bool end) {
+        if (view.first == view.last)
+            return end ? width() - right : margin;
+        return qRound(xForFrame(std::clamp(frame, view.first, view.last)));
+    };
+    double approx = (view.last - view.first) * 68. / panWidth();
     double order = std::pow(10., std::floor(std::log10(qMax(1., approx))));
-    int step = qMax(1, int(order * (approx / order <= 1   ? 1
-                                    : approx / order <= 2 ? 2
-                                    : approx / order <= 5 ? 5
-                                                          : 10)));
-    auto begin = qint64(std::ceil(m_left / step)) * step;
+    const auto unit = approx / order;
+    const auto step = qint64(order * (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10));
+    auto begin = qint64(std::ceil(double(view.first) / step)) * step;
     p.save();
     p.setClipRect(QRect(margin - 4, 0, width() - margin - right + 9, height()));
-    for (qint64 frame = begin; frame <= m_left + m_span + 0.1; frame += step) {
+    for (qint64 frame = begin; frame <= view.last; frame += step) {
         int x = qRound(xForFrame(frame));
         p.setPen(theme::line);
         p.drawLine(x, 20, x, height() - 5);
@@ -245,9 +312,9 @@ void Timeline::paintEvent(QPaintEvent *event) {
         p.setPen(track.ink);
         p.drawText(QRect(6, y - 2, 22, row), Qt::AlignCenter, sourceTag(id));
         p.fillRect(margin, y, width() - margin - right, 9, theme::card);
-        int x = qBound(margin, qRound(xForFrame(range.first)), width() - right);
-        int end = qBound(margin, qRound(xForFrame(range.last)), width() - right);
-        if (range.last >= range.first && range.last >= m_left && range.first <= m_left + m_span) {
+        int x = clampedX(range.first, false);
+        int end = clampedX(range.last, true);
+        if (range.last >= range.first && range.last >= view.first && range.first <= view.last) {
             p.fillRect(x, y, qMax(2, end - x + 1), 9, track.wash);
             p.fillRect(x, y, qMax(2, end - x + 1), id == m_selected ? 3 : 1, track.ink);
         }
@@ -258,11 +325,11 @@ void Timeline::paintEvent(QPaintEvent *event) {
         }
     }
     if (m_highlight && !m_lanes.isEmpty()) {
-        const int a = qBound(margin, qRound(xForFrame(m_playFirst)), width() - right);
-        const int b = qBound(margin, qRound(xForFrame(m_playLast)), width() - right);
+        const int a = clampedX(m_playFirst, false);
+        const int b = clampedX(m_playLast, true);
         auto shade = theme::paper;
         shade.setAlpha(185);
-        if (m_playFirst > m_playLast)
+        if (m_playFirst > m_playLast || m_playFirst > view.last || m_playLast < view.first)
             p.fillRect(margin, ruler, width() - right - margin, height() - ruler, shade);
         else {
             p.fillRect(margin, ruler, a - margin, height() - ruler, shade);
@@ -275,9 +342,8 @@ void Timeline::paintEvent(QPaintEvent *event) {
         p.setPen(annotationColor);
         p.drawText(QRect(0, annotationTop, margin, annotationHeight), Qt::AlignCenter, "批注");
         p.fillRect(margin, annotationTop, width() - right - margin, annotationHeight, theme::card);
-        const auto first = std::max({m_first, int(std::ceil(m_left)), frameForX(event->rect().left() - markerRadius - 1)});
-        const auto last = std::min({m_last, int(std::floor(m_left + m_span)),
-                                    frameForX(event->rect().right() + markerRadius + 1)});
+        const auto first = frameForX(event->rect().left() - markerRadius - 1);
+        const auto last = frameForX(event->rect().right() + markerRadius + 1);
         auto marker = std::lower_bound(m_annotationFrames.cbegin(), m_annotationFrames.cend(), first);
         int previousX = -1;
         for (; marker != m_annotationFrames.cend() && *marker <= last; ++marker) {
@@ -319,6 +385,8 @@ void Timeline::paintEvent(QPaintEvent *event) {
                 p.drawRect(selection.adjusted(0, 0, -0.5, -0.5));
             }
         }
+        if (m_frame < view.first || m_frame > view.last)
+            return;
         int x = qRound(xForFrame(m_frame));
         p.setPen(theme::accent);
         p.drawLine(x, 17, x, height() - 4);
@@ -329,6 +397,19 @@ void Timeline::paintEvent(QPaintEvent *event) {
     }
 }
 void Timeline::mousePressEvent(QMouseEvent *e) {
+    if (m_navigation != Qt::NoButton) return;
+    m_suppressMenu = false;
+    if (!m_lanes.isEmpty() && e->modifiers().testFlag(Qt::AltModifier) &&
+        (e->button() == Qt::MiddleButton || e->button() == Qt::RightButton)) {
+        m_navigation = e->button();
+        m_suppressMenu = m_navigation == Qt::RightButton;
+        m_pressX = e->position().x();
+        m_pressLeft = m_left;
+        m_pressSpan = m_span;
+        setCursor(m_navigation == Qt::MiddleButton ? Qt::ClosedHandCursor : Qt::SizeHorCursor);
+        e->accept();
+        return;
+    }
     if (e->button() != Qt::LeftButton || m_lanes.isEmpty())
         return;
     if (e->position().x() >= margin &&
@@ -352,6 +433,13 @@ void Timeline::mousePressEvent(QMouseEvent *e) {
         emit scrubbed(frameForX(e->position().x()));
 }
 void Timeline::mouseMoveEvent(QMouseEvent *e) {
+    if (m_navigation != Qt::NoButton) {
+        if (e->buttons().testFlag(m_navigation))
+            dragView(e->position().x());
+        else
+            stopNavigation();
+        return;
+    }
     if ((e->buttons() & Qt::LeftButton) && !m_lanes.isEmpty()) {
         const int frame = frameForX(e->position().x());
         if (m_selecting)
@@ -361,12 +449,25 @@ void Timeline::mouseMoveEvent(QMouseEvent *e) {
     }
 }
 void Timeline::mouseReleaseEvent(QMouseEvent *e) {
+    if (e->button() == m_navigation && m_navigation != Qt::NoButton) {
+        dragView(e->position().x());
+        stopNavigation();
+        e->accept();
+        return;
+    }
     if (e->button() == Qt::LeftButton && m_selecting) {
         extendSelection(frameForX(e->position().x()));
         m_selecting = false;
     }
 }
 void Timeline::contextMenuEvent(QContextMenuEvent *e) {
+    // Windows posts the menu on release, even if Alt was released mid-drag.
+    if (e->reason() == QContextMenuEvent::Mouse &&
+        (m_suppressMenu || m_navigation != Qt::NoButton || e->modifiers().testFlag(Qt::AltModifier))) {
+        m_suppressMenu = false;
+        e->accept();
+        return;
+    }
     if (m_lanes.isEmpty() || e->pos().x() < margin)
         return;
     const int frame = frameForX(e->pos().x());
@@ -382,6 +483,27 @@ void Timeline::contextMenuEvent(QContextMenuEvent *e) {
     emit speedMenuRequested(m_selection->first, m_selection->last, e->globalPos());
 }
 bool Timeline::event(QEvent *e) {
+    if (e->type() == QEvent::UngrabMouse || e->type() == QEvent::WindowDeactivate || e->type() == QEvent::Hide)
+        stopNavigation();
+    if (e->type() == QEvent::NativeGesture && !m_lanes.isEmpty()) {
+        const auto *gesture = static_cast<QNativeGestureEvent *>(e);
+        switch (gesture->gestureType()) {
+        case Qt::ZoomNativeGesture:
+            if (gesture->value() > -1.)
+                zoomAt(gesture->position().x(), 1. / (1. + gesture->value()), m_left, m_span);
+            break;
+        case Qt::PanNativeGesture:
+            panBy(gesture->delta().x(), m_left, m_span);
+            break;
+        case Qt::BeginNativeGesture:
+        case Qt::EndNativeGesture:
+            break;
+        default:
+            return QWidget::event(e);
+        }
+        e->accept();
+        return true;
+    }
     if (e->type() == QEvent::ToolTip) {
         auto *help = static_cast<QHelpEvent *>(e);
         const auto pos = help->pos();
@@ -421,25 +543,24 @@ bool Timeline::event(QEvent *e) {
     }
     return QWidget::event(e);
 }
-void Timeline::mouseDoubleClickEvent(QMouseEvent *) {
-    m_left = m_first;
-    m_span = qMax(1., double(m_last) - m_first);
-    update();
+void Timeline::mouseDoubleClickEvent(QMouseEvent *e) {
+    if (e->button() == Qt::LeftButton) setFocusRange(m_first, m_last);
+    else mousePressEvent(e);
 }
 void Timeline::wheelEvent(QWheelEvent *e) {
-    int delta = e->angleDelta().y();
-    if (!delta)
-        delta = e->pixelDelta().y();
-    if (!delta)
-        return;
-    if (e->modifiers() & (Qt::ControlModifier | Qt::MetaModifier)) {
-        auto anchor = frameForX(e->position().x());
-        double ratio = qBound(0., (e->position().x() - margin) / qMax(1, width() - margin - right), 1.);
-        m_span = qBound(1., m_span * (delta > 0 ? .8 : 1.25), qMax(1., double(m_last) - m_first));
-        m_left = qBound(double(m_first), anchor - m_span * ratio, qMax(double(m_first), m_last - m_span));
-        update();
-    } else
-        emit scrubbed(qBound(m_first, m_frame + (delta > 0 ? 1 : -1), m_last));
+    if (m_lanes.isEmpty()) return;
+    const bool pixels = e->hasPixelDelta();
+    const auto delta = pixels ? e->pixelDelta() : e->angleDelta();
+    const bool zoom = e->modifiers() & (Qt::ControlModifier | Qt::MetaModifier);
+    if (zoom && delta.y()) {
+        const double factor = pixels ? std::exp2(-delta.y() / 180.) : (delta.y() > 0 ? .8 : 1.25);
+        zoomAt(e->position().x(), factor, m_left, m_span);
+    } else if (delta.x()) {
+        panBy(pixels ? delta.x() : delta.x() / 120. * 40., m_left, m_span);
+    } else if (isWheelStep(*e)) {
+        const auto view = focusRange();
+        emit scrubbed(std::clamp(m_frame + (e->angleDelta().y() > 0 ? 1 : -1), view.first, view.last));
+    }
     e->accept();
 }
 } // namespace fv

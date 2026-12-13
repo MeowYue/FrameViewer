@@ -56,6 +56,14 @@ struct PencilGesture {
     PencilStroke stroke;
 };
 
+struct MarkSelection {
+    QVector<int> indices; // Sorted in paint order, scoped to the displayed frame.
+    QVector<QRectF> bounds;
+    QPointF center; // All geometry stays in annotation reference pixels.
+    QTransform preview;
+    double angle = 0.;
+};
+
 struct CanvasScene {
     std::vector<CanvasSource> sources;
     quint64 videoRevision = 0, displayedRevision = 0;
@@ -76,9 +84,11 @@ struct CanvasScene {
     Annotations annotations;
     std::optional<int> annotationFrame;
     std::optional<PencilGesture> drawing;
+    MarkSelection markSelection;
+    PencilTool pencilTool = PencilTool::Draw;
+    std::optional<QRectF> marquee;
+    bool drawHandles = true;
     bool drawPencil = true;
-    bool textMode = false;
-    bool eraserMode = false;
 
     QTransform pencilTransform(QSizeF reference, QSize viewport) const {
         if (reference.isEmpty() || viewport.isEmpty()) return {};
@@ -543,7 +553,7 @@ private:
     QImage image_;
 };
 
-enum class Drag { None, Scrub, Pencil, Erase, Pan, CanvasPan, CameraZoom, Wipe, Select, Move, MoveX, MoveY,
+enum class Drag { None, Scrub, Pencil, Erase, Marquee, MarkMove, MarkRotate, Pan, CanvasPan, CameraZoom, Wipe, Select, Move, MoveX, MoveY,
                   Scale, Rotate, PivotMove, PivotMoveX, PivotMoveY, PivotRotate };
 
 bool controlPan(Qt::KeyboardModifiers modifiers) {
@@ -709,6 +719,14 @@ QFont pencilTextFont() {
     return font;
 }
 
+QTransform textPlacement(const PencilText &note) {
+    QTransform placement;
+    placement.translate(note.position.x(), note.position.y());
+    placement.rotate(note.rotation);
+    placement.scale(note.fontSize / pencilLayoutSize, note.fontSize / pencilLayoutSize);
+    return placement;
+}
+
 void drawPencilText(QPainter &p, const PencilText &note) {
     // A fixed-size logical font scaled by the painter preserves fractional sizes and
     // places multiline text consistently at the same reference-pixel top-left.
@@ -716,8 +734,7 @@ void drawPencilText(QPainter &p, const PencilText &note) {
     const auto font = pencilTextFont();
     p.setFont(font);
     p.setPen(note.color);
-    p.translate(note.position);
-    p.scale(note.fontSize / pencilLayoutSize, note.fontSize / pencilLayoutSize);
+    p.setWorldTransform(textPlacement(note), true);
     const QFontMetricsF metrics(font, p.device());
     qreal baseline = metrics.ascent();
     for (const auto &line : QStringView(note.text).split(u'\n')) {
@@ -725,6 +742,11 @@ void drawPencilText(QPainter &p, const PencilText &note) {
         baseline += metrics.lineSpacing();
     }
     p.restore();
+}
+
+void drawMark(QPainter &p, const PencilMark &mark) {
+    if (const auto *stroke = std::get_if<PencilStroke>(&mark)) drawStroke(p, *stroke);
+    else drawPencilText(p, std::get<PencilText>(mark));
 }
 
 bool strokeHit(const PencilStroke &stroke, QPointF point, double slop) {
@@ -746,21 +768,135 @@ bool strokeHit(const PencilStroke &stroke, QPointF point, double slop) {
     return false;
 }
 
-bool textHit(const PencilText &note, QPointF point, double slop, const QPaintDevice *device) {
-    if (note.fontSize <= 0 || !note.color.alpha())
-        return false;
-    const double layoutScale = note.fontSize / pencilLayoutSize;
-    point = (point - note.position) / layoutScale;
-    slop /= layoutScale;
+template <typename Visit>
+bool visitTextBoxes(const PencilText &note, const QPaintDevice *device, Visit visit) {
     const QFontMetricsF metrics(pencilTextFont(), device);
     double baseline = metrics.ascent();
     for (const auto &line : QStringView(note.text).split(u'\n')) {
         const auto box = metrics.tightBoundingRect(line.toString()).translated(0, baseline);
-        if (!box.isEmpty() && box.adjusted(-slop, -slop, slop, slop).contains(point))
-            return true;
+        if (!box.isEmpty() && visit(box)) return true;
         baseline += metrics.lineSpacing();
     }
     return false;
+}
+
+bool textHit(const PencilText &note, QPointF point, double slop, const QPaintDevice *device) {
+    if (note.fontSize <= 0 || !note.color.alpha()) return false;
+    point = textPlacement(note).inverted().map(point);
+    slop *= pencilLayoutSize / note.fontSize;
+    return visitTextBoxes(note, device, [&](const QRectF &box) {
+        return box.adjusted(-slop, -slop, slop, slop).contains(point);
+    });
+}
+
+QRectF markBounds(const PencilMark &mark, const QPaintDevice *device) {
+    if (const auto *stroke = std::get_if<PencilStroke>(&mark)) {
+        const auto r = stroke->width / 2.;
+        return QPolygonF(stroke->points).boundingRect().adjusted(-r, -r, r, r);
+    }
+    const auto &note = std::get<PencilText>(mark);
+    const auto placement = textPlacement(note);
+    QRectF result;
+    visitTextBoxes(note, device, [&](const QRectF &box) {
+        result |= placement.mapRect(box);
+        return false;
+    });
+    return result;
+}
+
+QVector<int> marksInMarquee(const CanvasScene &scene, const QWidget &viewport, const QRectF &box) {
+    QVector<int> hits;
+    if (!scene.annotationFrame || scene.annotations.referenceSize.isEmpty()) return hits;
+    const auto marks = scene.annotations.frames.constFind(*scene.annotationFrame);
+    if (marks == scene.annotations.frames.cend()) return hits;
+
+    // Use inclusive device pixels, even for a one-pixel-wide sweep. Hit testing
+    // only runs on release and never reads the underlying video.
+    const auto dpr = viewport.devicePixelRatioF();
+    const auto pixel = [dpr](QPointF p) { return QPoint(qFloor(p.x() * dpr), qFloor(p.y() * dpr)); };
+    const auto area = QRect(pixel(box.topLeft()), pixel(box.bottomRight()))
+                          .intersected(QRect(QPoint(), (QSizeF(viewport.size()) * dpr).toSize()));
+    if (area.isEmpty()) return hits;
+    const auto toPixels = scene.pencilTransform(scene.annotations.referenceSize, viewport.size()) *
+                          QTransform::fromScale(dpr, dpr);
+    for (qsizetype i = 0; i < marks->size(); ++i) {
+        const auto &mark = marks->at(i);
+        const auto bounds = toPixels.mapRect(markBounds(mark, &viewport)).adjusted(-1, -1, 1, 1);
+        const auto overlap = bounds.intersected(QRectF(area)).toAlignedRect();
+        if (overlap.isEmpty()) continue;
+        // A large selection commonly encloses whole strokes. Avoid allocating
+        // and clearing a viewport-sized mask per stroke in that case.
+        if (const auto *stroke = std::get_if<PencilStroke>(&mark);
+            stroke && !stroke->points.isEmpty() && stroke->color.alpha() == 255 &&
+            stroke->width * toPixels.m11() >= 1. && QRectF(area).contains(bounds)) {
+            hits.append(int(i));
+            continue;
+        }
+        // A stroke can cross the box between samples, and a rotated text box
+        // includes empty corners and whitespace. Test the actual rendered ink.
+        QImage mask(overlap.size(), QImage::Format_Alpha8);
+        if (mask.isNull()) continue;
+        mask.fill(0);
+        {
+            QPainter painter(&mask);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setWorldTransform(toPixels * QTransform::fromTranslate(-overlap.x(), -overlap.y()));
+            drawMark(painter, mark);
+        }
+        for (int y = 0; y < mask.height(); ++y) {
+            const auto *row = mask.constScanLine(y);
+            if (std::any_of(row, row + mask.width(), [](uchar alpha) { return alpha != 0; })) {
+                hits.append(int(i));
+                break;
+            }
+        }
+    }
+    return hits;
+}
+
+QPointF updateMarkBounds(MarkSelection &selection, const PencilMarks &marks, const QPaintDevice *device) {
+    selection.bounds.clear();
+    QRectF combined;
+    for (const int index : std::as_const(selection.indices)) {
+        selection.bounds.append(markBounds(marks.at(index), device));
+        combined |= selection.bounds.back();
+    }
+    return combined.center();
+}
+
+bool overMarkHandle(const CanvasScene &scene, QSize viewport, QPointF point) {
+    const auto &selection = scene.markSelection;
+    if (selection.indices.isEmpty()) return false;
+    const auto toCanvas = scene.pencilTransform(scene.annotations.referenceSize, viewport);
+    const double radius = QLineF(point, toCanvas.map(selection.center)).length();
+    return radius <= 9. || (scene.transformMode == TransformMode::Rotate && std::abs(radius - ring) <= 6.);
+}
+
+void drawMarkHandles(QPainter &p, const CanvasScene &scene, QSize viewport) {
+    const auto &selection = scene.markSelection;
+    const auto toCanvas = selection.preview * scene.pencilTransform(scene.annotations.referenceSize, viewport);
+    const double margin = 4. / std::hypot(toCanvas.m11(), toCanvas.m12());
+    const QColor highlight(255, 217, 116);
+    const QColor edge(25, 22, 24, 220);
+    p.save();
+    p.setBrush(Qt::NoBrush);
+    for (const auto &box : selection.bounds) {
+        const auto polygon = toCanvas.map(QPolygonF(box.adjusted(-margin, -margin, margin, margin)));
+        p.setPen(QPen(edge, 2.5));
+        p.drawPolygon(polygon);
+        p.setPen(QPen(highlight, 1.25, Qt::DashLine));
+        p.drawPolygon(polygon);
+    }
+    if (scene.tool == ViewportTool::Transform) {
+        p.translate(toCanvas.map(selection.center));
+        for (bool shadow : {true, false}) {
+            p.setPen(QPen(shadow ? edge : highlight, shadow ? 4. : 1.7));
+            if (scene.transformMode == TransformMode::Rotate) p.drawEllipse(QPointF(), ring, ring);
+            p.drawLine(QPointF(-8, 0), QPointF(8, 0));
+            p.drawLine(QPointF(0, -8), QPointF(0, 8));
+        }
+    }
+    p.restore();
 }
 
 int annotationAt(const CanvasScene &scene, const QWidget &viewport, QPointF point) {
@@ -780,6 +916,13 @@ int annotationAt(const CanvasScene &scene, const QWidget &viewport, QPointF poin
             return int(i);
     }
     return -1;
+}
+
+QVector<int> toggledMark(QVector<int> indices, int hit) {
+    const auto pos = std::lower_bound(indices.begin(), indices.end(), hit);
+    if (pos != indices.end() && *pos == hit) indices.erase(pos);
+    else indices.insert(pos, hit);
+    return indices;
 }
 
 template <typename Visit>
@@ -812,11 +955,22 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
     p.save();
     const QSizeF reference = scene.drawing ? scene.drawing->referenceSize : scene.annotations.referenceSize;
     p.setWorldTransform(scene.pencilTransform(reference, viewport), true);
-    visitPencilLayers(scene, [&](int, double opacity, const PencilMarks &marks) {
+    const auto &selection = scene.markSelection;
+    visitPencilLayers(scene, [&](int frame, double opacity, const PencilMarks &marks) {
         p.setOpacity(opacity);
-        for (const auto &mark : marks) {
-            if (const auto *stroke = std::get_if<PencilStroke>(&mark)) drawStroke(p, *stroke);
-            else drawPencilText(p, std::get<PencilText>(mark));
+        // Preview with a painter matrix. Only the release copies or rewrites points.
+        auto selected = selection.indices.cbegin();
+        const bool preview = frame == *scene.annotationFrame && !selection.preview.isIdentity();
+        for (qsizetype i = 0; i < marks.size(); ++i) {
+            const auto &mark = marks.at(i);
+            const bool transforming = preview && selected != selection.indices.cend() && *selected == i;
+            if (transforming) {
+                ++selected;
+                p.save();
+                p.setWorldTransform(selection.preview, true);
+            }
+            drawMark(p, mark);
+            if (transforming) p.restore();
         }
     });
     if (scene.drawing) {
@@ -851,7 +1005,8 @@ public:
             p.restore();
         }
         const bool labels = scene_.isolated < 0 && scene_.sources.size() >= 2 && scene_.mode != CompareMode::Single;
-        const bool controls = labels || scene_.tool == ViewportTool::Transform;
+        const bool controls = labels || scene_.tool == ViewportTool::Transform ||
+                              (scene_.drawHandles && (scene_.marquee || !scene_.markSelection.indices.isEmpty()));
         if (!controls && scene_.annotations.frames.isEmpty() && !scene_.drawing) return;
         p.setRenderHint(QPainter::Antialiasing);
         drawAnnotations(p, scene_, extent);
@@ -863,7 +1018,8 @@ public:
 
         for (const auto &layer : scene_.layers(extent)) {
             const auto &source = scene_.sources[layer.source];
-            if (scene_.tool == ViewportTool::Transform && source.projectIndex == scene_.selected &&
+            if (scene_.drawHandles && scene_.markSelection.indices.isEmpty() &&
+                scene_.tool == ViewportTool::Transform && source.projectIndex == scene_.selected &&
                 source.projectIndex >= 0 && layer.opacity > 0)
                 drawSelection(p, scene_, source, layerPolygon(scene_, layer, extent, devicePixelRatioF()), layer.clip);
             if (!labels) continue;
@@ -903,6 +1059,16 @@ public:
             p.drawRoundedRect(handle, 6, 6);
             p.drawLine(QPointF(x - 2, handle.center().y() - 4), QPointF(x - 2, handle.center().y() + 4));
             p.drawLine(QPointF(x + 2, handle.center().y() - 4), QPointF(x + 2, handle.center().y() + 4));
+        }
+        if (scene_.drawHandles && !scene_.markSelection.indices.isEmpty())
+            drawMarkHandles(p, scene_, extent);
+        if (scene_.drawHandles && scene_.marquee && !scene_.marquee->isNull()) {
+            p.fillRect(*scene_.marquee, QColor(255, 217, 116, 32));
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(QColor(25, 22, 24, 215), 2.5));
+            p.drawRect(*scene_.marquee);
+            p.setPen(QPen(QColor(255, 217, 116), 1.25, Qt::DashLine));
+            p.drawRect(*scene_.marquee);
         }
     }
 
@@ -954,6 +1120,7 @@ struct VideoCanvas::Impl {
     bool spaceDown = false, spaceUsed = false, zoomHeld = false;
     double initialCameraScale = 1.;
     bool eraseMoved = false;
+    bool marqueeAdd = false;
     Qt::MouseButton button = Qt::NoButton;
     QPointF pressed, initialPan;
     int scrubOffset = 0;
@@ -1044,7 +1211,17 @@ bool VideoCanvas::awaitingVideoPresentation() const {
 }
 
 void VideoCanvas::setAnnotations(const Annotations &annotations) {
-    if (d->drag == Drag::Erase) cancelGesture();
+    if (marqueeActive() || d->drag == Drag::Erase || d->drag == Drag::MarkMove || d->drag == Drag::MarkRotate)
+        cancelGesture();
+    if (hasAnnotationSelection()) {
+        const int frame = *d->scene.annotationFrame;
+        const auto current = annotations.frames.constFind(frame);
+        if (current == annotations.frames.cend() ||
+            current->size() != d->scene.annotations.frames.constFind(frame)->size())
+            clearAnnotationSelection();
+        else
+            updateMarkBounds(d->scene.markSelection, *current, this);
+    }
     d->scene.annotations = annotations;
     d->overlay->update();
 }
@@ -1052,6 +1229,7 @@ void VideoCanvas::setAnnotations(const Annotations &annotations) {
 void VideoCanvas::setAnnotationFrame(std::optional<int> frame) {
     if (frame == d->scene.annotationFrame) return;
     if (pencilGestureActive()) cancelGesture();
+    clearAnnotationSelection();
     d->scene.annotationFrame = frame;
     if (!d->scene.annotations.frames.isEmpty()) d->overlay->update();
 }
@@ -1061,11 +1239,44 @@ bool VideoCanvas::gestureActive() const {
 }
 
 bool VideoCanvas::pencilGestureActive() const {
-    return d->scene.drawing.has_value() || d->drag == Drag::Erase;
+    return d->scene.drawing.has_value() || d->drag == Drag::Erase || marqueeActive() ||
+           d->drag == Drag::MarkMove || d->drag == Drag::MarkRotate;
+}
+
+bool VideoCanvas::marqueeActive() const { return d->drag == Drag::Marquee; }
+
+bool VideoCanvas::hasAnnotationSelection() const {
+    return !d->scene.markSelection.indices.isEmpty();
+}
+
+void VideoCanvas::clearAnnotationSelection() {
+    if (marqueeActive() || d->drag == Drag::MarkMove || d->drag == Drag::MarkRotate) cancelGesture();
+    if (!hasAnnotationSelection()) return;
+    d->scene.markSelection = {};
+    d->overlay->update();
+    emit annotationSelectionChanged(0);
+}
+
+void VideoCanvas::setAnnotationSelection(QVector<int> indices) {
+    auto &scene = d->scene;
+    if (indices == scene.markSelection.indices) return;
+    if (indices.isEmpty() || !scene.annotationFrame) {
+        clearAnnotationSelection();
+        return;
+    }
+    const auto marks = scene.annotations.frames.constFind(*scene.annotationFrame);
+    if (marks == scene.annotations.frames.cend()) return;
+    if (scene.transformMode == TransformMode::Scale) scene.transformMode = TransformMode::Move;
+    auto &selection = scene.markSelection;
+    selection.indices = std::move(indices);
+    selection.center = updateMarkBounds(selection, *marks, this);
+    d->overlay->update();
+    emit annotationSelectionChanged(int(selection.indices.size()));
 }
 
 QImage VideoCanvas::captureFrame(bool drawPencil) {
     QScopedValueRollback guard(d->scene.drawPencil, drawPencil);
+    QScopedValueRollback handles(d->scene.drawHandles, false);
     if (isVisible())
         return grab().toImage();
 
@@ -1082,21 +1293,15 @@ QImage VideoCanvas::captureFrame(bool drawPencil) {
     return image;
 }
 
-void VideoCanvas::setPencilTextMode(bool textMode) {
-    if (d->scene.textMode == textMode) return;
+void VideoCanvas::setPencilTool(PencilTool tool) {
+    if (d->scene.pencilTool == tool) return;
     cancelGesture();
-    d->scene.textMode = textMode;
-    if (textMode) d->scene.eraserMode = false;
+    if (d->scene.tool == ViewportTool::Pencil) clearAnnotationSelection();
+    d->scene.pencilTool = tool;
     updateHoverCursor(mapFromGlobal(QCursor::pos()), Qt::NoModifier);
 }
 
-void VideoCanvas::setPencilEraserMode(bool eraserMode) {
-    if (d->scene.eraserMode == eraserMode) return;
-    cancelGesture();
-    d->scene.eraserMode = eraserMode;
-    if (eraserMode) d->scene.textMode = false;
-    updateHoverCursor(mapFromGlobal(QCursor::pos()), Qt::NoModifier);
-}
+PencilTool VideoCanvas::pencilTool() const { return d->scene.pencilTool; }
 
 QSizeF VideoCanvas::pencilReferenceSize() const {
     const auto &reference = d->scene.annotations.referenceSize;
@@ -1185,6 +1390,8 @@ ViewportTool VideoCanvas::tool() const { return d->scene.tool; }
 void VideoCanvas::setTool(ViewportTool tool) {
     if (tool == d->scene.tool) return;
     cancelGesture();
+    if (tool != ViewportTool::Transform) clearAnnotationSelection();
+    else if (hasAnnotationSelection()) d->scene.transformMode = TransformMode::Move;
     d->scene.editingPivot = false;
     d->scene.tool = tool;
     d->overlay->update();
@@ -1193,6 +1400,7 @@ void VideoCanvas::setTool(ViewportTool tool) {
 
 void VideoCanvas::setSelectedSource(int projectIndex) {
     if (d->scene.selected == projectIndex) return;
+    clearAnnotationSelection();
     if (d->drag != Drag::None && d->picked.projectIndex >= 0 && d->picked.projectIndex != projectIndex)
         cancelGesture();
     d->scene.editingPivot = false;
@@ -1246,6 +1454,7 @@ void VideoCanvas::setZoomKeyDown(bool held) {
 bool VideoCanvas::zoomKeyDown() const { return d->zoomHeld; }
 
 void VideoCanvas::setTransformMode(TransformMode mode) {
+    if (hasAnnotationSelection() && mode == TransformMode::Scale) return;
     if (tool() != ViewportTool::Transform || (mode == d->scene.transformMode && !d->scene.editingPivot)) return;
     cancelGesture();
     d->scene.transformMode = mode;
@@ -1257,7 +1466,7 @@ void VideoCanvas::setTransformMode(TransformMode mode) {
 TransformMode VideoCanvas::transformMode() const { return d->scene.transformMode; }
 
 void VideoCanvas::togglePivotEdit() {
-    if (tool() != ViewportTool::Transform || d->scene.selected < 0) return;
+    if (tool() != ViewportTool::Transform || d->scene.selected < 0 || hasAnnotationSelection()) return;
     cancelGesture();
     d->scene.editingPivot = !d->scene.editingPivot;
     d->overlay->update();
@@ -1379,6 +1588,15 @@ void VideoCanvas::updateMixFromMouse(double x) {
 }
 
 void VideoCanvas::cancelGesture() {
+    if (d->scene.marquee) {
+        d->scene.marquee.reset();
+        d->overlay->update();
+    }
+    if (d->drag == Drag::MarkMove || d->drag == Drag::MarkRotate) {
+        d->scene.markSelection.preview = {};
+        d->scene.markSelection.angle = 0.;
+        d->overlay->update();
+    }
     if (d->scene.drawing) {
         d->scene.drawing.reset();
         d->overlay->update();
@@ -1403,17 +1621,98 @@ void VideoCanvas::updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifie
     if (d->spaceDown || controlPan(modifiers)) { setCursor(Qt::OpenHandCursor); return; }
     if (zoom() > 0 && modifiers.testFlag(Qt::AltModifier)) { setCursor(Qt::OpenHandCursor); return; }
     if (tool() == ViewportTool::Pencil) {
-        if (d->scene.eraserMode) setCursor(Qt::PointingHandCursor);
-        else setCursor(d->scene.textMode ? Qt::IBeamCursor : Qt::CrossCursor);
+        if (pencilTool() == PencilTool::Eraser) setCursor(Qt::PointingHandCursor);
+        else setCursor(pencilTool() == PencilTool::Text ? Qt::IBeamCursor : Qt::CrossCursor);
         return;
     }
     if (tool() != ViewportTool::Transform && wipeGrip(d->scene, size()).contains(point)) { setCursor(Qt::SplitHCursor); return; }
     if (tool() == ViewportTool::Scrub) { setCursor(Qt::SizeHorCursor); return; }
+    if (!d->scene.editingPivot && (overMarkHandle(d->scene, size(), point) || annotationAt(d->scene, *this, point) >= 0)) {
+        setCursor(transformMode() == TransformMode::Rotate ? Qt::CrossCursor : Qt::OpenHandCursor);
+        return;
+    }
     const Pick hit = pickSource(d->scene, size(), devicePixelRatioF(), point);
     if (hit.projectIndex < 0) { unsetCursor(); return; }
     if (hit.action == Drag::Rotate || hit.action == Drag::PivotRotate) setCursor(Qt::CrossCursor);
     else if (hit.action == Drag::Scale) setCursor(Qt::SizeFDiagCursor);
     else setCursor(Qt::OpenHandCursor);
+}
+
+void VideoCanvas::commitMarquee() {
+    const auto box = *d->scene.marquee;
+    const bool add = d->marqueeAdd;
+    cancelGesture();
+    const auto &current = d->scene.markSelection.indices;
+    if (box.isNull()) {
+        const int hit = annotationAt(d->scene, *this, d->pressed);
+        if (hit >= 0) setAnnotationSelection(add ? toggledMark(current, hit) : QVector<int>{hit});
+        else if (!add) clearAnnotationSelection();
+        return;
+    }
+    auto hits = marksInMarquee(d->scene, *this, box);
+    if (add && !current.isEmpty()) {
+        QVector<int> combined;
+        std::set_union(current.cbegin(), current.cend(), hits.cbegin(), hits.cend(), std::back_inserter(combined));
+        hits = std::move(combined);
+    }
+    setAnnotationSelection(std::move(hits));
+}
+
+bool VideoCanvas::beginAnnotationTransform(QPointF point, bool toggle) {
+    auto &scene = d->scene;
+    if (scene.editingPivot) return false;
+    const int hit = annotationAt(scene, *this, point);
+    const bool handle = !toggle && overMarkHandle(scene, size(), point);
+    if (hit < 0 && !handle) {
+        if (!toggle) clearAnnotationSelection();
+        return toggle; // Shift in empty space must not drag the underlying clip.
+    }
+    const auto frame = scene.annotationFrame;
+    emit pencilPressed(); // Freeze the displayed image before any selection changes.
+    if (!frame || scene.annotationFrame != frame) return true;
+    const auto marks = scene.annotations.frames.constFind(*frame);
+    if (marks == scene.annotations.frames.cend() || hit >= marks->size()) return true;
+    const auto &indices = scene.markSelection.indices;
+    if (toggle) {
+        setAnnotationSelection(toggledMark(indices, hit));
+        if (!indices.contains(hit)) return true;
+    } else if (!handle && !indices.contains(hit)) {
+        setAnnotationSelection({hit});
+    }
+    if (indices.isEmpty()) return true;
+    const bool rotate = scene.transformMode == TransformMode::Rotate;
+    d->drag = rotate ? Drag::MarkRotate : Drag::MarkMove;
+    setCursor(rotate ? Qt::CrossCursor : Qt::ClosedHandCursor);
+    return true;
+}
+
+void VideoCanvas::commitAnnotationTransform() {
+    const auto frame = d->scene.annotationFrame;
+    const auto &selection = d->scene.markSelection;
+    if (!frame || selection.preview.isIdentity()) {
+        cancelGesture();
+        return;
+    }
+    const auto marks = d->scene.annotations.frames.constFind(*frame);
+    const auto indices = selection.indices;
+    PencilMarks replacements;
+    replacements.reserve(indices.size());
+    for (const auto index : indices) {
+        auto mark = marks->at(index);
+        if (auto *stroke = std::get_if<PencilStroke>(&mark)) {
+            for (auto &point : stroke->points) point = selection.preview.map(point);
+        } else {
+            auto &text = std::get<PencilText>(mark);
+            text.position = selection.preview.map(text.position);
+            text.rotation = std::remainder(text.rotation + selection.angle, 360.);
+        }
+        replacements.append(std::move(mark));
+    }
+    // Keep the pivot stable across successive drags, even for asymmetric groups
+    // whose axis-aligned bounding box changes center under rotation.
+    d->scene.markSelection.center = selection.preview.map(selection.center);
+    cancelGesture();
+    emit annotationsTransformed(*frame, indices, replacements);
 }
 
 void VideoCanvas::mousePressEvent(QMouseEvent *event) {
@@ -1447,14 +1746,19 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
     } else if (tool() == ViewportTool::Pencil) {
         emit pencilPressed();
         if (!d->scene.annotationFrame) { event->accept(); return; }
-        if (d->scene.eraserMode) {
+        if (pencilTool() == PencilTool::Marquee) {
+            d->drag = Drag::Marquee;
+            d->marqueeAdd = mods.testFlag(Qt::ShiftModifier);
+            d->scene.marquee = QRectF(point, point);
+            setCursor(Qt::CrossCursor);
+        } else if (pencilTool() == PencilTool::Eraser) {
             d->drag = Drag::Erase;
             setCursor(Qt::PointingHandCursor);
         } else {
             const auto &notes = d->scene.annotations;
             const QSizeF reference = pencilReferenceSize();
             const QPointF first = d->scene.pencilTransform(reference, size()).inverted().map(point);
-            if (d->scene.textMode) {
+            if (pencilTool() == PencilTool::Text) {
                 event->accept();
                 emit textPlaced(*d->scene.annotationFrame, reference, first);
                 return;
@@ -1472,7 +1776,7 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
         d->drag = Drag::Scrub;
         d->scrubOffset = 0;
         setCursor(Qt::SizeHorCursor);
-    } else {
+    } else if (!beginAnnotationTransform(point, mods.testFlag(Qt::ShiftModifier))) {
         d->picked = pickSource(d->scene, size(), devicePixelRatioF(), point);
         if (d->picked.projectIndex < 0) { event->accept(); return; }
         d->lastTransform = d->picked.transform;
@@ -1501,6 +1805,42 @@ void VideoCanvas::updateGesture(QPointF point) {
     case Drag::Erase:
         d->eraseMoved |= delta.manhattanLength() >= QGuiApplication::styleHints()->startDragDistance();
         return;
+    case Drag::Marquee: {
+        const QRectF box = QRectF(d->pressed, point).normalized();
+        if (box != *d->scene.marquee) {
+            const auto dirty = d->scene.marquee->toAlignedRect().adjusted(-2, -2, 2, 2) |
+                               box.toAlignedRect().adjusted(-2, -2, 2, 2);
+            d->scene.marquee = box;
+            d->overlay->update(dirty);
+        }
+        return;
+    }
+    case Drag::MarkMove:
+    case Drag::MarkRotate: {
+        const auto toCanvas = d->scene.pencilTransform(d->scene.annotations.referenceSize, size());
+        auto &selection = d->scene.markSelection;
+        QTransform preview;
+        if (d->drag == Drag::MarkMove) {
+            preview.translate(delta.x() / toCanvas.m11(), delta.y() / toCanvas.m22());
+        } else {
+            const auto center = toCanvas.map(selection.center);
+            const auto start = d->pressed - center, end = point - center;
+            double degrees = delta.x();
+            if (std::hypot(start.x(), start.y()) >= 8.) {
+                if (std::hypot(end.x(), end.y()) < 1.) return;
+                degrees = (std::atan2(end.y(), end.x()) - std::atan2(start.y(), start.x())) * 180. / std::numbers::pi;
+            }
+            selection.angle = std::remainder(degrees, 360.);
+            preview.translate(selection.center.x(), selection.center.y());
+            preview.rotate(selection.angle);
+            preview.translate(-selection.center.x(), -selection.center.y());
+        }
+        if (preview != selection.preview) {
+            selection.preview = preview;
+            d->overlay->update();
+        }
+        return;
+    }
     case Drag::Pencil: {
         auto &drawing = *d->scene.drawing;
         const auto transform = d->scene.pencilTransform(drawing.referenceSize, size());
@@ -1608,6 +1948,13 @@ void VideoCanvas::mouseReleaseEvent(QMouseEvent *event) {
         return;
     }
     updateGesture(event->position());
+    if (marqueeActive() || d->drag == Drag::MarkMove || d->drag == Drag::MarkRotate) {
+        if (marqueeActive()) commitMarquee();
+        else commitAnnotationTransform();
+        updateHoverCursor(event->position(), event->modifiers());
+        event->accept();
+        return;
+    }
     const int next = d->picked.next;
     const int erased = d->drag == Drag::Erase && !d->eraseMoved && !d->spaceDown &&
                        QRectF(rect()).contains(event->position())

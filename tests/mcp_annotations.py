@@ -27,13 +27,18 @@ def check_annotation_tools(client, work, inspect_png):
         assert client.call("add_stroke_annotation", dict(common, points=xy)).get("isError")
     assert not client.text("list_annotations", tab_id=background)["frames"]
 
-    client.text("add_text_annotation", **common, x=w / 8, y=h / 8, color="#ff01ffff", text=literal, font_size=8)
+    for bad_angle in (False, None, 361, -361, "45"):
+        assert client.call("add_text_annotation", dict(common, x=10, y=10, text="bad",
+                                                       rotation_degrees=bad_angle)).get("isError")
+    client.text("add_text_annotation", **common, x=w / 8, y=h / 8, color="#ff01ffff", text=literal,
+                font_size=8, rotation_degrees=14.5)
     meta, painted_text = capture("overlay")
     assert painted_text != original
     pencil = meta["grease_pencil"]
     assert pencil["has_text"] and pencil["has_annotations"] and not pencil["has_strokes"]
     note = pencil["layers"][0]["texts"][0]
     assert note["index"] == 0 and note["text"] == literal and note["color"] == "#ff01ffff"
+    assert note["rotation_degrees"] == 14.5
     t = pencil["reference_to_image"]
     for axis, pixel in (("x", w / 8), ("y", h / 8)):
         assert math.isclose(note[axis] * t["scale_" + axis] + t["offset_" + axis], pixel)

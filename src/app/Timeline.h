@@ -19,6 +19,8 @@ class Timeline final : public QWidget {
     void setReadyRanges(QVector<QVector<Lane>> ranges);
     void setAnnotationFrames(QVector<int> frames);
     void resetView();
+    void setFocusRange(int first, int last);
+    Lane focusRange() const; // Inclusive project frames.
     void setSpeedRanges(const QVector<SpeedRange> &ranges);
     void clearSpeedSelection();
     void setPlaybackRange(bool highlight, int first, int last) {
@@ -29,6 +31,7 @@ class Timeline final : public QWidget {
     }
   signals:
     void scrubbed(int value);
+    void focusRangeChanged(Lane previous, Lane current, bool panning);
     void laneSelected(int index);
     void speedMenuRequested(int first, int last, QPoint globalPos);
 
@@ -44,7 +47,17 @@ class Timeline final : public QWidget {
 
   private:
     int m_first = 0, m_last = 0, m_frame = 0, m_selected = 0;
-    double m_left = 0, m_span = 1;
+    // Keep fractional movements between events, but draw and play the same integral range.
+    double m_left = 0, m_span = 0;
+    Qt::MouseButton m_navigation = Qt::NoButton;
+    double m_pressX = 0, m_pressLeft = 0, m_pressSpan = 0;
+    bool m_suppressMenu = false;
+    double panWidth() const;
+    void setView(double left, double span, bool panning = false);
+    void panBy(double dx, double left, double span);
+    void zoomAt(double x, double factor, double left, double span);
+    void dragView(double x);
+    void stopNavigation();
     QVector<Lane> m_lanes;
     QVector<QVector<Lane>> m_ready;
     QVector<int> m_annotationFrames;

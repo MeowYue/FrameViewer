@@ -71,6 +71,8 @@ void run() {
     first.offset = -15;
     original.clips = {first, first};
     original.clips[1].in = 4;
+    original.annotations.referenceSize = QSizeF(1280, 720);
+    original.annotations.frames[-3] = {fv::PencilText{Qt::yellow, 16, QPointF(180., 72.), "回转", -37.25}};
     const auto package = temp.filePath("scene.frameviewpkg");
     check(fv::saveReviewPackage(package, original, error), error);
     const auto bytes = get(package);
@@ -88,6 +90,11 @@ void run() {
     check(fv::extractReviewPackage(package, project, digest, error), error);
     fv::Scene rebound;
     check(fv::loadScene(project, rebound, error), error);
+    const auto annotations = rebound.annotations.frames.value(-3);
+    check(annotations.size() == 1 && std::holds_alternative<fv::PencilText>(annotations.first()) &&
+          std::get<fv::PencilText>(annotations.first()).text == "回转" &&
+          std::get<fv::PencilText>(annotations.first()).rotation == -37.25,
+          "text or rotation changed in the review package");
     check(rebound.title == original.title && rebound.metadata == original.metadata &&
           rebound.playbackSpeed == original.playbackSpeed && rebound.clips.size() == 2 &&
           rebound.clips[0].path == rebound.clips[1].path && rebound.clips[1].in == 4 &&

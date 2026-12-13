@@ -31,6 +31,9 @@ enum class Glyph {
     Scrub,
     Select,
     Pencil,
+    Text,
+    Eraser,
+    Marquee,
     Undo,
     Inbox,
     Sidebar

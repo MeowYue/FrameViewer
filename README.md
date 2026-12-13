@@ -2,17 +2,17 @@
 
 用于动画、镜头和版本对比的桌面逐帧播放器。支持 macOS 和 Windows。首次构建见 [Windows x64 构建](#windows-x64-构建) 和 [macOS 构建](#macos-构建)。
 
-## 下载 0.10.0
+## 下载 0.11.0
 
 | 我想做什么 | 下载 |
 | --- | --- |
-| 在 Mac 上审片 | [macOS · Apple Silicon](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-macos-arm64.zip) |
-| 在 Windows 上审片 | [Windows x64 播放器](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-windows-x64.zip) |
-| 在内网部署交换服务器 | [Windows x64 服务端，内含 Python 运行时](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-exchange-windows-x64.zip) |
-| 在没有播放器的制作机上打包、投递 | [Python 小客户端](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/FrameViewer-review-client-python.zip) |
-| 让 Codex 查询审阅机并发送成片 | [独立发布技能 ZIP](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/frameviewer-publish-review.zip) · [技能源码目录](skills/frameviewer-publish-review/) |
+| 在 Mac 上审片 | [macOS · Apple Silicon](https://github.com/MeowYue/FrameViewer/releases/download/v0.11.0/FrameViewer-macos-arm64.zip) |
+| 在 Windows 上审片 | [Windows x64 播放器](https://github.com/MeowYue/FrameViewer/releases/download/v0.11.0/FrameViewer-windows-x64.zip) |
+| 在内网部署交换服务器 | [Windows x64 服务端，内含 Python 运行时](https://github.com/MeowYue/FrameViewer/releases/download/v0.11.0/FrameViewer-exchange-windows-x64.zip) |
+| 在没有播放器的制作机上打包、投递 | [Python 小客户端](https://github.com/MeowYue/FrameViewer/releases/download/v0.11.0/FrameViewer-review-client-python.zip) |
+| 让 Codex 查询审阅机并发送成片 | [独立发布技能 ZIP](https://github.com/MeowYue/FrameViewer/releases/download/v0.11.0/frameviewer-publish-review.zip) · [技能源码目录](skills/frameviewer-publish-review/) |
 
-完整解压后，Mac 打开 `FrameViewer.app`，Windows 运行 `FrameViewer.exe`。把视频和参考图一起拖入画布，选择「并排」即可逐帧对比。[发行说明与校验值](https://github.com/MeowYue/FrameViewer/releases/tag/v0.10.0) · [连接服务器与发布审阅](#交换服务器与离线审阅)
+完整解压后，Mac 打开 `FrameViewer.app`，Windows 运行 `FrameViewer.exe`。把视频和参考图一起拖入画布，选择「并排」即可逐帧对比。[发行说明与校验值](https://github.com/MeowYue/FrameViewer/releases/tag/v0.11.0) · [连接服务器与发布审阅](#交换服务器与离线审阅)
 
 ## 画布快捷键
 
@@ -24,17 +24,24 @@
 | 浏览画布 | 按住 `Ctrl` 或空格，用左键拖动平移。按住 `Z`，左键左右拖动，围绕起拖位置缩放。双击画布恢复适应并居中 |
 | 移动、旋转或缩放素材 | 用 `V` 切到变换工具，`W` 移动、`E` 旋转、`R` 等比缩放。也可在 Inspector 输入数值 |
 | 改变旋转或缩放中心 | 在变换工具下按 `D`，拖动枢轴中心或旋转环，再按 `D` 确定。编辑枢轴时画面保持原位。自定义枢轴随工程保存，请用 0.10.0 或更新的桌面端打开 |
-| 画、擦、撤销本帧批注 | 按 `B` 进入画笔。Inspector 可选画线、文字或橡皮擦。橡皮擦点击整笔擦除，`⌘Z` / `Ctrl+Z` 撤销本帧上一步添加或擦除 |
+| 移动或旋转批注 | `V` 后点击笔迹或文字，按住 `Shift` 增减选中项。`W` 拖动，`E` 绕选区中心旋转，`Esc` 取消选择 |
+| 调整时间线范围 | 触控板双指滑动只平移时间线，捏合缩放。斜滑只取左右位移，竖滑和惯性滚动不会触发逐帧。鼠标按住 `Alt`（Mac 上为 `Option`），中键拖动平移，右键左右拖动缩放 |
+| 画、擦、撤销本帧批注 | 按 `B` 进入画笔，在 Inspector 顶部点击画线、文字、橡皮擦或框选。橡皮擦点击整笔擦除，`⌘Z` / `Ctrl+Z` 撤销本帧上一步编辑 |
+| 框选多条批注 | 在画笔下点「框选」，拖框碰到本帧笔迹或文字的任一像素即可选中整项。`Shift` 拖框加选，`Shift` 单击增减单项。`W` 移动，`E` 旋转，`Esc` 取消选择 |
 | 播放或全屏 | 轻按空格播放或暂停，`F11` 切换窗口全屏 |
 
 独显、适屏和浏览画布只影响当前标签的监看视图，保存的素材排布保持原样。使用变换工具调整素材则会写入工程。
 
 ## 审阅操作
 
+- **时间线 Focus**　右下角两个输入框控制当前标签的起止帧，包含首尾。可直接输入或按住上下拖动，也可按住 Shift 用左键在时间线上拖选，再右键选择「设为 Focus 范围」。点左下角「工程帧」可将输入框切换为工程时间。播放、循环、逐帧、Home 和 End 都遵循 Focus。启用「公共区间」后，播放只取两者交集。暂停时平移或缩放都不会改变当前帧。播放中平移时间线会保留当前播放和循环范围，暂停后再播放才使用平移后的 Focus。点「全长」或双击时间线可恢复。Focus 只在当前标签中生效，既不裁切原片，也不写入工程。MCP 的 `get_state` 可读取 `focus_range`，显式定位和截图仍可访问整个工程。
+- **批注变换**　每次落笔和每条文字分别选取。按 Shift 可以混选笔迹和文字，拖动选中的一项即可一起变换。按下 E 后拖动旋转环，所选内容会绕共同中心转动。一次拖动可以用 ⌘Z / Ctrl+Z 一起撤销。切帧自动清空选择，前后帧残影不能选。笔迹和文字会随工程、审阅包保存，文字仍是可读取的原文。
+
 - **导入与对比**　把视频或图片从 Finder 或资源管理器拖到视口，松手即追加到当前工程。可一次拖入多段。在单画面模式拖入一段会直接切到新素材。并排模式按右侧素材列表的顺序从左到右、逐行排列。两路默认左右并排，四路为 2 × 2，末行不足时居中。单画面显示主素材。擦除与叠化可任选两路，拖动擦除线中央的手柄或调节混合比例。监看倍率支持适应、50%、100%、200%。100% 时每个源像素占用一个屏幕物理像素，使用中键或 Option / Alt 加左键拖动可同步平移。
 - **静态参考图**　可导入 PNG、JPEG、BMP、TIFF、WebP 和 TGA 等图片。图片从工程首帧保持到末帧，保留透明通道，逐帧移动时复用同一张缓存。仅有静态图片的新工程显示一帧。加入视频后，图片随工程时间线延展，公共播放区间由视频决定。图片原件也可随审阅包发送。
-- **视口逐帧（A）**　默认使用逐帧工具。在画面上按住左键左右拖动，每走 8 个逻辑像素移动一个工程帧。向右前进，向左后退，灵敏度与片长、窗口大小和显示缩放无关。下方时间线仍可按全段比例大范围定位。左右方向键前后一步，Shift 加方向键移动十帧。J / K / L 分别倒放、暂停、正放。时间线支持滚轮逐帧、⌘ / Ctrl 加滚轮缩放，双击恢复全长。
-- **Grease Pencil（B）**　按 B，用左键在当前工程帧上画线或点一下做标记。Inspector 的标注工具可选「画线」「文字」或「橡皮擦」。选橡皮擦后，点击当前帧的一笔或一条文字将整项擦除。用视口工具栏的撤销按钮或 ⌘Z / Ctrl+Z，逐次撤销本帧的添加和擦除。「批注」轨上的紫色标记可以直接点选跳帧。Ghosting 可分别设置前后帧数量和淡化方式，残影只供参考。批注覆盖整个对比画布，并随画布一同平移。
+- **视口逐帧（A）**　默认使用逐帧工具。在画面上按住左键左右拖动，每走 8 个逻辑像素移动一个工程帧。向右前进，向左后退，灵敏度与片长、窗口大小和显示缩放无关。下方时间线仍可按全段比例大范围定位。左右方向键前后一步，Shift 加方向键移动十帧。J / K / L 分别倒放、暂停、正放。时间线支持鼠标滚轮逐帧、⌘ / Ctrl 加滚轮缩放，双击恢复全长。
+- **Grease Pencil（B）**　画线、文字、橡皮擦和框选固定在 Inspector 顶部，参数区可以独立滚动。左键拖动画线，单击画点。橡皮擦点击整笔或整条文字即可擦除。用视口工具栏的撤销按钮或 ⌘Z / Ctrl+Z，逐次撤销本帧的添加、擦除和变换。「批注」轨上的紫色标记可以直接点选跳帧。Ghosting 可分别设置前后帧数量和淡化方式，残影只供参考。批注覆盖整个对比画布，并随画布一同平移。
+- **框选批注**　任意方向拖框，松开时按实际笔迹和字形选中本帧的所有命中项，包括线条边缘和圆头。透明处、字间空白和其他帧的残影不会被框选。普通拖框替换选区，按住 Shift 拖框可继续加选。点「变换选区」或按 V 会带着选区切换到变换工具，也可直接按 W 或 E。每次整组变换只需撤销一次。框选时点空白处、按 Esc 或切帧即可清空选择。选框不会写入工程或 MCP 截图。要保留文字的旋转角度，请用 0.11.0 或更新版本打开并保存。
 - **工程帧率与录屏**　点击左下角「工程帧」可切换到工程时间，输入帧号或时、分、秒和毫秒都能跳转。第 0 帧对应 00:00:00.000，之前的帧显示负时间。每步经过的工程时间是 1 秒除以工程帧率。倍速改变播放头移动的速度，同一工程帧的时间读数始终相同。新工程默认采用第一条视频的帧率，播放栏也可选其他素材的帧率，或输入小数（如 58.73）和分数（如 30000/1001）。每步按同一工程时刻和每路素材的显示时间戳取帧。以 60 fps 工程审阅 24 fps 动画和可变帧率录屏时，动画的一张画面可能保持两到三步，录屏则在其下一张画面的时间戳到达时更新。
 - **审阅倍速**　点击工程帧号旁的「1×」即可在播放中调整全局速度。在时间线底部的倍速轨拖选，或按住 Shift 在时间线上拖选，再右键选「倍速」。色条覆盖原来的工程帧，右键色条可以改速或移除。每帧最多属于一个局部区间，实际速度是全局与局部的乘积。例如全局 2×、局部 0.25× 时，该段以 0.5× 播放。逐帧和批注沿用原工程帧号。保存带倍速的工程或审阅包时会使用 v4 工程格式，收件方需使用支持倍速的播放器。
 - **Offset 与首帧保持**　「距起点 Offset」以工程帧为单位。例如时间线从 −10 开始，Offset 设为 6，素材从工程帧 −4 起播放。此前显示裁剪后的入点帧并静音。切换到「起始工程帧」可直接输入绝对帧号。公共播放区间取各素材实际播放段的交集。
@@ -58,7 +65,7 @@
 ### 连接与选择接收电脑
 
 1. **启动交换服务器。** 在可信内网或 VPN 上选一台地址稳定的机器，解压服务端包。Windows 运行 `Start-Exchange.cmd`。从源码启动可用 `python3 exchange/server.py --data-dir ./review-store`。默认端口为 `45782`，首次启动会在数据目录生成 `exchange.token`。升级时保留这个数据目录。
-2. **在每台审阅机登记。** 打开「关于 FrameViewer → 审阅交换服务器」，填服务器 IP 和共享 Token，勾选接收并应用。接收名称默认取电脑名，可以改成「家里工作站」或「公司剪辑机」等。要启用设备发现，交换服务器和接收端都需升级到 0.10.0。
+2. **在每台审阅机登记。** 打开「关于 FrameViewer → 审阅交换服务器」，填服务器 IP 和共享 Token，勾选接收并应用。接收名称默认取电脑名，可以改成「家里工作站」或「公司剪辑机」等。要启用设备发现，交换服务器和接收端都需使用 0.10.0 或更新版本。
 3. **在制作端选目标。** 连同一台服务器，用 MCP 的 `list_receivers` 或 Python 小客户端的 `receivers` 查询。目录包含已登记的在线和离线电脑。超过 30 秒未轮询会显示离线。选定一台后以 `receiver_id` 投递，即使改名或更换 IP 也可找到它。重名时用设备 ID 区分。旧版接收端只显示 IP，仍可按 IP 投递。
 4. **打开审阅。** 服务器收到工程与原片后会返回 `review_id`，接收端离线也能先投递。审阅机下次连接时会自动领取，完成校验后右上角「审阅列表」亮起红点。提交时间采用服务器时间。制作端可以随包写备注，审阅端将鼠标悬停在工程标签上就能看到。
 
@@ -66,7 +73,7 @@
 
 ### 让 Codex 发布审阅
 
-下载[发布技能 ZIP](https://github.com/MeowYue/FrameViewer/releases/download/v0.10.0/frameviewer-publish-review.zip)，将里面的 `frameviewer-publish-review` 文件夹放到制作机的 Codex 技能目录。macOS 默认是 `~/.codex/skills/`，Windows 默认是 `%USERPROFILE%\.codex\skills\`。技能随附 Python 客户端，使用系统 Python 3.9 或更高版本即可运行。[仓库中的独立技能目录](skills/frameviewer-publish-review/)可直接复制到同一技能目录安装。从源码构建技能包使用 `python3 scripts/package-publish-skill.py`。
+下载[发布技能 ZIP](https://github.com/MeowYue/FrameViewer/releases/download/v0.11.0/frameviewer-publish-review.zip)，将里面的 `frameviewer-publish-review` 文件夹放到制作机的 Codex 技能目录。macOS 默认是 `~/.codex/skills/`，Windows 默认是 `%USERPROFILE%\.codex\skills\`。技能随附 Python 客户端，使用系统 Python 3.9 或更高版本即可运行。[仓库中的独立技能目录](skills/frameviewer-publish-review/)可直接复制到同一技能目录安装。从源码构建技能包使用 `python3 scripts/package-publish-skill.py`。
 
 - 「看看这台服务器上有哪些审阅电脑」会列出电脑名和在线状态。
 - 「把做完的动画发给我审阅」会在多台可能的电脑之间询问目标。选定后，Codex 打包工程与原片，投递并给出回执。服务器回执表示包已收到，审阅者可能稍后才会打开。
@@ -91,7 +98,7 @@ python3 tools/frameviewer_review.py send compare.frameviewpkg --server 192.168.1
 
 ## iOS 版本已暂停
 
-0.10.0 仅发布桌面播放器、交换服务器、小客户端及 Codex 技能。保留 [iOS 源码与旧版使用说明](ios/README.md)，本阶段不再更新或发布 iOS App。
+0.11.0 仅发布桌面播放器、交换服务器、小客户端及 Codex 技能。保留 [iOS 源码与旧版使用说明](ios/README.md)，本阶段不再更新或发布 iOS App。
 
 ## 让 Codex 查看对比画面
 
@@ -145,7 +152,7 @@ codex mcp add frameviewer --url http://127.0.0.1:45781/mcp --bearer-token-env-va
 | `separate` | 干净画面 | 与 `overlay` 相同的完整笔划与文字，可独立分析或重绘 |
 | `omit` | 干净画面 | 只报告是否有笔迹，省去坐标数据 |
 
-文字标注在 `layers[].texts` 中直接给出 Unicode 原文、位置、字号、颜色和绘制次序。`has_text` 表示当前帧包含文字。返回的 `grease_pencil.has_strokes` 表示这一工程帧自身有笔迹，`has_ghosts` 单独表示有可见的相邻帧笔迹。完整数据的 `layers` 按绘制顺序列出来源工程帧 `frame`、图层不透明度 `opacity` 和 `strokes`。每一笔包含 `#AARRGGBB` 颜色、参考画布上的线宽，以及按 `[x0, y0, x1, y1, …]` 排列的点。单点是一枚圆点。无笔迹时图层数组为空。
+文字标注在 `layers[].texts` 中直接给出 Unicode 原文、位置、字号、颜色和绘制次序。`rotation_degrees` 是文字绕原点顺时针旋转的角度，省略时为 0。`has_text` 表示当前帧包含文字。返回的 `grease_pencil.has_strokes` 表示这一工程帧自身有笔迹，`has_ghosts` 单独表示有可见的相邻帧笔迹。完整数据的 `layers` 按绘制顺序列出来源工程帧 `frame`、图层不透明度 `opacity` 和 `strokes`。每一笔包含 `#AARRGGBB` 颜色、参考画布上的线宽，以及按 `[x0, y0, x1, y1, …]` 排列的点。单点是一枚圆点。无笔迹时图层数组为空。
 
 坐标从参考画布 `reference_size` 左上角起算，向右、向下为正。使用 `reference_to_image` 可映射到本次返回 PNG 的像素位置，`px = x * scale_x + offset_x`，`py = y * scale_y + offset_y`。尚未建立笔迹参考画布时，这两个字段为 `null`。
 

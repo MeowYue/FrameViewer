@@ -22,6 +22,7 @@ struct PencilText {
     double fontSize; // Reference pixels.
     QPointF position; // Top left of the first line in reference coordinates.
     QString text;
+    double rotation = 0; // Clockwise degrees about position, preserving the Unicode text.
 };
 
 using PencilMark = std::variant<PencilStroke, PencilText>;

@@ -4,6 +4,8 @@
 #include <QJsonArray>
 #include <QAction>
 #include <QPushButton>
+#include <QSet>
+#include <cmath>
 #include <limits>
 
 namespace fv {
@@ -20,10 +22,11 @@ void ReviewWindow::syncAnnotationDisplay() {
 }
 
 void ReviewWindow::appendAnnotation(int frame, const QSizeF &reference, PencilMark mark) {
+    if (m_annotationFrame == frame) m_canvas->clearAnnotationSelection();
     auto &notes = m_scene.annotations;
     notes.referenceSize = reference;
     auto &marks = notes.frames[frame];
-    m_pencilHistory[frame].append(PencilEdit{marks.size(), std::nullopt});
+    m_pencilHistory[frame].append(PencilEdit{marks.size(), std::nullopt, {}});
     marks.append(std::move(mark));
     syncAnnotationDisplay();
     markDirty();
@@ -36,10 +39,35 @@ void ReviewWindow::eraseAnnotation(int frame, int index) {
     auto it = frames.find(frame);
     if (it == frames.end() || index < 0 || index >= it->size())
         return;
-    m_pencilHistory[frame].append(PencilEdit{index, it->takeAt(index)});
+    m_canvas->clearAnnotationSelection();
+    m_pencilHistory[frame].append(PencilEdit{index, it->takeAt(index), {}});
     if (it->isEmpty())
         frames.erase(it);
     syncAnnotationDisplay();
+    markDirty();
+}
+
+void ReviewWindow::transformAnnotations(int frame, const QVector<int> &indices, const PencilMarks &replacements) {
+    if (m_annotationFrame != frame || indices.isEmpty() || indices.size() != replacements.size()) return;
+    auto &frames = m_scene.annotations.frames;
+    auto marks = frames.find(frame);
+    if (marks == frames.end()) return;
+    QSet<int> seen;
+    PencilEdit edit{};
+    edit.originals.reserve(indices.size());
+    for (qsizetype i = 0; i < indices.size(); ++i) {
+        const int index = indices[i];
+        if (index < 0 || index >= marks->size() || seen.contains(index) ||
+            marks->at(index).index() != replacements[i].index()) return;
+        seen.insert(index);
+        edit.originals.append({index, marks->at(index)});
+    }
+    for (qsizetype i = 0; i < indices.size(); ++i)
+        (*marks)[indices[i]] = replacements[i];
+    m_pencilHistory[frame].append(std::move(edit));
+    // Moving an existing mark does not change the timeline's set of marked frames.
+    m_canvas->setAnnotations(m_scene.annotations);
+    updatePencilUndo();
     markDirty();
 }
 
@@ -59,6 +87,7 @@ void ReviewWindow::undoAnnotation() {
     if (!m_annotationFrame || m_canvas->gestureActive() || !m_pencilUndoAction->isEnabled())
         return;
     const int frame = *m_annotationFrame;
+    m_canvas->clearAnnotationSelection();
     seek(frame);
     auto &marks = m_scene.annotations.frames[frame];
     auto history = m_pencilHistory.find(frame);
@@ -66,7 +95,10 @@ void ReviewWindow::undoAnnotation() {
         auto edit = history->takeLast();
         if (history->isEmpty())
             m_pencilHistory.erase(history);
-        if (edit.erased)
+        if (!edit.originals.isEmpty()) {
+            for (auto &[index, mark] : edit.originals)
+                marks[index] = std::move(mark);
+        } else if (edit.erased)
             marks.insert(edit.index, std::move(*edit.erased));
         else
             marks.removeAt(edit.index);
@@ -132,7 +164,9 @@ bool ReviewWindow::addAnnotation(const QString &tool, const QJsonObject &args, Q
                 return reject("font_size must be 1 to 1024 image pixels.");
             size = pixels * toReference.m22();
         }
-        appendAnnotation(int(frame), reference, PencilText{color, size, position, text});
+        const double rotation = args.contains("rotation_degrees") ? args["rotation_degrees"].toDouble(361.) : 0.;
+        if (std::abs(rotation) > 360.) return reject("Use a text rotation between -360 and 360 degrees.");
+        appendAnnotation(int(frame), reference, PencilText{color, size, position, text, std::fmod(rotation, 360.)});
         return true;
     }
     if (tool != "add_stroke_annotation") return reject("Unknown annotation tool.");

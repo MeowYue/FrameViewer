@@ -14,6 +14,7 @@
 #include <vector>
 
 class QAudioOutput;
+class QButtonGroup;
 class QMediaPlayer;
 class QComboBox;
 class QCheckBox;
@@ -78,10 +79,13 @@ class ReviewWindow final : public DisplayWindow {
     bool m_fitPending = false;
     int m_scrubStartFrame = 0;
     int m_first = 0, m_last = 0, m_presented = -1, m_direction = 0, m_hint = 0;
+    std::optional<std::pair<int, int>> m_playbackBeforePan;
     std::optional<int> m_annotationFrame;
     struct PencilEdit {
         qsizetype index;
         std::optional<PencilMark> erased;
+        // One inverse edit per gesture, even when multiple marks moved.
+        QVector<std::pair<int, PencilMark>> originals;
     };
     QHash<int, QVector<PencilEdit>> m_pencilHistory;
     std::shared_ptr<FrameCachePool> m_cachePool;
@@ -101,13 +105,17 @@ class ReviewWindow final : public DisplayWindow {
     QListWidget *m_list{};
     QComboBox *m_reference{}, *m_fps{}, *m_speed{};
     QSpinBox *m_frame{}, *m_in{}, *m_out{}, *m_offset{}, *m_anchor{};
-    QComboBox *m_offsetMode{}, *m_pencilMarkType{};
+    QSpinBox *m_focusFirst{}, *m_focusLast{};
+    QPushButton *m_resetFocus{};
+    QComboBox *m_offsetMode{};
+    QButtonGroup *m_pencilTools{};
     std::array<QSpinBox *, 4> m_crop{};
     std::array<QPushButton *, 4> m_modes{};
     QPushButton *m_frameUnit{}, *m_play{}, *m_reverse{}, *m_loop{}, *m_sound{}, *m_remove{};
     QPushButton *m_isolate{}, *m_fitSource{};
     QWidget *m_manipulators{};
     std::array<QPushButton *, 4> m_transformHandles{};
+    std::array<QPushButton *, 2> m_markHandles{};
     void syncTransformTools();
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
     QPushButton *m_pencilColor{}, *m_pencilUndo{}, *m_viewportPencilUndo{};
@@ -151,6 +159,7 @@ class ReviewWindow final : public DisplayWindow {
     void syncAnnotationDisplay();
     void appendAnnotation(int frame, const QSizeF &reference, PencilMark mark);
     void eraseAnnotation(int frame, int index);
+    void transformAnnotations(int frame, const QVector<int> &indices, const PencilMarks &replacements);
     void updatePencilUndo();
     void undoAnnotation();
     void updateTransformFields();
@@ -174,6 +183,8 @@ class ReviewWindow final : public DisplayWindow {
     void setCacheLimits(const FrameCacheLimits &limits);
     void showCacheSettings();
     void syncTimeDisplay();
+    void syncFocusControls();
+    void seekInFocus(int frame);
     void updateCacheDisplay();
     double clipStartSeconds(int index) const;
     double sourceSeconds(int index, int frame) const;

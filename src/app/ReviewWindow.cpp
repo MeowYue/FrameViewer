@@ -89,6 +89,7 @@ ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(p
         appendAnnotation(frame, referenceSize, stroke);
     });
     connect(m_canvas, &VideoCanvas::annotationEraseRequested, this, &ReviewWindow::eraseAnnotation);
+    connect(m_canvas, &VideoCanvas::annotationsTransformed, this, &ReviewWindow::transformAnnotations);
     connect(m_canvas, &VideoCanvas::textPlaced, this,
             [this](int frame, const QSizeF &reference, const QPointF &position) {
         bool accepted = false;
@@ -146,11 +147,13 @@ bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
     }
     if (key->modifiers() == Qt::NoModifier) {
         const int k = key->key();
-        const bool transformKey = m_canvas->tool() == ViewportTool::Transform &&
-            (k == Qt::Key_W || k == Qt::Key_E || k == Qt::Key_R || k == Qt::Key_D);
+        const bool markKey = m_canvas->hasAnnotationSelection() && (k == Qt::Key_W || k == Qt::Key_E);
+        const bool transformKey = markKey || (m_canvas->tool() == ViewportTool::Transform &&
+            (k == Qt::Key_W || k == Qt::Key_E || k == Qt::Key_R || k == Qt::Key_D));
         if (k == Qt::Key_F || transformKey) {
             event->accept();
             if (event->type() == QEvent::KeyPress && !key->isAutoRepeat()) {
+                if (markKey) setTool(ViewportTool::Transform);
                 if (k == Qt::Key_F) fitSelection();
                 else if (k == Qt::Key_D) m_canvas->togglePivotEdit();
                 else m_canvas->setTransformMode(k == Qt::Key_W ? TransformMode::Move :
@@ -523,6 +526,7 @@ void ReviewWindow::fitSelection() {
     else m_canvas->fitSelectedSource();
 }
 void ReviewWindow::select(int index) {
+    m_canvas->clearAnnotationSelection();
     if (!source(index) || editorIndex() == index)
         return;
     m_fitPending = false;
@@ -555,7 +559,6 @@ void ReviewWindow::setTool(ViewportTool tool) {
     m_transformTool->setChecked(tool == ViewportTool::Transform);
     m_scrubTool->setChecked(tool == ViewportTool::Scrub);
     m_pencilTool->setChecked(tool == ViewportTool::Pencil);
-    m_inspectorPages->setCurrentIndex(tool == ViewportTool::Pencil ? 1 : 0);
     updatePencilUndo();
     if (m_canvas->isVisible())
         m_canvas->setFocus(Qt::ShortcutFocusReason);
@@ -688,7 +691,7 @@ void ReviewWindow::rebuildList() {
         row->addLayout(labels, 1);
         m_list->setItemWidget(item, w);
     }
-    m_list->setFixedHeight(qBound(45, int(m_sources.size()) * 45 + 3, 181));
+    m_list->setMaximumHeight(qBound(45, int(m_sources.size()) * 45 + 3, 181));
     m_list->setCurrentRow(editorIndex());
     m_stack->setCurrentIndex(m_sources.empty() ? 0 : 1);
     updateTitle();
@@ -787,8 +790,6 @@ void ReviewWindow::updateRange(bool clamp) {
         if (m_sources[i].info.stillImage) lanes[i] = {m_first, m_last};
     if (clamp && !loading)
         m_scene.frame = qBound(m_first, m_scene.frame, m_last);
-    const auto [playFirst, playLast] = playbackRange();
-    m_timeline->setPlaybackRange(m_scene.overlapOnly, playFirst, playLast);
     m_timeline->setExtent(m_first, m_last, lanes, editorIndex());
     m_timeline->setFrame(m_scene.frame);
     QScopedValueRollback guard(m_updating, true);
@@ -802,9 +803,13 @@ void ReviewWindow::updateRange(bool clamp) {
     m_statTime = -1000;
 }
 std::pair<int, int> ReviewWindow::playbackRange() const {
+    auto [start, end] = m_timeline->focusRange();
+    if (m_playbackBeforePan) {
+        start = std::max(m_first, m_playbackBeforePan->first);
+        end = std::min(m_last, m_playbackBeforePan->second);
+    }
     if (!m_scene.overlapOnly)
-        return {m_first, m_last};
-    int start = m_first, end = m_last;
+        return {start, end};
     for (int i : visibleIndices()) {
         if (!m_sources[i].info.ready)
             return {0, -1};
@@ -831,6 +836,8 @@ void ReviewWindow::setRate(double rate) {
     if (rate == m_scene.fps)
         return;
     const double scale = rate / m_scene.fps;
+    const auto focus = m_timeline->focusRange();
+    const bool focused = focus.first != m_first || focus.last != m_last;
     const double frame = std::round(m_scene.frame * scale);
     const double timelineStart = std::floor(snapTick(m_scene.timelineStart * scale));
     auto reportRangeError = [this, rate] {
@@ -890,6 +897,12 @@ void ReviewWindow::setRate(double rate) {
     m_scene.fps = rate;
     markDirty();
     updateRange();
+    if (focused) {
+        // Convert the half-open time interval, then restore inclusive frame bounds.
+        const int first = boundedFrame(std::ceil(snapTick(focus.first * scale)));
+        const int last = boundedFrame(std::ceil(snapTick((double(focus.last) + 1.) * scale)) - 1.);
+        m_timeline->setFocusRange(first, std::max(first, last));
+    }
     updateEditor();
     invalidate();
 }
@@ -984,7 +997,6 @@ void ReviewWindow::updateEditor() {
     m_fps->setToolTip(QString("工程帧率 %1 fps，每步 %2 ms。各路素材按同一时刻的显示时间戳取帧。")
                           .arg(fpsText(m_scene.fps), QString::number(1000. / m_scene.fps, 'g', 8)));
     m_scope->setChecked(m_scene.overlapOnly);
-    m_scope->setText(m_scene.overlapOnly ? "公共区间" : "全段");
     m_overlapAction->setChecked(m_scene.overlapOnly);
     if (!exists)
         return;

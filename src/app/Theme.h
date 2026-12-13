@@ -69,6 +69,7 @@ QPushButton[role="scope"] {padding:3px 5px;font-size:11px;}
 QPushButton[role="mode"] {padding:4px 8px;color:palette(dark);}
 QPushButton[role="mode"]:hover:!checked,QPushButton[role="flat"]:hover {background:palette(midlight);}
 QPushButton[role="mode"]:checked {background:palette(alternate-base);border-color:palette(link);color:palette(link);}
+QPushButton[role="inspectorTool"] {font-size:12px;padding:0;}
 QPushButton[role="disclosure"] {text-align:left;padding-left:0;}
 QPushButton:disabled,QPushButton[role="primary"]:disabled,QPushButton[role="play"]:disabled {color:#84796e;background:palette(window);border-color:palette(mid);}
 QComboBox,QAbstractSpinBox {border:1px solid palette(mid);border-radius:4px;background:palette(base);color:palette(text);padding:4px 6px;min-height:17px;}

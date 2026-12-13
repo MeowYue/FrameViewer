@@ -169,6 +169,7 @@ QJsonArray tools() {
               {"y", pixel},
               {"text", QJsonObject{{"type", "string"}, {"minLength", 1}, {"maxLength", 4096}}},
               {"font_size", numberField(1, 1024, "Font size in capture pixels.")},
+              {"rotation_degrees", numberField(-360, 360, "Clockwise rotation around the text origin. Defaults to zero.")},
               {"color", color}},
              {"frame", "image_width", "image_height", "x", "y", "text"}),
         tool("add_stroke_annotation",
@@ -196,6 +197,7 @@ QJsonArray tools() {
              {"tab_id"}),
         tool("get_state",
              "Read project_note, timeline, active comparison and each clip's index and Inspector transform. "
+             "focus_range gives the inclusive timeline view. Full-project seeks remain available. "
              "playback_speed.global is the project multiplier. playback_speed.ranges is a sorted array of "
              "{first, last, rate} with inclusive, nonoverlapping project frames. effective_playback_rate is global "
              "multiplied by the matching local rate, or global alone outside any range."),
@@ -234,7 +236,8 @@ QJsonArray tools() {
              "grease_pencil metadata. Frame numbering is independent of speed. has_text and has_strokes describe "
              "the exact frame and has_ghosts describes visible neighboring frames. Layers are in paint order with their "
              "source project frame and opacity. Layer texts include the original Unicode text, position, color, "
-             "font_size and paint order. Each stroke has #AARRGGBB color, width and flat [x,y,...] points "
+             "font_size, optional clockwise rotation_degrees about the text origin (default 0), and paint order. "
+             "Each stroke has #AARRGGBB color, width and flat [x,y,...] points "
              "in reference_size coordinates. For each axis, PNG coordinate = reference coordinate * scale + offset "
              "using reference_to_image. The second content block is the PNG.",
              {{"frame", frame}, {"max_width", width}, {"grease_pencil", pencil}})};

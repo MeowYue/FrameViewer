@@ -352,6 +352,10 @@ bool ReviewWindow::updatePlayback(int direction) {
         return false;
     if (direction == m_direction)
         return false;
+    if (m_playbackBeforePan) {
+        m_playbackBeforePan.reset();
+        syncFocusControls();
+    }
     m_direction = direction;
     m_hint = direction;
     if (direction) {
