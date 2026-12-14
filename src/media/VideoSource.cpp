@@ -756,7 +756,7 @@ struct VideoSource::Impl {
 
     // Resolve a time using two adjacent pictures in presentation order, never a nominal
     // frame number. Only a sequential walk from the origin can extend the ordinal index.
-    void decodeTime(Reader &reader, Cursor &cursor, double wanted, uint64_t requestId)
+    void decodeTime(Reader &reader, Cursor &cursor, double wanted, double until, uint64_t requestId)
     {
         int64_t origin;
         double fps;
@@ -834,9 +834,8 @@ struct VideoSource::Impl {
             cursor.time = t;
             if (previous->data[0]) {
                 keep(t);
-                if (t > wanted + tolerance) return;
-            }
-            if (t > wanted + tolerance) {
+                if (t > wanted + tolerance && t >= until) return;
+            } else if (t > wanted + tolerance) {
                 if (!retryFromStart) return;
                 reader.open(); // Some demuxers land on a key beyond the requested PTS.
                 cursor.fromStart = true;
@@ -866,12 +865,16 @@ struct VideoSource::Impl {
             if (mapped >= 0) cache->prefer();
             const bool haveTarget = mapped >= 0 && mapped < known && cache->contains(mapped);
             std::optional<double> wanted;
+            double until = 0.;
             if (requestedTime && !haveTarget && (mapped >= 0 || prefix->uniquePts)) {
                 if (!sparse || !sparse->image(*requestedTime, false)) {
                     wanted = requestedTime;
                 } else if (mapped < 0) {
-                    wanted = sparse->nextTime(*requestedTime, info.fps, info.durationSeconds,
-                                              info.frameCount, maxFrameBytes);
+                    if (auto batch = sparse->nextBatch(*requestedTime, info.fps, info.durationSeconds,
+                                                       info.frameCount, maxFrameBytes)) {
+                        wanted = batch->seek;
+                        until = batch->until;
+                    }
                 }
             } else if (!requestedTime && !haveTarget && target >= 0 && target < known) {
                 wanted = prefix->seconds[size_t(target)];
@@ -890,7 +893,7 @@ struct VideoSource::Impl {
             const auto id = generation;
             const auto before = timingRevision + cache->revision() + (sparse ? sparse->revision() : 0);
             lock.unlock();
-            decodeTime(reader, cursor, *wanted, id);
+            decodeTime(reader, cursor, *wanted, until, id);
             lock.lock();
             if (before == timingRevision + cache->revision() + (sparse ? sparse->revision() : 0) && id == generation)
                 changed.wait_for(lock, std::chrono::milliseconds(20));

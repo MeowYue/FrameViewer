@@ -196,8 +196,11 @@ void verifyProgressive(const QString &path)
             return r.first <= wanted - .15 && wanted + .3 < r.second;
         });
     }, "preloading both sides of an unindexed seek");
-    require(!source.info().indexComplete && source.peekImageAtTime(wanted - .15) &&
-            source.peekImageAtTime(wanted + .3), "Remote neighbors were unavailable before EOF");
+    // A stalled backward prefetch can appear to succeed when the background
+    // indexer finally reaches the target just before EOF. Require the actual
+    // random-access reader to fill both sides while the target is unindexed.
+    require(source.frameAtTime(wanted) < 0 && source.peekImageAtTime(wanted - .15) &&
+            source.peekImageAtTime(wanted + .3), "Remote neighbors waited for the sequential indexer");
     const auto reference = digest(*early);
     wait([&] { return source.info().indexComplete; }, "complete timeline index");
     require(source.frameAtTime(wanted) >= 0, "Missing exact ordinal after indexing");

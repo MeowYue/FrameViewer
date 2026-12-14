@@ -16,7 +16,11 @@ public:
     void store(double first, double end, std::shared_ptr<const VideoFrame> image, double interest,
                double fps, int count);
     std::pair<double,double> timeWindow(double interest, double fps, int count, qint64 frameBytes) const;
-    std::optional<double> nextTime(double interest, double fps, double duration, int count, qint64 frameBytes);
+    struct Batch {
+        double seek;
+        double until; // For backward prefetch, decode up to the existing span.
+    };
+    std::optional<Batch> nextBatch(double interest, double fps, double duration, int count, qint64 frameBytes);
     QVector<std::pair<double,double>> ranges();
     void promote(FrameCacheStream &destination, const std::function<int(const VideoFrame &)> &identify);
     qint64 bytes() const { return stream->bytes(); }

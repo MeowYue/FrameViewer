@@ -135,12 +135,13 @@ std::pair<double,double> TimedFrameCache::timeWindow(double interest, double fps
             interest + std::max(0, hi - target) / fps};
 }
 
-std::optional<double> TimedFrameCache::nextTime(double interest, double fps, double duration,
-                                               int count, qint64 frameBytes)
+std::optional<TimedFrameCache::Batch> TimedFrameCache::nextBatch(double interest, double fps, double duration,
+                                                               int count, qint64 frameBytes)
 {
     refresh();
     auto covering = spans.upper_bound(adjusted(interest));
-    if (covering == spans.begin() || adjusted(interest) >= std::prev(covering)->second) return interest;
+    if (covering == spans.begin() || adjusted(interest) >= std::prev(covering)->second)
+        return Batch{interest, interest};
     const auto [first,end] = *std::prev(covering);
     const int target = slotAt(interest, fps, count);
     if (targetTime != interest) {
@@ -158,8 +159,10 @@ std::optional<double> TimedFrameCache::nextTime(double interest, double fps, dou
         if (!previous && end >= right) continue;
         const double wanted = previous ? std::max(left, first - .25) : std::min(right, end + .25);
         const int probe = availableSlot(previous ? std::max(left, first - 1. / fps) : end, fps, count);
+        // Stopping at the backward seek point leaves a gap before first.
+        // The unchanged boundary would then schedule the same seek forever.
         if (probe >= 0 && stream->wants(probe, target, count, frameBytes))
-            return wanted;
+            return Batch{wanted, previous ? first : wanted};
     }
     return {};
 }
