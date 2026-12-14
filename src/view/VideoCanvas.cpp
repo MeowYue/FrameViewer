@@ -1,5 +1,6 @@
 #include "VideoCanvas.h"
 #include "FrameTrace.h"
+#include "InlineTextEditor.h"
 
 #include "app/ThemeColors.h"
 #include "media/VideoSource.h"
@@ -56,6 +57,13 @@ struct PencilGesture {
     PencilStroke stroke;
 };
 
+struct TextGesture {
+    int frame;
+    int index; // -1 while creating a new annotation.
+    QSizeF referenceSize;
+    PencilText note;
+};
+
 struct MarkSelection {
     QVector<int> indices; // Sorted in paint order, scoped to the displayed frame.
     QVector<QRectF> bounds;
@@ -84,6 +92,7 @@ struct CanvasScene {
     Annotations annotations;
     std::optional<int> annotationFrame;
     std::optional<PencilGesture> drawing;
+    std::optional<TextGesture> textEdit;
     MarkSelection markSelection;
     PencilTool pencilTool = PencilTool::Draw;
     std::optional<QRectF> marquee;
@@ -806,6 +815,29 @@ QRectF markBounds(const PencilMark &mark, const QPaintDevice *device) {
     return result;
 }
 
+int editableTextAt(const CanvasScene &scene, const QWidget &canvas, QPointF point) {
+    if (!scene.annotationFrame || scene.annotations.referenceSize.isEmpty()) return -1;
+    const auto marks = scene.annotations.frames.constFind(*scene.annotationFrame);
+    if (marks == scene.annotations.frames.cend()) return -1;
+    const auto toCanvas = scene.pencilTransform(scene.annotations.referenceSize, canvas.size());
+    const QFontMetricsF metrics(pencilTextFont(), &canvas);
+    // Test the whole multiline block (including gaps and the ends of short
+    // lines), not individual glyphs. Overlapping text follows paint order.
+    for (qsizetype i = marks->size(); i-- > 0;) {
+        const auto *note = std::get_if<PencilText>(&marks->at(i));
+        if (!note || !note->color.alpha()) continue;
+        double width = 0, height = 0;
+        for (auto line : QStringView(note->text).split(u'\n')) {
+            width = qMax(width, metrics.horizontalAdvance(line.toString()));
+            height += metrics.lineSpacing();
+        }
+        const auto layout = textPlacement(*note).mapRect(QRectF(0, 0, width, height));
+        const auto box = toCanvas.mapRect(layout | markBounds(marks->at(i), &canvas));
+        if (box.adjusted(-6, -6, 6, 6).contains(point)) return int(i);
+    }
+    return -1;
+}
+
 QVector<int> marksInMarquee(const CanvasScene &scene, const QWidget &viewport, const QRectF &box) {
     QVector<int> hits;
     if (!scene.annotationFrame || scene.annotations.referenceSize.isEmpty()) return hits;
@@ -1031,6 +1063,8 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
             const auto &mark = marks.at(i);
             const bool transforming = preview && selected != selection.indices.cend() && *selected == i;
             if (transforming) ++selected;
+            if (scene.drawHandles && scene.textEdit && scene.textEdit->frame == frame && scene.textEdit->index == i)
+                continue;
             if (const auto *stroke = std::get_if<PencilStroke>(&mark); stroke && stroke->marker) continue;
             if (transforming) {
                 p.save();
@@ -1181,6 +1215,7 @@ struct VideoCanvas::Impl {
     QString softwareReason;
     GpuSurface *gpu = nullptr;
     CanvasOverlay *overlay = nullptr;
+    InlineTextEditor *editor = nullptr;
     std::vector<RasterFrame> raster;
     std::optional<std::pair<bool, bool>> traceVisibility;
     Drag drag = Drag::None;
@@ -1220,6 +1255,7 @@ VideoCanvas::VideoCanvas(QWidget *parent) : QWidget(parent), d(std::make_unique<
 }
 
 VideoCanvas::~VideoCanvas() {
+    if (d->editor) disconnect(d->editor, nullptr, this, nullptr);
     delete d->overlay;
     delete d->gpu;
 }
@@ -1229,6 +1265,8 @@ void VideoCanvas::tracePosition(int projectFrame, int direction) {
 }
 
 void VideoCanvas::setSources(std::vector<CanvasSource> sources, int projectFrame, int direction) {
+    if (editingText() && (sources.empty() || projectFrame != d->scene.textEdit->frame || direction))
+        finishTextEdit();
     bool sourcesChanged = sources.size() != d->scene.sources.size();
     bool overlayChanged = sourcesChanged || (d->scene.trace.enabled() && projectFrame != d->scene.projectFrame);
     bool framesChanged = sourcesChanged;
@@ -1295,6 +1333,7 @@ void VideoCanvas::setAnnotations(const Annotations &annotations) {
 
 void VideoCanvas::setAnnotationFrame(std::optional<int> frame) {
     if (frame == d->scene.annotationFrame) return;
+    finishTextEdit();
     if (pencilGestureActive()) cancelGesture();
     clearAnnotationSelection();
     d->scene.annotationFrame = frame;
@@ -1302,11 +1341,11 @@ void VideoCanvas::setAnnotationFrame(std::optional<int> frame) {
 }
 
 bool VideoCanvas::gestureActive() const {
-    return d->drag != Drag::None;
+    return d->drag != Drag::None || editingText();
 }
 
 bool VideoCanvas::pencilGestureActive() const {
-    return d->scene.drawing.has_value() || d->drag == Drag::Erase || marqueeActive() ||
+    return editingText() || d->scene.drawing.has_value() || d->drag == Drag::Erase || marqueeActive() ||
            d->drag == Drag::MarkMove || d->drag == Drag::MarkRotate;
 }
 
@@ -1344,7 +1383,7 @@ void VideoCanvas::setAnnotationSelection(QVector<int> indices) {
 QImage VideoCanvas::captureFrame(bool drawPencil) {
     QScopedValueRollback guard(d->scene.drawPencil, drawPencil);
     QScopedValueRollback handles(d->scene.drawHandles, false);
-    if (isVisible())
+    if (isVisible() && !editingText())
         return grab().toImage();
 
     // A background tab may never have had a GL context or framebuffer.
@@ -1362,6 +1401,7 @@ QImage VideoCanvas::captureFrame(bool drawPencil) {
 
 void VideoCanvas::setPencilTool(PencilTool tool) {
     if (d->scene.pencilTool == tool) return;
+    finishTextEdit();
     cancelGesture();
     if (d->scene.tool == ViewportTool::Pencil) clearAnnotationSelection();
     d->scene.pencilTool = tool;
@@ -1456,6 +1496,7 @@ ViewportTool VideoCanvas::tool() const { return d->scene.tool; }
 
 void VideoCanvas::setTool(ViewportTool tool) {
     if (tool == d->scene.tool) return;
+    finishTextEdit();
     cancelGesture();
     if (tool != ViewportTool::Transform) clearAnnotationSelection();
     else if (hasAnnotationSelection()) d->scene.transformMode = TransformMode::Move;
@@ -1635,6 +1676,10 @@ void VideoCanvas::drawRaster(QPainter &p) {
 
 void VideoCanvas::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
+    if (editingText()) {
+        const auto &edit = *d->scene.textEdit;
+        d->editor->setPlacement(textPlacement(edit.note) * d->scene.pencilTransform(edit.referenceSize, size()));
+    }
     if (pencilGestureActive()) cancelGesture();
     if (d->gpu) d->gpu->setGeometry(rect());
     d->overlay->setGeometry(rect());
@@ -1703,6 +1748,49 @@ void VideoCanvas::updateHoverCursor(QPointF point, Qt::KeyboardModifiers modifie
     if (hit.action == Drag::Rotate || hit.action == Drag::PivotRotate) setCursor(Qt::CrossCursor);
     else if (hit.action == Drag::Scale) setCursor(Qt::SizeFDiagCursor);
     else setCursor(Qt::OpenHandCursor);
+}
+
+bool VideoCanvas::editingText() const { return d->editor != nullptr; }
+
+void VideoCanvas::beginTextEdit(QPointF point, bool allowCreate) {
+    auto &scene = d->scene;
+    if (!scene.annotationFrame || editingText()) return;
+    const int index = editableTextAt(scene, *this, point);
+    if (index < 0 && !allowCreate) return;
+    const auto reference = pencilReferenceSize();
+    const auto toCanvas = scene.pencilTransform(reference, size());
+    const auto &settings = scene.annotations.settings;
+    PencilText note{settings.color, settings.fontSize, toCanvas.inverted().map(point), {}};
+    if (index >= 0) {
+        auto marks = scene.annotations.frames.constFind(*scene.annotationFrame);
+        note = std::get<PencilText>(marks->at(index));
+    }
+    scene.textEdit = TextGesture{*scene.annotationFrame, index, reference, note};
+    auto *editor = d->editor = new InlineTextEditor(this, pencilTextFont(), note.color, note.text);
+    connect(editor, &InlineTextEditor::finished, this, &VideoCanvas::finishTextEdit);
+    connect(editor, &InlineTextEditor::clickedOutside, this, [this](QPointF point) {
+        finishTextEdit();
+        beginTextEdit(point, false);
+    });
+    d->overlay->update();
+    editor->setPlacement(textPlacement(note) * toCanvas);
+    editor->begin(point);
+}
+
+void VideoCanvas::finishTextEdit(bool commit) {
+    if (!editingText()) return;
+    auto *editor = std::exchange(d->editor, nullptr);
+    const bool focused = editor->hasFocus();
+    const auto text = editor->end(commit);
+    auto edit = std::move(*d->scene.textEdit);
+    d->scene.textEdit.reset();
+    d->overlay->update();
+    if (focused && isVisible()) setFocus(Qt::OtherFocusReason);
+    if (!commit || edit.frame != d->scene.annotationFrame) return;
+    if (text == edit.note.text || text.trimmed().isEmpty() || text.size() > PencilSettings::maxTextLength) return;
+    edit.note.text = text;
+    if (edit.index < 0) emit textPlaced(edit.frame, edit.referenceSize, edit.note);
+    else emit annotationsTransformed(edit.frame, {edit.index}, {edit.note});
 }
 
 void VideoCanvas::commitMarquee() {
@@ -1784,6 +1872,8 @@ void VideoCanvas::commitAnnotationTransform() {
 
 void VideoCanvas::mousePressEvent(QMouseEvent *event) {
     if (d->drag != Drag::None) { event->ignore(); return; }
+    const bool editing = editingText();
+    finishTextEdit();
     const auto point = event->position();
     const auto mods = event->modifiers();
     const bool pan = event->button() == Qt::MiddleButton ||
@@ -1821,15 +1911,14 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
         } else if (pencilTool() == PencilTool::Eraser) {
             d->drag = Drag::Erase;
             setCursor(Qt::PointingHandCursor);
+        } else if (pencilTool() == PencilTool::Text) {
+            event->accept();
+            beginTextEdit(point, !editing);
+            return;
         } else {
             const auto &notes = d->scene.annotations;
             const QSizeF reference = pencilReferenceSize();
             const QPointF first = d->scene.pencilTransform(reference, size()).inverted().map(point);
-            if (pencilTool() == PencilTool::Text) {
-                event->accept();
-                emit textPlaced(*d->scene.annotationFrame, reference, first);
-                return;
-            }
             PencilStroke stroke{notes.settings.color, notes.settings.width, {first}};
             if (pencilTool() == PencilTool::Marker) {
                 stroke.width = notes.settings.markerWidth;

@@ -44,6 +44,12 @@ int main(int argc, char **argv) {
 #endif
     QCoreApplication::setApplicationName("FrameViewer");
     QCoreApplication::setOrganizationName("FrameViewer");
+    QCoreApplication::setApplicationVersion(QStringLiteral(FRAMEVIEWER_VERSION));
+    if (argc == 3 && QByteArray(argv[1]) == "--verify-update") {
+        fv::VideoCanvas::configureGraphics();
+        FrameViewerApp probe(argc, argv);
+        return probe.arguments().value(2) == probe.applicationVersion() && !fv::brandIcon().isNull() ? 0 : 1;
+    }
     fv::Diagnostics diagnostics(fv::logDirectory());
     fv::VideoCanvas::configureGraphics();
     FrameViewerApp app(argc, argv);
@@ -84,6 +90,7 @@ int main(int argc, char **argv) {
         if (!paths.isEmpty()) window.openPaths(paths, true);
     });
     window.show();
+    window.startUpdateChecks();
     if (!files.isEmpty())
         QTimer::singleShot(0, &window, [&window, files] { window.openPaths(files, true); });
     return app.exec();

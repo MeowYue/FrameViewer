@@ -46,6 +46,7 @@ class ReviewWindow final : public DisplayWindow {
     bool addAnnotation(const QString &tool, const QJsonObject &args, QString &error);
     bool openProject(const QString &path, QString &error);
     bool writeProject(const QString &path, QString &error);
+    void commitTextEdit();
     void seek(int frame);
     void setMode(CompareMode mode);
     int presentedFrame() const { return m_presented; }

@@ -1,4 +1,5 @@
 #include "ProjectTabs.h"
+#include "AppUpdater.h"
 #include "ReviewPackage.h"
 #include "Icons.h"
 #include "ReviewWindow.h"
@@ -128,6 +129,8 @@ ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent),
     m_bar->installEventFilter(scroll);
     add->installEventFilter(scroll);
     header->addWidget(scroll, 1);
+    m_updater = new AppUpdater(this);
+    header->addWidget(m_updater->indicator());
     m_inboxButton = new QToolButton(this);
     header->addWidget(m_inboxButton);
     layout->addLayout(header, 0, 0);
@@ -155,6 +158,9 @@ ProjectTabs::ProjectTabs(QWidget *parent) : DisplayWindow(parent),
     scroll->setFixedHeight(std::max(m_bar->sizeHint().height(), add->sizeHint().height()));
     resize(first->size() + QSize(0, scroll->height()));
 }
+
+void ProjectTabs::addUpdateActions(QMenu *menu) { m_updater->addToMenu(menu); }
+void ProjectTabs::startUpdateChecks() { m_updater->start(); }
 
 ReviewWindow *ProjectTabs::pageAt(int index) const {
     return static_cast<ReviewWindow *>(m_bar->tabData(index).value<QObject *>());
@@ -269,6 +275,7 @@ void ProjectTabs::activateCurrent() {
     if (m_active == page)
         return;
     if (m_active) {
+        m_active->commitTextEdit();
         m_active->setPlayback(0);
         m_active->schedule();
         for (auto *menu : m_active->m_projectMenus)
@@ -320,6 +327,7 @@ ReviewWindow *ProjectTabs::openInTab(const QString &path, ReviewWindow *target, 
         return open;
     }
     auto *page = target ? target : activeProject();
+    page->commitTextEdit();
     const bool occupied = page->isDirty() || !page->projectPath().isEmpty() || !page->scene().clips.isEmpty();
     const bool create = !target && occupied;
     if (create)
@@ -356,6 +364,7 @@ void ProjectTabs::openPaths(const QStringList &paths, bool externalLaunch) {
 }
 
 void ProjectTabs::requestClose(ReviewWindow *page) {
+    page->commitTextEdit();
     if (page->isDirty())
         setCurrent(page);
     if (page->allowReplace())
@@ -368,6 +377,7 @@ bool ProjectTabs::closeTab(const QString &tabId, bool discardChanges, QString &e
         error = "Unknown project tab.";
         return false;
     }
+    page->commitTextEdit();
     if (page->isDirty() && !discardChanges) {
         error = "The project has unsaved changes. Save it or explicitly discard changes before closing.";
         return false;
@@ -390,7 +400,30 @@ void ProjectTabs::removeProject(ReviewWindow *page) {
 }
 
 void ProjectTabs::closeEvent(QCloseEvent *event) {
+    const bool updating = m_updater->installOnClose();
+    const auto busy = [this] {
+        for (const auto &item : m_inbox->items()) {
+            if (!item.ready) {
+                QMessageBox::information(this, "暂缓更新", "正在接收审阅包，请稍后再重启。");
+                return true;
+            }
+        }
+        for (auto *page : projects()) {
+            if (!page->m_packageDestination.isEmpty() || page->m_canvas->gestureActive()) {
+                QMessageBox::information(this, "暂缓更新", "请等待审阅包保存完毕或完成画布操作后再重启。");
+                return true;
+            }
+        }
+        return false;
+    };
+    for (auto *page : projects()) page->commitTextEdit();
+    if (updating && busy()) {
+        event->ignore();
+        return;
+    }
+    QHash<QString, quint64> reviewed;
     for (auto *page : projects()) {
+        if (updating) reviewed.insert(idFor(page), page->m_reviewRevision);
         if (page->isDirty()) {
             setCurrent(page);
             if (!page->allowReplace()) {
@@ -401,6 +434,28 @@ void ProjectTabs::closeEvent(QCloseEvent *event) {
     }
     if (auto *page = activeProject())
         page->setPlayback(0);
+    if (updating) {
+        // Save prompts run nested event loops. A file could have opened during
+        // the prompts or the exchange server could have started a new transfer.
+        if (busy()) {
+            event->ignore();
+            return;
+        }
+        for (auto *page : projects()) {
+            const auto revision = reviewed.constFind(idFor(page));
+            if (revision == reviewed.cend() || (*revision != page->m_reviewRevision && page->isDirty())) {
+                QMessageBox::information(this, "暂缓更新", "审阅内容已变化，请确认后再重启。");
+                event->ignore();
+                return;
+            }
+        }
+        QString error;
+        if (!m_updater->handoff(error)) {
+            QMessageBox::warning(this, "更新未完成", error);
+            event->ignore();
+            return;
+        }
+    }
     event->accept();
 }
 } // namespace fv

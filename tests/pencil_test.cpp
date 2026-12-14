@@ -1,13 +1,13 @@
 #include "app/ReviewWindow.h"
 #include "app/Theme.h"
 #include "app/Timeline.h"
+#include "view/InlineTextEditor.h"
 #include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
 #include <QDoubleSpinBox>
-#include <QInputDialog>
+#include <QInputMethodEvent>
 #include <QJsonArray>
-#include <QTimer>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QScrollArea>
@@ -122,17 +122,27 @@ void checkTextAndRemoteDrawing(ReviewWindow &w, VideoCanvas &canvas, const QStri
     if (ghost.isChecked()) ghost.click();
     seek(w, 8);
     const auto literal = QStringLiteral("手腕 ↑\n<hold> & back");
-    bool typed = false;
-    QTimer::singleShot(0, [&] {
-        if (auto *input = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
-            typed = true;
-            input->setTextValue(literal);
-            input->accept();
-        }
-    });
+    auto edit = [&](QPoint point) {
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, {}, canvas.mapTo(&w, point));
+        auto *input = canvas.findChild<InlineTextEditor *>("pencilTextEditor");
+        check(!QApplication::activeModalWidget() && input && input->isVisible() && input->hasFocus() &&
+              canvas.gestureActive(), "Text did not open directly on the canvas");
+        return input;
+    };
     const QPoint where(canvas.width() / 4, canvas.height() / 4);
-    stroke(canvas, where, where);
-    check(typed, "text click did not open the editor");
+    auto *editor = edit(where);
+    QInputMethodEvent preedit(QStringLiteral("shou"), {});
+    QApplication::sendEvent(editor, &preedit);
+    check(editor->text().isEmpty(), "Uncommitted IME preedit became annotation text");
+    QInputMethodEvent commit;
+    commit.setCommitString(QStringLiteral("手腕 ↑"));
+    QApplication::sendEvent(editor, &commit);
+    QTest::keyClick(w.windowHandle(), Qt::Key_Return);
+    QTest::keyClicks(editor, "<hold> & back");
+    check(editor->text() == literal && w.currentFrame() == 8 && canvas.tool() == ViewportTool::Pencil,
+          "IME text, Return, spaces or single-key shortcuts interrupted inline typing");
+    QTest::keyClick(editor, Qt::Key_Return, Qt::ControlModifier);
+    check(!canvas.gestureActive() && canvas.hasFocus(), "Commit failed to return keyboard focus");
     const auto plain = canvas.captureFrame(false);
     check(!plain.isNull() && canvas.captureFrame(true) != plain, "text was not drawn on the canvas");
     const auto small = plain.size().scaled(320, 240, Qt::KeepAspectRatio);
@@ -142,6 +152,49 @@ void checkTextAndRemoteDrawing(ReviewWindow &w, VideoCanvas &canvas, const QStri
     const auto savedText = meta["layers"].toArray()[0].toObject()["texts"].toArray()[0].toObject();
     check(savedText["text"] == literal && savedText["font_size"] == 22 && savedText["index"] == 0,
           "typed Unicode text or style was not returned literally");
+    auto current = [&] { return w.scene().annotations.frames.value(8); };
+    auto note = [&] { return std::get<PencilText>(current().first()); };
+    const auto initial = note();
+    const auto hit = canvas.referenceToImage(canvas.size()).map(initial.position + QPointF(84, 7)).toPoint();
+    editor = edit(hit); // Blank part of the shorter first line of this multiline note.
+    check(editor->text() == literal, "Multiline block hit created a new note");
+    QTest::keySequence(editor, QKeySequence::SelectAll);
+    QTest::keyClicks(editor, "ba v wez 1234");
+    check(editor->text() == "ba v wez 1234" && w.currentFrame() == 8 && !canvas.zoomKeyDown(),
+          "Viewport hotkeys leaked through the text editor");
+    QInputMethodEvent tooLong;
+    tooLong.setCommitString(QString(PencilSettings::maxTextLength, 'x'));
+    QApplication::sendEvent(editor, &tooLong);
+    check(editor->text() == "ba v wez 1234", "Excess input discarded a valid draft");
+    QTest::keyClick(editor, Qt::Key_Escape);
+    check(!canvas.editingText() && current().size() == 1 && note().text == literal, "Escape changed the note");
+    editor = edit(hit);
+    QTest::keySequence(editor, QKeySequence::SelectAll);
+    QTest::keyClicks(editor, "changed");
+    QTest::mouseClick(editor->viewport(), Qt::LeftButton, {}, QPoint(20, 20));
+    check(!canvas.editingText() && current().size() == 1 && note().text == "changed" &&
+          note().position == initial.position && note().color == initial.color && note().fontSize == initial.fontSize,
+          "Click outside failed to replace the existing note in place");
+    field<QAbstractButton>(w, "pencilUndo")->click();
+    check(current().size() == 1 && note().text == literal, "Undo did not restore the previous text");
+    editor = edit(hit);
+    QTest::keySequence(editor, QKeySequence::SelectAll);
+    QTest::keyClick(editor, Qt::Key_Backspace);
+    QTest::keyClick(editor, Qt::Key_Enter, Qt::ControlModifier);
+    check(note().text == literal, "Empty edits should preserve existing notes");
+    editor = edit(QPoint(20, 20));
+    QTest::keyClick(editor, Qt::Key_Space);
+    QTest::keyClick(editor, Qt::Key_Enter, Qt::ControlModifier);
+    check(current().size() == 1, "Blank text produced an annotation");
+    editor = edit(hit);
+    QTest::keySequence(editor, QKeySequence::SelectAll);
+    QTest::keyClicks(editor, "frame 8");
+    seek(w, 7);
+    check(!canvas.editingText() && current().size() == 1 && note().text == "frame 8" &&
+          !w.scene().annotations.frames.contains(7), "Frame change lost text or applied it to another frame");
+    seek(w, 8);
+    field<QAbstractButton>(w, "pencilUndo")->click();
+    check(note().text == literal, "Undo did not restore the previous frame's note");
     const auto omitted = canvas.pencilMetadata(small, false);
     check(omitted["has_text"].toBool() && !omitted.contains("layers"), "omit leaked text or lost presence flags");
 

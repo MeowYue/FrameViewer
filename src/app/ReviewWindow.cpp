@@ -19,7 +19,6 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QInputDialog>
 #include <QKeyEvent>
 #include <QListWidget>
 #include <QLocale>
@@ -91,16 +90,8 @@ ReviewWindow::ReviewWindow(QWidget *parent, ProjectTabs *tabs) : DisplayWindow(p
     connect(m_canvas, &VideoCanvas::annotationEraseRequested, this, &ReviewWindow::eraseAnnotation);
     connect(m_canvas, &VideoCanvas::annotationsTransformed, this, &ReviewWindow::transformAnnotations);
     connect(m_canvas, &VideoCanvas::textPlaced, this,
-            [this](int frame, const QSizeF &reference, const QPointF &position) {
-        bool accepted = false;
-        const auto text = QInputDialog::getMultiLineText(this, "文字标注", "输入标注文字", {}, &accepted);
-        if (!accepted || text.trimmed().isEmpty() || m_annotationFrame != frame) return;
-        if (text.size() > PencilSettings::maxTextLength) {
-            QMessageBox::warning(this, "文字标注", "每段标注最多可输入 4096 个字符。");
-            return;
-        }
-        const auto &brush = m_scene.annotations.settings;
-        appendAnnotation(frame, reference, PencilText{brush.color, brush.fontSize, position, text});
+            [this](int frame, const QSizeF &reference, const PencilText &note) {
+        if (m_annotationFrame == frame) appendAnnotation(frame, reference, note);
     });
     syncPencilControls();
     syncPlaybackSpeedControls();
@@ -117,6 +108,11 @@ const VideoSource *ReviewWindow::source(int index) const {
     return index >= 0 && size_t(index) < m_sources.size() ? m_sources[size_t(index)].media.get() : nullptr;
 }
 bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
+    if (event->type() == QEvent::MouseButtonPress && m_canvas->editingText()) {
+        const auto *widget = qobject_cast<QWidget *>(object);
+        if (widget && widget->window() == window() && widget != m_canvas && !m_canvas->isAncestorOf(widget))
+            commitTextEdit();
+    }
     if ((object == this || object == m_stack) && (event->type() == QEvent::DragEnter ||
         event->type() == QEvent::DragMove || event->type() == QEvent::Drop)) {
         handleFileDrag(static_cast<QDropEvent *>(event));
@@ -136,7 +132,8 @@ bool ReviewWindow::eventFilter(QObject *object, QEvent *event) {
         m_canvas->setZoomKeyDown(false);
         return true;
     }
-    if (!target || !isVisible() || target->window() != window() || qobject_cast<const QLineEdit *>(target) ||
+    if (!target || !isVisible() || target->window() != window() || m_canvas->editingText() ||
+        qobject_cast<const QLineEdit *>(target) ||
         qobject_cast<const QPlainTextEdit *>(target) || qobject_cast<const QTextEdit *>(target))
         return false;
     if (key->key() == Qt::Key_Z && key->modifiers() == Qt::NoModifier) {
@@ -316,7 +313,12 @@ bool ReviewWindow::canWriteProject(const QString &path, QString &error) const {
     return true;
 }
 
+void ReviewWindow::commitTextEdit() {
+    m_canvas->finishTextEdit();
+}
+
 bool ReviewWindow::writeProject(const QString &path, QString &error) {
+    commitTextEdit();
     if (!canWriteProject(path, error)) return false;
     const bool saved = isReviewPackage(path) ? saveReviewPackage(path, m_scene, error) : saveScene(path, m_scene, error);
     if (!saved) {
@@ -337,6 +339,7 @@ void ReviewWindow::didSaveProject(const QString &path, quint64 revision, const Q
 }
 
 void ReviewWindow::writePackageAsync(const QString &path, std::function<void(bool, QString)> done) {
+    commitTextEdit();
     const auto key = packageKey(path);
     QString unavailable;
     if (!canWriteProject(path, unavailable)) {
@@ -421,6 +424,7 @@ bool ReviewWindow::saveDialog(bool as, bool package, bool waitForCommit) {
     return false;
 }
 bool ReviewWindow::allowReplace() {
+    commitTextEdit();
     if (!m_dirty)
         return true;
     setPlayback(0);
@@ -830,6 +834,7 @@ void ReviewWindow::setOverlap(bool enabled) {
     invalidate();
 }
 void ReviewWindow::setRate(double rate) {
+    commitTextEdit();
     if (!isValidProjectRate(rate))
         return;
     m_followRate = false;

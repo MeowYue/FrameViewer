@@ -27,6 +27,7 @@ $stage = Join-Path $parent (".frameviewer-" + [guid]::NewGuid().ToString("N"))
 $null = New-Item -Path $stage -ItemType Directory
 try {
     Copy-Item -LiteralPath $exe -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $release "FrameViewerUpdater.exe") -Destination $stage
     $runtimeDlls | Copy-Item -Destination $stage
     & $deployer --release --no-translations (Join-Path $stage "FrameViewer.exe")
     if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
@@ -45,6 +46,17 @@ try {
     foreach ($notice in (Get-ChildItem $shares -Recurse -Filter copyright -File)) {
         Copy-Item $notice.FullName (Join-Path $licenses ($notice.Directory.Name + ".txt"))
     }
+
+    # The updater only owns the packaged files. Keep any user material alongside them.
+    $versionLine = (Select-String -LiteralPath (Join-Path $buildPath 'CMakeCache.txt') -Pattern '^CMAKE_PROJECT_VERSION:STATIC=([0-9]+\.[0-9]+\.[0-9]+)$')
+    if (!$versionLine) { throw "Cannot identify the packaged FrameViewer version" }
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText((Join-Path $stage 'FrameViewer-version.txt'), $versionLine.Matches[0].Groups[1].Value, $utf8)
+    $files = @(Get-ChildItem -LiteralPath $stage -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($stage.Length + 1).Replace('\','/')
+    })
+    $files += 'FrameViewer-files.txt'
+    [IO.File]::WriteAllLines((Join-Path $stage 'FrameViewer-files.txt'), [string[]]($files | Sort-Object), $utf8)
 
     # Replace only a previous package made by this script.
     $marker = ".frameviewer-package"

@@ -59,6 +59,8 @@ public:
     QTransform referenceToImage(QSize imageSize) const;
     bool gestureActive() const;
     bool pencilGestureActive() const;
+    bool editingText() const;
+    void finishTextEdit(bool commit = true);
     bool hasAnnotationSelection() const;
     void clearAnnotationSelection();
     QImage captureFrame(bool drawPencil);
@@ -93,7 +95,7 @@ signals:
     void scrubStarted();
     void scrubOffsetChanged(int framesFromPress);
     void pencilPressed();
-    void textPlaced(int frame, const QSizeF &referenceSize, const QPointF &position);
+    void textPlaced(int frame, const QSizeF &referenceSize, const PencilText &note);
     void strokeFinished(int frame, const QSizeF &referenceSize, const PencilStroke &stroke);
     void annotationEraseRequested(int frame, int index);
     void annotationSelectionChanged(int count);
@@ -118,6 +120,7 @@ private:
     std::unique_ptr<Impl> d;
     void drawRaster(QPainter &p);
     void cancelGesture();
+    void beginTextEdit(QPointF point, bool allowCreate);
     void setAnnotationSelection(QVector<int> indices);
     void commitMarquee();
     bool beginAnnotationTransform(QPointF point, bool toggle);

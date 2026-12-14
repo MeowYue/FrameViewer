@@ -13,8 +13,10 @@ class QDockWidget;
 class QToolButton;
 class QTreeWidget;
 class QLabel;
+class QMenu;
 
 namespace fv {
+class AppUpdater;
 class FrameCachePool;
 class ReviewInbox;
 class ReviewWindow;
@@ -33,6 +35,8 @@ class ProjectTabs final : public DisplayWindow {
     // An explicit target is loaded in place without changing tab selection.
     ReviewWindow *openInTab(const QString &path, ReviewWindow *target, QString &error);
     void openPaths(const QStringList &paths, bool externalLaunch = false);
+    void addUpdateActions(QMenu *menu);
+    void startUpdateChecks();
     ReviewInbox &inbox() const { return *m_inbox; }
 
   protected:
@@ -62,6 +66,7 @@ class ProjectTabs final : public DisplayWindow {
     QTreeWidget *m_items{};
     QLabel *m_emptyInbox{}, *m_badge{};
     QToolButton *m_inboxButton{};
+    AppUpdater *m_updater{};
     QHash<const ReviewWindow *, QString> m_ids;
     ReviewWindow *m_active{};
 };

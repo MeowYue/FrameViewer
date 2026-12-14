@@ -1,4 +1,5 @@
 #include "app/ReviewWindow.h"
+#include "view/InlineTextEditor.h"
 
 #include <QApplication>
 #include <QJsonArray>
@@ -65,6 +66,8 @@ void exercise(const QString &path, const QString &movie) {
                        PencilText{Qt::green, 26., {470, 130}, "I           I"},
                        PencilStroke{Qt::yellow, 8., {{440, 350}, {560, 350}}},
                        PencilStroke{Qt::blue, 8., {{500, 310}, {500, 390}}}};
+    notes.frames[6] = {PencilText{Qt::yellow, 24., origin, "lower"},
+                       PencilText{Qt::red, 24., origin, "upper"}};
     QString error;
     check(saveScene(path, scene, error) && window.openProject(path, error), "Open fixture");
     check(QTest::qWaitFor([&] { return window.lastFrame() >= 2; }, 8000), "Timeline not ready");
@@ -243,13 +246,47 @@ void exercise(const QString &path, const QString &movie) {
     pointer(canvas, QEvent::MouseButtonRelease, map().map(turn(textHit) - delta));
     check(canvas.captureFrame(true) == clean && !window.isDirty(), "Cancelled drag committed or left a preview");
     pencil->click();
+    auto *textTool = window.findChild<QPushButton *>("pencilText");
+    auto edit = [&](QPointF ref) {
+        click(ref);
+        auto *editor = canvas.findChild<InlineTextEditor *>("pencilTextEditor");
+        check(editor && editor->isVisible(), "Text editor missing");
+        return editor;
+    };
+    textTool->click();
+    auto *editor = edit(turn(textHit));
+    check(editor->text() == literal, "Rotated text was not editable after zooming and panning");
+    QTest::keySequence(editor, QKeySequence::SelectAll);
+    QTest::keyClicks(editor, "rotated");
     marquee->click();
+    const auto changed = std::get<PencilText>(marks()[1]);
+    check(!canvas.editingText() && marks().size() == 3 && changed.text == "rotated" &&
+          changed.rotation == reopened.rotation && changed.position == reopened.position &&
+          changed.color == reopened.color && changed.fontSize == reopened.fontSize,
+          "Tool switch lost the edit, changed style or moved the rotated text");
+    undo->click();
+    check(canvas.captureFrame(true) == clean, "Undo failed to restore rotated text in place");
     box(turn(origin + QPointF(1, 6)), turn(origin + QPointF(20, 19)));
     check(selected == 1, "Marquee missed rotated text");
     window.findChild<QPushButton *>("pencilEraser")->click();
     click(turn(textHit));
     check(marks().size() == 2 && std::holds_alternative<PencilStroke>(marks()[1]),
           "Eraser failed to hit a rotated text item");
+    textTool->click();
+    seek(window, 7);
+    editor = edit(textHit);
+    check(editor->text().isEmpty(), "Text tool picked a ghost on another frame");
+    QTest::keyClick(editor, Qt::Key_Escape);
+    seek(window, 6);
+    editor = edit(textHit);
+    check(editor->text() == "upper", "Text tool failed to pick topmost overlapping text");
+    QTest::keySequence(editor, QKeySequence::SelectAll);
+    QTest::keyClicks(editor, "saved");
+    check(window.writeProject(path, error) && !canvas.editingText() && window.openProject(path, error),
+          "Could not save with an active text edit");
+    const auto overlap = window.scene().annotations.frames.value(6);
+    check(overlap.size() == 2 && std::get<PencilText>(overlap[0]).text == "lower" &&
+          std::get<PencilText>(overlap[1]).text == "saved", "Save moved, duplicated or dropped edited text");
 }
 }
 

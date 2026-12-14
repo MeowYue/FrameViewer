@@ -1059,7 +1059,7 @@ QWidget *ReviewWindow::buildPencilInspector() {
     } tools[] = {
         {PencilTool::Draw, Glyph::Pencil, "pencilDraw", "画线", "在当前帧拖动画线，单击画点"},
         {PencilTool::Marker, Glyph::Marker, "pencilMarker", "马克笔", "半透明标记，反复涂抹仍可看见底色"},
-        {PencilTool::Text, Glyph::Text, "pencilText", "文字", "点击画面放置文字标注"},
+        {PencilTool::Text, Glyph::Text, "pencilText", "文字", "点击画面输入或编辑文字 · 回车换行 · 点击外部确认 · Esc 取消"},
         {PencilTool::Eraser, Glyph::Eraser, "pencilEraser", "橡皮擦", "点击本帧的笔迹或文字，整项擦除"},
         {PencilTool::Marquee, Glyph::Marquee, "pencilMarquee", "框选", "拖框选中碰到的所有标注，按住 Shift 可加选"},
     };
@@ -1407,6 +1407,7 @@ void ReviewWindow::buildMenus() {
     about->setMenuRole(QAction::AboutRole);
     help->addAction(about);
     connect(about, &QAction::triggered, this, &ReviewWindow::showAbout);
+    if (m_tabs) m_tabs->addUpdateActions(help);
     help->addAction("打开日志文件夹", this, [this] {
         const auto directory = logDirectory();
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(directory))) {
@@ -1427,6 +1428,7 @@ void ReviewWindow::buildMenus() {
             "任一工具下都可从右侧素材列表选中画面，点「独显」临时隐藏其他画面，F 将所选素材适配画布。\n\n"
             "变换工具下可点选本帧笔迹和文字，Shift 加选或取消，W 移动，E 绕选区中心旋转。Esc 取消选择。\n\n"
             "B 画笔工具　在检查器顶部切换画线、马克笔、文字、橡皮擦和框选。"
+            "选择文字后点击画布直接输入，点击已有文字块可修改。回车换行，点击外部或按 ⌘ / Ctrl + 回车确认，Esc 取消。"
             "马克笔可单独设置粗细，不透明度固定，反复涂抹仍可看见底色。"
             "拖框碰到本帧的笔迹或文字就会选中整项。"
             "按住 Shift 加选，Esc 取消。按 V 或点「变换选区」可一起移动和旋转。"

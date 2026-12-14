@@ -2,6 +2,11 @@ name: Windows x64
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_public_download:
+        description: Download and verify the latest public player ZIP without executing it
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -91,7 +96,7 @@ jobs:
         run: |
           $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot Fonts
           $plan = ctest --test-dir build-win -C Release --show-only=json-v1 | Out-String | ConvertFrom-Json
-          foreach ($name in 'review', 'tooltip', 'about', 'decoder_reference', 'mixed_timing', 'pencil', 'pencil_scene', 'project_tabs', 'review_package', 'review_sdk', 'exchange_service', 'exchange_receiver', 'exchange_delivery', 'mcp_protocol', 'display_scale', 'mixed_timing_native', 'frame_cache', 'progressive_review', 'still_image', 'review_navigation', 'timeline_gestures', 'focus_playback', 'mark_transform', 'marker') {
+          foreach ($name in 'review', 'tooltip', 'about', 'decoder_reference', 'mixed_timing', 'pencil', 'pencil_scene', 'project_tabs', 'review_package', 'review_sdk', 'exchange_service', 'exchange_receiver', 'exchange_delivery', 'mcp_protocol', 'display_scale', 'mixed_timing_native', 'frame_cache', 'progressive_review', 'still_image', 'review_navigation', 'timeline_gestures', 'focus_playback', 'mark_transform', 'marker', 'update_archive', 'update_helper', 'update_service') {
             if ($name -notin $plan.tests.name) { throw "Missing CTest test: $name" }
           }
           ctest --test-dir build-win -C Release --output-on-failure --timeout 300
@@ -115,6 +120,40 @@ jobs:
             -ArgumentList '--export-icon', 'icon.png' -Wait -PassThru
           if ($app.ExitCode -ne 0) { throw "Packaged app exited with $($app.ExitCode)" }
           if ((Get-Item "$smoke/icon.png").Length -le 8) { throw 'Packaged app did not export an icon' }
+
+      - name: Validate a full portable update and launch its startup probe
+        timeout-minutes: 4
+        run: |
+          $package = (Resolve-Path dist/FrameViewer-win64).Path
+          $version = Get-Content -Raw "$package/FrameViewer-version.txt"
+          $zip = Join-Path $env:RUNNER_TEMP 'FrameViewer-windows-x64.zip'
+          # Match the artifact layout. The build marker is excluded by upload-artifact.
+          @'
+          from pathlib import Path
+          import sys, zipfile
+          root = Path(sys.argv[1])
+          with zipfile.ZipFile(sys.argv[2], 'w', zipfile.ZIP_DEFLATED) as z:
+              for item in root.rglob('*'):
+                  if item.is_file() and item.name != '.frameviewer-package':
+                      z.write(item, item.relative_to(root))
+          '@ | python - $package $zip
+          if ($LASTEXITCODE) { throw 'Could not create update archive' }
+          & ./build-win/Release/update_archive_test.exe $zip $version
+          if ($LASTEXITCODE) { throw 'Packaged ZIP failed validation' }
+          & ./build-win/Release/update_service_test.exe $zip $version "$package/FrameViewerUpdater.exe"
+          if ($LASTEXITCODE) { throw 'Packaged update failed startup probe' }
+
+      - name: Replace a running portable player and verify its restart
+        timeout-minutes: 4
+        run: python tests/windows_update_smoke.py dist/FrameViewer-win64
+
+      - name: Check GitHub release download and SHA-256 on Windows
+        if: inputs.verify_public_download
+        timeout-minutes: 5
+        run: |
+          $env:QT_PLUGIN_PATH = (Resolve-Path dist/FrameViewer-win64).Path
+          & ./build-win/Release/update_service_test.exe --download-latest
+          if ($LASTEXITCODE) { throw 'Could not verify the public release' }
 
       - name: Exercise the packaged playback diagnostic with both renderers
         timeout-minutes: 4

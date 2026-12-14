@@ -5,6 +5,7 @@
 #include "app/ReviewWindow.h"
 
 #include <QAbstractButton>
+#include <QAction>
 #include <QApplication>
 #include <QSpinBox>
 #include <QDialogButtonBox>
@@ -27,6 +28,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QWheelEvent>
@@ -303,6 +305,24 @@ void checkUndoOnActiveTab(const QString &video) {
     QTest::keySequence(undo, QKeySequence(QKeySequence::Undo));
     check(first->scene().annotations.frames.value(0).size() == 1 && !second->scene().annotations.frames.contains(0),
           "Undo shortcut did not affect only the visible project");
+
+    auto *canvas = second->findChild<fv::VideoCanvas *>();
+    canvas->setFocus();
+    QTest::keyClick(canvas, Qt::Key_B);
+    second->findChild<QPushButton *>("pencilText")->click();
+    QTest::mouseClick(canvas, Qt::LeftButton, {}, canvas->rect().center());
+    auto *editor = canvas->findChild<QWidget *>("pencilTextEditor");
+    check(editor && editor->isVisible(), "active tab did not allow text editing");
+    QTest::keyClicks(editor, "first draft");
+    check(host.activateTab(host.idFor(first)) && !canvas->editingText() &&
+              std::get<fv::PencilText>(second->scene().annotations.frames.value(0).at(0)).text == "first draft",
+          "switching projects lost an inline edit");
+    QTimer::singleShot(0, &host, [] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            box->reject();
+    });
+    check(!host.close() && host.isVisible() && host.projects().size() == 2 && second->isDirty(),
+          "cancelling close lost a draft or a project");
 }
 
 void run(const QString &video) {
@@ -312,6 +332,13 @@ void run(const QString &video) {
     host.activateWindow();
     check(QTest::qWaitForWindowActive(&host), "workspace did not activate");
     auto &tabs = *host.findChild<QTabBar *>("projectTabs");
+    auto *automatic = host.findChild<QAction *>("automaticUpdates");
+    auto *manual = host.findChild<QAction *>("checkUpdates");
+    check(automatic && manual && automatic->isChecked() &&
+              host.findChild<QPushButton *>("updateIndicator")->isHidden(), "unexpected initial update controls");
+    automatic->trigger();
+    check(!QSettings().value("updates/automatic").toBool(), "automatic update preference was not saved");
+    automatic->trigger();
     auto *first = host.activeProject();
     const QString firstId = host.idFor(first);
     auto *canvas = first->findChild<fv::VideoCanvas *>();

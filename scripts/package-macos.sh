@@ -44,6 +44,9 @@ for plugin in platforms/libqcocoa.dylib styles/libqmacstyle.dylib multimedia/lib
 done
 "$qt/bin/macdeployqt" "$app" -no-plugins "-libpath=$fflib" "-libpath=$qt/lib" \
     "${plugin_args[@]}" -always-overwrite -codesign=-
+mkdir -p "$contents/Helpers"
+cp "$build/FrameViewerUpdater" "$contents/Helpers/"
+codesign --force --sign - "$contents/Helpers/FrameViewerUpdater"
 cat >"$contents/Resources/qt.conf" <<'QTCONF'
 [Paths]
 Plugins=PlugIns
