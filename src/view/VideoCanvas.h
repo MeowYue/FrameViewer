@@ -19,7 +19,7 @@ struct VideoFrame;
 
 enum class CompareMode { Single, Tiles, Wipe, Overlay };
 enum class ViewportTool { Scrub, Transform, Pencil };
-enum class PencilTool { Draw, Text, Eraser, Marquee };
+enum class PencilTool { Draw, Marker, Text, Eraser, Marquee };
 enum class TransformMode { Move, Rotate, Scale };
 enum class GraphicsBackend { Pending, OpenGL, Software };
 

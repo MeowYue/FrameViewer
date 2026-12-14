@@ -151,6 +151,54 @@ private slots:
         QVERIFY(restored.annotations.frames.isEmpty());
     }
 
+    void markerRoundTrip() {
+        Scene scene, restored;
+        scene.annotations.referenceSize = QSizeF(640, 480);
+        scene.annotations.settings.markerWidth = 31.25;
+        PencilStroke pen{QColor(12, 34, 56, 102), 3., {{10, 10}}};
+        PencilStroke marker{Qt::red, 17., {{10, 10}, {40, 40}}};
+        marker.setMarker();
+        scene.annotations.frames[0] = {pen, marker};
+        QString error;
+        QVERIFY2(saveScene(path(), scene, error), qPrintable(error));
+        QFile file(path());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        auto doc = QJsonDocument::fromJson(file.readAll()).object();
+        QCOMPARE(doc["version"].toInt(), 2);
+        auto annotations = doc["annotations"].toObject();
+        const auto strokes = annotations["frames"].toArray().first().toObject()["strokes"].toArray();
+        QVERIFY(!strokes.first().toObject().contains("marker"));
+        auto mark = strokes.last().toObject();
+        QVERIFY(mark["marker"].toBool());
+        QCOMPARE(mark["color"].toString(), QStringLiteral("#66ff0000"));
+        QVERIFY2(readSceneDocument(doc, path(), restored, error), qPrintable(error));
+        QVERIFY(restored.annotations.settings == scene.annotations.settings);
+        const auto marks = restored.annotations.frames.value(0);
+        QVERIFY(!std::get<PencilStroke>(marks[0]).marker);
+        QCOMPARE(std::get<PencilStroke>(marks[0]).color, pen.color);
+        const auto &loaded = std::get<PencilStroke>(marks[1]);
+        QVERIFY(loaded.marker);
+        QCOMPARE(loaded.width, marker.width);
+        QCOMPARE(loaded.points, marker.points);
+
+        // The explicit tool tag controls the alpha, even for third-party projects.
+        auto read = [&] {
+            annotations["frames"] = QJsonArray{QJsonObject{{"frame", 0}, {"strokes", QJsonArray{mark}}}};
+            doc["annotations"] = annotations;
+            return readSceneDocument(doc, path(), restored, error);
+        };
+        mark["color"] = "#00112233";
+        QVERIFY(read());
+        QCOMPARE(std::get<PencilStroke>(restored.annotations.frames[0][0]).color, QColor(17, 34, 51, 102));
+        mark["marker"] = "true";
+        QVERIFY(!read());
+        mark["marker"] = false;
+        for (const auto bad : {0., 257.}) {
+            annotations["marker_width"] = bad;
+            QVERIFY(!read());
+        }
+    }
+
     void signedFramesAndRetime() {
         Scene scene, restored;
         scene.frame = -1;

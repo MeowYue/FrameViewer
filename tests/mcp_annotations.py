@@ -25,6 +25,8 @@ def check_annotation_tools(client, work, inspect_png):
         assert client.call("add_text_annotation", args).get("isError")
     for xy in [[], [3], [12, 10, -1, 1], [w, 1], [True, 10]]:
         assert client.call("add_stroke_annotation", dict(common, points=xy)).get("isError")
+    for bad_marker in (None, 1, "true"):
+        assert client.call("add_stroke_annotation", dict(common, points=[1, 1], marker=bad_marker)).get("isError")
     assert not client.text("list_annotations", tab_id=background)["frames"]
 
     for bad_angle in (False, None, 361, -361, "45"):
@@ -54,4 +56,20 @@ def check_annotation_tools(client, work, inspect_png):
     assert separate["grease_pencil"]["layers"] == meta["grease_pencil"]["layers"] and clean == original
     omit, clean = capture("omit")
     assert omit["grease_pencil"]["has_text"] and "layers" not in omit["grease_pencil"] and clean == original
+
+    # A later highlight leaves the opaque pen visible. Repeated highlighting on
+    # the right stays at 40% opacity, regardless of the supplied color alpha.
+    highlight = dict(common, points=[w / 2, h / 2, 7 * w / 8, h / 2], marker=True)
+    client.text("add_stroke_annotation", **highlight, color="#00ff0000")
+    client.text("add_stroke_annotation", **highlight, color="#ffff0000", width=12)
+    meta, highlighted = capture("overlay")
+    strokes = meta["grease_pencil"]["layers"][0]["strokes"]
+    assert len(strokes) == 3 and "marker" not in strokes[0]
+    assert all(s["marker"] is True and s["color"] == "#66ff0000" for s in strokes[1:])
+    assert strokes[1]["width"] == 24 and math.isclose(strokes[2]["width"] * t["scale_x"], 12)
+    pixels = inspect_png(highlighted)[2]
+    assert pixels[1] == (255, 0, 255)
+    expected = [base * .6 + ink * .4 for base, ink in zip(inspect_png(overlay)[2][2], (255, 0, 0))]
+    assert max(abs(actual - target) for actual, target in zip(pixels[2], expected)) < 4
+    assert capture("separate")[1] == original
     assert client.text("list_tabs")["active_tab_id"] == foreground

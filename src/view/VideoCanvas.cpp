@@ -703,8 +703,8 @@ void drawSelection(QPainter &p, const CanvasScene &scene, const CanvasSource &so
 
 
 
-void drawStroke(QPainter &p, const PencilStroke &stroke) {
-    p.setPen(QPen(stroke.color, stroke.width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+void drawStroke(QPainter &p, const PencilStroke &stroke, QColor color) {
+    p.setPen(QPen(color, stroke.width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     if (stroke.points.size() == 1)
         p.drawPoint(stroke.points.front());
     else
@@ -745,7 +745,7 @@ void drawPencilText(QPainter &p, const PencilText &note) {
 }
 
 void drawMark(QPainter &p, const PencilMark &mark) {
-    if (const auto *stroke = std::get_if<PencilStroke>(&mark)) drawStroke(p, *stroke);
+    if (const auto *stroke = std::get_if<PencilStroke>(&mark)) drawStroke(p, *stroke, stroke->color);
     else drawPencilText(p, std::get<PencilText>(mark));
 }
 
@@ -789,11 +789,13 @@ bool textHit(const PencilText &note, QPointF point, double slop, const QPaintDev
     });
 }
 
+QRectF strokeBounds(const PencilStroke &stroke) {
+    const auto r = stroke.width / 2.;
+    return QPolygonF(stroke.points).boundingRect().adjusted(-r, -r, r, r);
+}
+
 QRectF markBounds(const PencilMark &mark, const QPaintDevice *device) {
-    if (const auto *stroke = std::get_if<PencilStroke>(&mark)) {
-        const auto r = stroke->width / 2.;
-        return QPolygonF(stroke->points).boundingRect().adjusted(-r, -r, r, r);
-    }
+    if (const auto *stroke = std::get_if<PencilStroke>(&mark)) return strokeBounds(*stroke);
     const auto &note = std::get<PencilText>(mark);
     const auto placement = textPlacement(note);
     QRectF result;
@@ -909,13 +911,19 @@ int annotationAt(const CanvasScene &scene, const QWidget &viewport, QPointF poin
     const auto transform = scene.pencilTransform(scene.annotations.referenceSize, viewport.size());
     point = transform.inverted().map(point);
     const double slop = 5. / transform.m11();
+    int markerHit = -1;
     for (qsizetype i = marks->size(); i-- > 0;) {
         const auto &mark = marks->at(i);
         const auto *stroke = std::get_if<PencilStroke>(&mark);
+        // The marker layer sits below normal strokes and text, even when drawn last.
+        if (stroke && stroke->marker) {
+            if (markerHit < 0 && strokeHit(*stroke, point, slop)) markerHit = int(i);
+            continue;
+        }
         if (stroke ? strokeHit(*stroke, point, slop) : textHit(std::get<PencilText>(mark), point, slop, &viewport))
             return int(i);
     }
-    return -1;
+    return markerHit;
 }
 
 QVector<int> toggledMark(QVector<int> indices, int hit) {
@@ -950,11 +958,69 @@ void visitPencilLayers(const CanvasScene &scene, Visit visit) {
     }
 }
 
+// Composite all marker ink once, including ghosts and the unfinished stroke.
+// This bounds opacity independently of how often the same pixel is painted.
+void drawMarkers(QPainter &p, const CanvasScene &scene, QSize viewport, const QTransform &toCanvas) {
+    struct Ink {
+        const PencilStroke *stroke;
+        double opacity;
+        bool transforming;
+    };
+    const auto dpr = p.device()->devicePixelRatioF();
+    const auto toPixels = toCanvas * QTransform::fromScale(dpr, dpr);
+    const auto &selection = scene.markSelection;
+    const auto preview = selection.preview * toPixels;
+    const QRectF visible(QPointF(), QSizeF(viewport) * dpr);
+    QVector<Ink> ink;
+    QRect bounds;
+    auto add = [&](const PencilStroke &stroke, double opacity, bool transforming) {
+        const auto box = (transforming ? preview : toPixels).mapRect(strokeBounds(stroke));
+        const auto area = box.adjusted(-1, -1, 1, 1).intersected(visible);
+        if (area.isEmpty()) return;
+        bounds |= area.toAlignedRect();
+        ink.append({&stroke, opacity, transforming});
+    };
+    visitPencilLayers(scene, [&](int frame, double opacity, const PencilMarks &marks) {
+        const bool moving = frame == *scene.annotationFrame && !selection.preview.isIdentity();
+        for (qsizetype i = 0; i < marks.size(); ++i) {
+            const auto *stroke = std::get_if<PencilStroke>(&marks.at(i));
+            if (stroke && stroke->marker)
+                add(*stroke, opacity, moving && std::binary_search(selection.indices.cbegin(), selection.indices.cend(), i));
+        }
+    });
+    if (scene.drawing && scene.drawing->stroke.marker) add(scene.drawing->stroke, 1., false);
+    if (ink.isEmpty()) return;
+
+    // Only allocate the part of the viewport covered by visible marker strokes.
+    QImage layer(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+    if (layer.isNull()) return;
+    layer.fill(Qt::transparent);
+    const auto origin = QTransform::fromTranslate(-bounds.x(), -bounds.y());
+    {
+        QPainter brush(&layer);
+        brush.setRenderHint(QPainter::Antialiasing);
+        for (const auto &item : std::as_const(ink)) {
+            brush.setWorldTransform((item.transforming ? preview : toPixels) * origin);
+            brush.setOpacity(item.opacity);
+            auto color = item.stroke->color;
+            color.setAlpha(255);
+            drawStroke(brush, *item.stroke, color);
+        }
+    }
+    layer.setDevicePixelRatio(dpr);
+    p.save();
+    p.setOpacity(PencilStroke::markerAlpha / 255.);
+    p.drawImage(QPointF(bounds.topLeft()) / dpr, layer);
+    p.restore();
+}
+
 void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
     if (!scene.annotationFrame || !scene.drawPencil || (scene.annotations.frames.isEmpty() && !scene.drawing)) return;
-    p.save();
     const QSizeF reference = scene.drawing ? scene.drawing->referenceSize : scene.annotations.referenceSize;
-    p.setWorldTransform(scene.pencilTransform(reference, viewport), true);
+    const auto toCanvas = scene.pencilTransform(reference, viewport);
+    drawMarkers(p, scene, viewport, toCanvas);
+    p.save();
+    p.setWorldTransform(toCanvas, true);
     const auto &selection = scene.markSelection;
     visitPencilLayers(scene, [&](int frame, double opacity, const PencilMarks &marks) {
         p.setOpacity(opacity);
@@ -964,8 +1030,9 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
         for (qsizetype i = 0; i < marks.size(); ++i) {
             const auto &mark = marks.at(i);
             const bool transforming = preview && selected != selection.indices.cend() && *selected == i;
+            if (transforming) ++selected;
+            if (const auto *stroke = std::get_if<PencilStroke>(&mark); stroke && stroke->marker) continue;
             if (transforming) {
-                ++selected;
                 p.save();
                 p.setWorldTransform(selection.preview, true);
             }
@@ -973,9 +1040,9 @@ void drawAnnotations(QPainter &p, const CanvasScene &scene, QSize viewport) {
             if (transforming) p.restore();
         }
     });
-    if (scene.drawing) {
+    if (scene.drawing && !scene.drawing->stroke.marker) {
         p.setOpacity(1.);
-        drawStroke(p, scene.drawing->stroke);
+        drawStroke(p, scene.drawing->stroke, scene.drawing->stroke.color);
     }
     p.restore();
 }
@@ -1763,8 +1830,12 @@ void VideoCanvas::mousePressEvent(QMouseEvent *event) {
                 emit textPlaced(*d->scene.annotationFrame, reference, first);
                 return;
             }
-            d->scene.drawing = PencilGesture{*d->scene.annotationFrame, reference,
-                                             {notes.settings.color, notes.settings.width, {first}}};
+            PencilStroke stroke{notes.settings.color, notes.settings.width, {first}};
+            if (pencilTool() == PencilTool::Marker) {
+                stroke.width = notes.settings.markerWidth;
+                stroke.setMarker();
+            }
+            d->scene.drawing = PencilGesture{*d->scene.annotationFrame, reference, std::move(stroke)};
             d->drag = Drag::Pencil;
             d->overlay->update();
             setCursor(Qt::CrossCursor);

@@ -159,6 +159,11 @@
           "type": "number",
           "exclusiveMinimum": 0
         },
+        "marker": {
+          "type": "boolean",
+          "default": false,
+          "description": "A highlighter stroke under all ordinary strokes and text. Marker color alpha is ignored. All markers together contribute at most 40% opacity, with later marker colors on top."
+        },
         "points": {
           "type": "array",
           "items": {
@@ -257,6 +262,13 @@
           "minimum": 0.25,
           "maximum": 256,
           "default": 3
+        },
+        "marker_width": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 256,
+          "default": 24,
+          "description": "Default highlighter width in reference pixels, independent of the ordinary brush."
         },
         "font_size": {
           "type": "number",

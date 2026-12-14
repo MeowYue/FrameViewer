@@ -86,11 +86,12 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 
 ## 逐帧文字与笔划
 
-`annotations` 必填画笔设置 `color`、`width`、`ghosting`、`before`、`after`、`fade` 和数组 `frames`。可选 `font_size` 和 `referenceSize`。
+`annotations` 必填画笔设置 `color`、`width`、`ghosting`、`before`、`after`、`fade` 和数组 `frames`。可选 `marker_width`、`font_size` 和 `referenceSize`。
 
 | 字段 | 写入值及单位 |
 | --- | --- |
 | `color`、`width` | 下次绘画的颜色和参考画布线宽。可移植颜色用 `#AARRGGBB`，不透明也可用 `#RRGGBB`。默认 `#ffffcf4a`、3，画笔设置范围 0.25–256 |
+| `marker_width` | 下次使用马克笔的粗细，单位为参考像素，默认 24，范围 0.25–256，与普通画笔独立 |
 | `font_size` | 下次文字字号，参考像素，默认 24，范围 1–1024 |
 | `ghosting`、`before`、`after`、`fade` | 是否显示相邻标注、之前和之后可见的工程帧数、是否随距离渐淡。默认 false、2、2、true，各侧 0–1000 帧 |
 | `referenceSize` | `[width,height]`，两项均为至少 1 的数值。有标注帧时必填。以参考画布左上角为原点，x 向右、y 向下 |
@@ -98,7 +99,9 @@ Windows 可将 `python3` 换成 `py -3`。新建视频工程默认 24 fps，`--f
 
 每个笔划含 `color`、正的 `width`、`points`。坐标用 `[x0,y0,x1,y1,…]` 平铺，至少一对，数组长度为偶数。一个点绘制为圆点。文字含 `color`、参考画布左上角位置 `x` / `y`、正的 `font_size`、纯文本 `text` 和绘制次序 `index`。字符串支持 Unicode 和换行，最长 4096 个 UTF‑16 代码单元，去掉空白后须有内容。文字可由 Agent 直接读取。可选的 `rotation_degrees` 表示围绕文字原点 `x`、`y` 顺时针旋转的角度，省略时为 0。移动和旋转笔迹会直接更新点坐标，线宽保持不变。旧版播放器可读文字原文，但会忽略文字角度。
 
-在同一帧内，`texts[].index` 是该文字在**全部笔划和文字**中的零基序号。同帧有 N 项标注时，有效值为 0 至 N−1。文字数组的 index 严格递增，笔划按数组顺序填入余下的位置。工程文件使用参考坐标。MCP 向截图添加文字或笔划时则提供截图的实际像素宽、高，由播放器完成坐标转换。
+笔划的可选布尔字段 `marker` 为 `true` 时表示马克笔。省略或为 `false` 时按普通笔迹处理，颜色的透明度不会改变笔的类型。马克笔只取颜色的 RGB，写出时颜色为 `#66RRGGBB`。所有马克笔在普通笔迹和文字下方合成，交叠处后画的马克笔颜色在上。重复涂画后马克笔的总不透明度仍不超过 40%。旧版播放器可按半透明笔迹显示，重叠处可能加深。
+
+在同一帧内，`texts[].index` 是该文字在**全部笔划和文字**中的零基序号。同帧有 N 项标注时，有效值为 0 至 N−1。文字数组的 index 严格递增，笔划按数组顺序填入余下的位置。工程文件使用参考坐标。MCP 向截图添加文字或笔划时则提供截图的实际像素宽、高，由播放器完成坐标转换。调用 `add_stroke_annotation` 时传入 `"marker": true` 可添加马克笔。省略 `width` 时使用工程的 `marker_width`。通过 `capture_viewport` 返回的 `grease_pencil.layers[].strokes[]` 可读取同一标记。
 
 以下为带原片、逐帧文字和一笔红线的完整清单示例。制作真实包时，`bytes` 取源文件实际大小，随后追加对应的载荷与校验值。
 

@@ -130,7 +130,7 @@ class InspectorToolButton final : public QPushButton {
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
     QSize sizeHint() const override {
-        return {fontMetrics().horizontalAdvance(text()) + 10, fontMetrics().height() + symbolSize + 14};
+        return {fontMetrics().horizontalAdvance(text()) + 6, fontMetrics().height() + symbolSize + 14};
     }
     QSize minimumSizeHint() const override { return sizeHint(); }
   protected:
@@ -391,7 +391,7 @@ void ReviewWindow::buildUi() {
     auto *tools = new QButtonGroup(this);
     m_scrubTool = button("逐帧", Glyph::Scrub, "逐帧工具 (A) · 在画面上左右拖动，每 8 像素步进一帧", "mode");
     m_transformTool = button("变换", Glyph::Select, "变换工具 (V) · 点选素材或当前帧的标注，Shift 加选标注\nW 移动，E 旋转 · 素材还可用 R 缩放，D 调整枢轴", "mode");
-    m_pencilTool = button("画笔", Glyph::Pencil, "画笔工具 (B) · 在检查器中选择画线、文字、橡皮擦或框选", "mode");
+    m_pencilTool = button("画笔", Glyph::Pencil, "画笔工具 (B) · 在检查器中选择画线、马克笔、文字、橡皮擦或框选", "mode");
     m_scrubTool->setObjectName("scrubTool");
     m_transformTool->setObjectName("transformTool");
     m_pencilTool->setObjectName("pencilTool");
@@ -1048,8 +1048,8 @@ QWidget *ReviewWindow::buildPencilInspector() {
     header->setSpacing(8);
     header->addWidget(label("标注 · Grease Pencil", "heading"));
     auto *grid = new QGridLayout;
-    grid->setSpacing(5);
-    constexpr int columns = 4;
+    grid->setSpacing(4);
+    constexpr int columns = 5;
     for (int column = 0; column < columns; ++column)
         grid->setColumnStretch(column, 1);
     constexpr struct {
@@ -1058,6 +1058,7 @@ QWidget *ReviewWindow::buildPencilInspector() {
         const char *id, *name, *tip;
     } tools[] = {
         {PencilTool::Draw, Glyph::Pencil, "pencilDraw", "画线", "在当前帧拖动画线，单击画点"},
+        {PencilTool::Marker, Glyph::Marker, "pencilMarker", "马克笔", "半透明标记，反复涂抹仍可看见底色"},
         {PencilTool::Text, Glyph::Text, "pencilText", "文字", "点击画面放置文字标注"},
         {PencilTool::Eraser, Glyph::Eraser, "pencilEraser", "橡皮擦", "点击本帧的笔迹或文字，整项擦除"},
         {PencilTool::Marquee, Glyph::Marquee, "pencilMarquee", "框选", "拖框选中碰到的所有标注，按住 Shift 可加选"},
@@ -1098,19 +1099,24 @@ QWidget *ReviewWindow::buildPencilInspector() {
     m_pencilColor->setAccessibleName("标注颜色");
     m_pencilColor->setToolTip("选择新标注的颜色");
     brush->addWidget(m_pencilColor, 1, 0);
-    m_pencilWidth = new DragSpinBox<QDoubleSpinBox>;
-    m_pencilWidth->setObjectName("pencilWidth");
-    m_pencilWidth->setAccessibleName("画笔粗细");
-    m_pencilWidth->setToolTip("按工程画布的像素设置下一笔的粗细");
-    m_pencilWidth->setRange(PencilSettings::minWidth, PencilSettings::maxWidth);
-    m_pencilWidth->setSingleStep(0.5);
-    m_pencilWidth->setDecimals(2);
-    m_pencilWidth->setSuffix(" px");
-    m_pencilWidth->setKeyboardTracking(false);
-    m_pencilWidth->setAlignment(Qt::AlignRight);
     auto *sizes = new QStackedWidget;
     sizes->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    sizes->addWidget(m_pencilWidth);
+    auto strokeWidth = [sizes](const QString &id, const QString &name) {
+        auto *field = new DragSpinBox<QDoubleSpinBox>;
+        field->setObjectName(id);
+        field->setAccessibleName(name);
+        field->setToolTip(QString("按工程画布的像素设置%1").arg(name));
+        field->setRange(PencilSettings::minWidth, PencilSettings::maxWidth);
+        field->setSingleStep(0.5);
+        field->setDecimals(2);
+        field->setSuffix(" px");
+        field->setKeyboardTracking(false);
+        field->setAlignment(Qt::AlignRight);
+        sizes->addWidget(field);
+        return field;
+    };
+    m_pencilWidth = strokeWidth("pencilWidth", "画笔粗细");
+    m_markerWidth = strokeWidth("pencilMarkerWidth", "马克笔粗细");
     m_fontSize = new DragSpinBox<QDoubleSpinBox>;
     m_fontSize->setObjectName("pencilFontSize");
     m_fontSize->setAccessibleName("文字字号");
@@ -1126,6 +1132,10 @@ QWidget *ReviewWindow::buildPencilInspector() {
     brush->setColumnStretch(1, 1);
     layout->addWidget(brushPanel);
 
+    auto *markerHint = label(QString("不透明度固定 %1%，重叠处仍可见底色。")
+                             .arg(qRound(PencilStroke::markerAlpha * 100. / 255.)), "muted");
+    markerHint->setWordWrap(true);
+    layout->addWidget(markerHint);
     auto *eraseHint = label("点击本帧的笔迹或文字，整项擦除。", "muted");
     eraseHint->setWordWrap(true);
     layout->addWidget(eraseHint);
@@ -1152,14 +1162,16 @@ QWidget *ReviewWindow::buildPencilInspector() {
     });
     connect(transform, &QPushButton::clicked, this, [this] { setTool(ViewportTool::Transform); });
     connect(m_pencilTools, &QButtonGroup::idToggled, this,
-            [this, sizes, sizeLabel, brushPanel, eraseHint, selectionPanel, scroll](int id, bool checked) {
+            [this, sizes, sizeLabel, brushPanel, markerHint, eraseHint, selectionPanel, scroll](int id, bool checked) {
         if (!checked) return;
         const auto tool = PencilTool(id);
         m_canvas->setPencilTool(tool);
         const bool text = tool == PencilTool::Text;
-        sizes->setCurrentIndex(text ? 1 : 0);
+        const bool marker = tool == PencilTool::Marker;
+        sizes->setCurrentWidget(text ? m_fontSize : marker ? m_markerWidth : m_pencilWidth);
         sizeLabel->setText(text ? "字号" : "粗细");
-        brushPanel->setVisible(text || tool == PencilTool::Draw);
+        brushPanel->setVisible(text || marker || tool == PencilTool::Draw);
+        markerHint->setVisible(marker);
         eraseHint->setVisible(tool == PencilTool::Eraser);
         selectionPanel->setVisible(tool == PencilTool::Marquee);
         scroll->verticalScrollBar()->setValue(0);
@@ -1221,6 +1233,8 @@ QWidget *ReviewWindow::buildPencilInspector() {
     });
     connect(m_pencilWidth, &QDoubleSpinBox::valueChanged, this,
             [change](double width) { change(&PencilSettings::width, width); });
+    connect(m_markerWidth, &QDoubleSpinBox::valueChanged, this,
+            [change](double width) { change(&PencilSettings::markerWidth, width); });
     connect(m_fontSize, &QDoubleSpinBox::valueChanged, this,
             [change](double size) { change(&PencilSettings::fontSize, size); });
     connect(m_ghosting, &QCheckBox::toggled, this, [change, options](bool on) {
@@ -1249,6 +1263,7 @@ void ReviewWindow::syncPencilControls() {
     m_pencilColor->setIcon(QIcon(swatch));
     m_pencilColor->setText(settings.color.name().toUpper());
     m_pencilWidth->setValue(settings.width);
+    m_markerWidth->setValue(settings.markerWidth);
     m_fontSize->setValue(settings.fontSize);
     m_ghosting->setChecked(settings.ghosting);
     m_ghostBefore->setValue(settings.before);
@@ -1268,7 +1283,8 @@ void ReviewWindow::syncTransformTools() {
 }
 
 void ReviewWindow::selectPencil() {
-    if (m_canvas->pencilTool() == PencilTool::Eraser || m_canvas->pencilTool() == PencilTool::Marquee)
+    const auto tool = m_canvas->pencilTool();
+    if (tool == PencilTool::Marker || tool == PencilTool::Eraser || tool == PencilTool::Marquee)
         m_pencilTools->button(int(PencilTool::Draw))->setChecked(true);
     setTool(ViewportTool::Pencil);
 }
@@ -1410,7 +1426,9 @@ void ReviewWindow::buildMenus() {
             "在素材检查器中也可输入位置、角度和缩放，按住数值上下拖动微调，或按原始像素裁去四边。"
             "任一工具下都可从右侧素材列表选中画面，点「独显」临时隐藏其他画面，F 将所选素材适配画布。\n\n"
             "变换工具下可点选本帧笔迹和文字，Shift 加选或取消，W 移动，E 绕选区中心旋转。Esc 取消选择。\n\n"
-            "B 画笔工具　在检查器顶部切换画线、文字、橡皮擦和框选。拖框碰到本帧的笔迹或文字就会选中整项。"
+            "B 画笔工具　在检查器顶部切换画线、马克笔、文字、橡皮擦和框选。"
+            "马克笔可单独设置粗细，不透明度固定，反复涂抹仍可看见底色。"
+            "拖框碰到本帧的笔迹或文字就会选中整项。"
             "按住 Shift 加选，Esc 取消。按 V 或点「变换选区」可一起移动和旋转。"
             "检查器可设置笔色、粗细和前后帧残影。"
             "在画布上按 ⌘Z / Ctrl+Z 撤销本帧上个标注。笔迹随工程保存。\n\n"

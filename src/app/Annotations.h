@@ -15,6 +15,13 @@ struct PencilStroke {
     QColor color{255, 207, 74};
     double width = 3;
     QVector<QPointF> points;
+    bool marker = false;
+
+    static constexpr int markerAlpha = 102; // Apply 40% once to the complete marker layer.
+    void setMarker() {
+        marker = true;
+        color.setAlpha(markerAlpha);
+    }
 };
 
 struct PencilText {
@@ -40,6 +47,7 @@ struct PencilSettings {
     int before = 2, after = 2;
     bool fade = true;
     double fontSize = 24;
+    double markerWidth = 24;
     static constexpr double minFontSize = 1, maxFontSize = 1024;
     static constexpr int maxTextLength = 4096;
 

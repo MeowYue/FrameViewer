@@ -173,7 +173,10 @@ bool ReviewWindow::addAnnotation(const QString &tool, const QJsonObject &args, Q
     const auto xy = args["points"].toArray();
     if (xy.isEmpty() || xy.size() > 16384 || xy.size() % 2)
         return reject("Supply a flat array of 1 to 8192 x,y pairs.");
-    PencilStroke stroke{color, settings.width, {}};
+    const auto marker = args["marker"];
+    if (!marker.isUndefined() && !marker.isBool()) return reject("marker must be a boolean.");
+    PencilStroke stroke{color, marker.toBool() ? settings.markerWidth : settings.width, {}};
+    if (marker.toBool()) stroke.setMarker();
     if (args.contains("width")) {
         const auto pixels = args["width"].toDouble(-1);
         if (pixels < PencilSettings::minWidth || pixels > PencilSettings::maxWidth)

@@ -119,7 +119,7 @@ class ReviewWindow final : public DisplayWindow {
     void syncTransformTools();
     QPushButton *m_scrubTool{}, *m_transformTool{}, *m_pencilTool{}, *m_resetTransform{};
     QPushButton *m_pencilColor{}, *m_pencilUndo{}, *m_viewportPencilUndo{};
-    QDoubleSpinBox *m_pencilWidth{}, *m_fontSize{};
+    QDoubleSpinBox *m_pencilWidth{}, *m_markerWidth{}, *m_fontSize{};
     QCheckBox *m_ghosting{};
     QSpinBox *m_ghostBefore{}, *m_ghostAfter{};
     QComboBox *m_ghostStyle{};

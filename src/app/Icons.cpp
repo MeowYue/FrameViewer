@@ -48,6 +48,12 @@ QIcon icon(Glyph kind, QColor color, int size) {
         poly({{4, 20}, {5, 15}, {16, 4}, {20, 8}, {9, 19}, {4, 20}}, false);
         line(13, 7, 17, 11);
         break;
+    case Glyph::Marker:
+        poly({{7, 11}, {16, 2}, {22, 8}, {13, 17}, {10, 17}, {7, 14}, {7, 11}}, false);
+        line(7, 11, 13, 17);
+        poly({{7, 14}, {3, 18}, {8, 18}, {10, 16}}, true);
+        line(3, 21, 19, 21);
+        break;
     case Glyph::Text:
         poly({{4, 8}, {4, 5}, {20, 5}, {20, 8}}, false);
         line(12, 5, 12, 19);

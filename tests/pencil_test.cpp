@@ -61,6 +61,7 @@ void checkPencilTools(ReviewWindow &w, VideoCanvas &canvas) {
     check(!w.findChild<QComboBox *>("pencilMarkType"), "Pencil tool dropdown still present");
     const std::pair<QPushButton *, PencilTool> tools[] = {
         {field<QPushButton>(w, "pencilDraw"), PencilTool::Draw},
+        {field<QPushButton>(w, "pencilMarker"), PencilTool::Marker},
         {field<QPushButton>(w, "pencilText"), PencilTool::Text},
         {field<QPushButton>(w, "pencilEraser"), PencilTool::Eraser},
         {field<QPushButton>(w, "pencilMarquee"), PencilTool::Marquee},
@@ -68,17 +69,24 @@ void checkPencilTools(ReviewWindow &w, VideoCanvas &canvas) {
     check(tools[0].first->isChecked(), "Pencil should start in draw mode");
     QApplication::processEvents();
     const auto *sidebar = field<QWidget>(w, "sidebar");
+    const auto *width = field<QDoubleSpinBox>(w, "pencilWidth");
+    const auto *markerWidth = field<QDoubleSpinBox>(w, "pencilMarkerWidth");
     QRect previous;
     for (const auto &[button, mode] : tools) {
         check(button->isVisible() && !button->icon().isNull() && !button->toolTip().isEmpty() &&
                   !button->accessibleName().isEmpty(), "Missing pencil tool icon or description");
         const QRect tile(button->mapTo(sidebar, QPoint()), button->size());
+        check(button->fontMetrics().horizontalAdvance(button->text()) + 4 <= tile.width(),
+              "Inspector tool caption does not fit");
         check(sidebar->rect().contains(tile) && (previous.isNull() ||
               (tile.top() == previous.top() && tile.left() > previous.right())),
               "Pencil tool row is clipped or overlapping");
         previous = tile;
         button->click();
         check(canvas.pencilTool() == mode, "Inspector button selected the wrong tool");
+        check(width->isVisible() == (mode == PencilTool::Draw) &&
+              markerWidth->isVisible() == (mode == PencilTool::Marker),
+              "Independent draw and marker width controls are not switching");
         for (const auto &[candidate, other] : tools)
             check(candidate->isChecked() == (other == mode), "Pencil tools are not mutually exclusive");
     }
@@ -87,7 +95,7 @@ void checkPencilTools(ReviewWindow &w, VideoCanvas &canvas) {
     QApplication::processEvents();
     const auto *inspector = field<QWidget>(w, "pencilInspector");
     auto *settings = inspector->findChild<QScrollArea *>();
-    const auto *marquee = tools[3].first;
+    const auto *marquee = field<QPushButton>(w, "pencilMarquee");
     const auto top = marquee->mapTo(sidebar, QPoint());
     check(settings && top.y() < 65 && sidebar->rect().contains(QRect(top, marquee->size())),
           "Tools should stay at the top of a compact Inspector");
@@ -99,6 +107,10 @@ void checkPencilTools(ReviewWindow &w, VideoCanvas &canvas) {
     QTest::keyClick(w.windowHandle(), Qt::Key_B);
     check(canvas.pencilTool() == PencilTool::Draw && tools[0].first->isChecked() && !w.isDirty(),
           "Returning from marquee to draw changed the project or left stale tool state");
+    field<QPushButton>(w, "pencilMarker")->click();
+    QTest::keyClick(w.windowHandle(), Qt::Key_B);
+    check(canvas.pencilTool() == PencilTool::Draw && tools[0].first->isChecked() && !w.isDirty(),
+          "B did not return from marker to drawing without editing the project");
 }
 void checkTextAndRemoteDrawing(ReviewWindow &w, VideoCanvas &canvas, const QString &project) {
     canvas.setFocus();

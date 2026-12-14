@@ -119,8 +119,11 @@ QJsonObject pencilMarksJson(const PencilMarks &marks) {
                 points.append(point.x());
                 points.append(point.y());
             }
-            strokes.append(QJsonObject{{"color", stroke->color.name(QColor::HexArgb)}, {"width", stroke->width},
-                                       {"points", points}});
+            auto color = stroke->color;
+            if (stroke->marker) color.setAlpha(PencilStroke::markerAlpha);
+            QJsonObject line{{"color", color.name(QColor::HexArgb)}, {"width", stroke->width}, {"points", points}};
+            if (stroke->marker) line.insert("marker", true);
+            strokes.append(line);
         } else {
             const auto &note = std::get<PencilText>(marks[index]);
             QJsonObject text{{"index", index}, {"color", note.color.name(QColor::HexArgb)},
@@ -168,6 +171,7 @@ QJsonObject writeAnnotations(const Annotations &annotations) {
                        {"ghosting", settings.ghosting}, {"before", settings.before},
                        {"after", settings.after}, {"fade", settings.fade}};
     if (settings.fontSize != PencilSettings{}.fontSize) object.insert("font_size", settings.fontSize);
+    if (settings.markerWidth != PencilSettings{}.markerWidth) object.insert("marker_width", settings.markerWidth);
     if (!annotations.referenceSize.isEmpty())
         object.insert("referenceSize", QJsonArray{annotations.referenceSize.width(), annotations.referenceSize.height()});
     QJsonArray frames;
@@ -223,6 +227,9 @@ bool readMarks(const QJsonObject &item, PencilMarks &marks) {
         stroke.width = json["width"].toDouble(-1);
         if (!stroke.color.isValid() || !(stroke.width > 0) || xy.isEmpty() || xy.size() % 2 != 0)
             return false;
+        const auto marker = json["marker"];
+        if (!marker.isUndefined() && !marker.isBool()) return false;
+        if (marker.toBool()) stroke.setMarker();
         stroke.points.reserve(xy.size() / 2);
         for (qsizetype p = 0; p < xy.size(); p += 2) {
             if (!xy[p].isDouble() || !xy[p + 1].isDouble()) return false;
@@ -235,6 +242,11 @@ bool readMarks(const QJsonObject &item, PencilMarks &marks) {
 
 bool readAnnotations(const QJsonObject &object, Annotations &annotations) {
     auto &settings = annotations.settings;
+    if (object.contains("marker_width")) {
+        settings.markerWidth = object["marker_width"].toDouble(-1);
+        if (settings.markerWidth < PencilSettings::minWidth || settings.markerWidth > PencilSettings::maxWidth)
+            return false;
+    }
     if (object.contains("font_size")) {
         settings.fontSize = object["font_size"].toDouble(-1);
         if (settings.fontSize < PencilSettings::minFontSize || settings.fontSize > PencilSettings::maxFontSize)

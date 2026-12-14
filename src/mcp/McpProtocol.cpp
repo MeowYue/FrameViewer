@@ -175,11 +175,14 @@ QJsonArray tools() {
         tool("add_stroke_annotation",
              "Draw one Grease Pencil stroke on a project frame, using pixel "
              "coordinates in a capture of that frame (top-left origin). A single point paints a dot. "
-             "Omitted width and color use the current Grease Pencil settings.",
+             "Omitted width and color use the current settings for that brush.",
              {{"frame", frame},
               {"image_width", dim},
               {"image_height", dim},
               {"color", color},
+              {"marker", QJsonObject{{"type", "boolean"}, {"default", false},
+                                     {"description", "Highlight under ordinary strokes and text. Markers ignore color alpha "
+                                                     "and share a 40% opacity cap even when overlapping."}}},
               {"points", QJsonObject{{"type", "array"},
                                      {"minItems", 2},
                                      {"maxItems", 16384},
@@ -212,8 +215,8 @@ QJsonArray tools() {
              "Reopen a clip from its source path after a new preview render. Keeps its project placement, timing "
              "settings and annotations.",
              {{"index", index}}, {"index"}),
-        tool("list_annotations", "List project frames containing Grease Pencil marks and the stroke and text counts on "
-                                 "each. Use capture_viewport to read them."),
+        tool("list_annotations", "List marked project frames with stroke counts (including markers) and text counts. "
+                                 "Use capture_viewport to read individual marks."),
         tool("save_project",
              "Save this project. Supply a new absolute .frameview or .frameviewpkg path for Save As; use .frameviewpkg "
              "to bundle the original videos for remote review. Omit path to update its current project file.",
@@ -234,11 +237,13 @@ QJsonArray tools() {
              "Pause and read the current or specified project frame. The first content block is "
              "JSON text with frame, image dimensions, playback_speed, effective_playback_rate at this frame and "
              "grease_pencil metadata. Frame numbering is independent of speed. has_text and has_strokes describe "
-             "the exact frame and has_ghosts describes visible neighboring frames. Layers are in paint order with their "
+             "the exact frame and has_ghosts describes visible neighboring frames. Layers include their "
              "source project frame and opacity. Layer texts include the original Unicode text, position, color, "
              "font_size, optional clockwise rotation_degrees about the text origin (default 0), and paint order. "
              "Each stroke has #AARRGGBB color, width and flat [x,y,...] points "
-             "in reference_size coordinates. For each axis, PNG coordinate = reference coordinate * scale + offset "
+             "in reference_size coordinates. Strokes with marker=true render together below all other marks, "
+             "using the last marker color at overlaps and at most 40% opacity in total. "
+             "For each axis, PNG coordinate = reference coordinate * scale + offset "
              "using reference_to_image. The second content block is the PNG.",
              {{"frame", frame}, {"max_width", width}, {"grease_pencil", pencil}})};
 }
